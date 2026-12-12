@@ -130,6 +130,9 @@ pub fn detect_auto_tags(
     if has("bun") {
         add("bun");
     }
+    if has("vp") {
+        add("vp");
+    }
     if has("zig") {
         add("zig");
     }
@@ -1105,6 +1108,7 @@ fn detect_toolchains() -> Vec<String> {
         "cargo",
         "rustc",
         "bun",
+        "vp",
         "node",
         "npm",
         "pnpm",

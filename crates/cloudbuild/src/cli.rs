@@ -25,6 +25,7 @@ use crate::rbe::{
     BazelrcStatus, RbeServeOptions, ensure_bazelrc_configured, inspect_bazelrc_status,
     maybe_configure_bazelrc, run_rbe_gateway, user_bazelrc_path,
 };
+use crate::rustc_wrapper::{is_rustc_wrapper_invocation, run_rustc_wrapper};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
     RouteDecision, ShimmedTool, classify_cargo_args, classify_tool_args, default_shim_dir,
@@ -156,11 +157,14 @@ enum Commands {
     /// Check connectivity and inspect remote host capabilities.
     Ping,
 
-    /// List registered machines in the CloudBuild Mesh Hub (online/offline, GPUs, tags, load).
+    /// List or inspect registered machines in the CloudBuild Mesh Hub.
     Nodes {
         /// Show all tags and full GPU model names without truncation.
         #[arg(short, long)]
         wide: bool,
+
+        #[command(subcommand)]
+        action: Option<NodesAction>,
     },
 
     /// Install & start the persistent CloudBuild daemon (`launchd` / `systemd` / Task Scheduler).
@@ -252,6 +256,21 @@ enum Commands {
     /// Forward any Cargo command (build, check, clippy, test, ...) to the remote host.
     #[command(external_subcommand)]
     Cargo(Vec<String>),
+}
+
+#[derive(Debug, Subcommand)]
+enum NodesAction {
+    /// List registered machines in the mesh (default when no subcommand is given).
+    Ls {
+        /// Show all tags and full GPU model names without truncation.
+        #[arg(short, long)]
+        wide: bool,
+    },
+    /// Show detailed hardware, tags, GPUs, toolchains, and telemetry for one node.
+    Info {
+        /// Node id (e.g. `mac-01`, `linux_01`, `win_01`).
+        node_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -373,10 +392,10 @@ enum AgentAction {
 
 #[derive(Debug, Subcommand)]
 enum ShimAction {
-    /// Install transparent shims in ~/.cloudbuild/shims/ (default: cargo,bun,vite).
+    /// Install transparent shims in ~/.cloudbuild/shims/ (default: cargo,bun,vite,vp).
     Install {
-        /// Comma-separated tools to shim (cargo, bun, vite).
-        #[arg(long, value_delimiter = ',', default_values = ["cargo", "bun", "vite"])]
+        /// Comma-separated tools to shim (cargo, bun, vite, vp).
+        #[arg(long, value_delimiter = ',', default_values = ["cargo", "bun", "vite", "vp"])]
         tools: Vec<String>,
     },
     /// Remove installed shims from ~/.cloudbuild/shims/.
@@ -421,11 +440,16 @@ pub async fn entrypoint() -> ExitCode {
 async fn run() -> Result<i32> {
     let raw_args: Vec<String> = std::env::args().collect();
 
-    // 1. Transparent PATH shim mode: invoked as `cargo`, `bun`, or `vite` via ~/.cloudbuild/shims/.
+    // 1. Transparent PATH shim mode: invoked as `cargo`, `bun`, `vite`, or `vp` via ~/.cloudbuild/shims/.
     if let Some(arg0) = raw_args.first()
         && let Some(tool) = ShimmedTool::from_argv0(arg0)
     {
         return run_shim_mode(tool, &raw_args[1..]).await;
+    }
+
+    // 1b. Cargo `rustc-wrapper = "cloudbuild"` mode: argv[1] is `rustc` path or `"rustc-wrapper"`.
+    if is_rustc_wrapper_invocation(&raw_args) {
+        return run_rustc_wrapper(&raw_args[1..]).await;
     }
 
     // 2. Cargo subcommand mode: `cargo cloud ...` passes "cloud" as argv[1].
@@ -467,7 +491,15 @@ async fn run() -> Result<i32> {
         }
         Commands::Host { action } => handle_host_action(action, json),
         Commands::Ping => handle_ping(cli.host.as_deref(), &constraints, json).await,
-        Commands::Nodes { wide } => handle_nodes(cli.host.as_deref(), wide, json).await,
+        Commands::Nodes { wide, action } => match action {
+            None => handle_nodes(cli.host.as_deref(), wide, json).await,
+            Some(NodesAction::Ls { wide: ls_wide }) => {
+                handle_nodes(cli.host.as_deref(), wide || ls_wide, json).await
+            }
+            Some(NodesAction::Info { node_id }) => {
+                handle_node_info(cli.host.as_deref(), &node_id, json).await
+            }
+        },
         Commands::Rbe { listen } => {
             let cwd = std::env::current_dir()?;
             let cfg = Config::load()?;
@@ -758,6 +790,106 @@ async fn handle_nodes(host_flag: Option<&str>, wide: bool, json: bool) -> Result
         format!("{online_count} online · {offline_count} offline  (use -w for all tags & GPUs)")
     };
     println!("\n{}", term.dim(&footer));
+    Ok(0)
+}
+
+async fn handle_node_info(host_flag: Option<&str>, node_id: &str, json: bool) -> Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let cfg = Config::load()?;
+    let proj = load_project_cloud_config(&cwd);
+    let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+    let resp = fetch_mesh_nodes(&host).await?;
+    let node = resp
+        .nodes
+        .into_iter()
+        .find(|n| n.node_id.as_str().eq_ignore_ascii_case(node_id))
+        .ok_or_else(|| anyhow::anyhow!("unknown mesh node `{node_id}`"))?;
+
+    if json {
+        print_json(&node)?;
+        return Ok(0);
+    }
+
+    let term = Term::stdout();
+    let status = if node.online {
+        term.ok_badge("online")
+    } else {
+        term.off_badge("offline")
+    };
+    term.section(&format!("{}  {}", term.bold(node.node_id.as_str()), status));
+    term.kv("Hostname", &node.capabilities.hostname);
+    term.kv(
+        "Platform",
+        &format!(
+            "{}/{} ({} cores)",
+            node.capabilities.os, node.capabilities.arch, node.capabilities.cpu_cores
+        ),
+    );
+    let active_jobs = node.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
+    term.kv(
+        "Jobs",
+        &format!("{active_jobs}/{}", node.capabilities.max_concurrency),
+    );
+    let ram = match &node.telemetry {
+        Some(t) if node.capabilities.total_memory_mb > 0 => format!(
+            "{:.1} GiB free / {:.1} GiB total",
+            t.free_memory_mb as f64 / 1024.0,
+            node.capabilities.total_memory_mb as f64 / 1024.0
+        ),
+        _ if node.capabilities.total_memory_mb > 0 => {
+            format!(
+                "{:.1} GiB total",
+                node.capabilities.total_memory_mb as f64 / 1024.0
+            )
+        }
+        _ => "-".to_owned(),
+    };
+    term.kv("Memory", &ram);
+    if let Some(t) = &node.telemetry {
+        term.kv("Load (1m)", &format!("{:.2}", t.load_avg_1m));
+        if t.disk_free_gb > 0 {
+            term.kv("Disk free", &format!("{} GiB", t.disk_free_gb));
+        }
+    }
+    let tags: Vec<&str> = node
+        .capabilities
+        .tags
+        .iter()
+        .map(CapabilityTag::as_str)
+        .collect();
+    term.kv(
+        "Tags",
+        &if tags.is_empty() {
+            term.dim("none")
+        } else {
+            tags.join(", ")
+        },
+    );
+    if !node.capabilities.gpus.is_empty() {
+        let gpus: Vec<String> = node
+            .capabilities
+            .gpus
+            .iter()
+            .map(|g| match g.vram_mb {
+                Some(v) => format!("{} ({} GiB)", g.model, v / 1024),
+                None => g.model.clone(),
+            })
+            .collect();
+        term.kv("GPUs", &gpus.join(", "));
+    }
+    if !node.capabilities.toolchains.is_empty() {
+        term.kv("Toolchains", &node.capabilities.toolchains.join(", "));
+    }
+    if let Some(t) = &node.telemetry
+        && !t.warm_workspaces.is_empty()
+    {
+        let ws_list: Vec<&str> = t.warm_workspaces.iter().map(|w| w.as_str()).collect();
+        term.kv("Warm caches", &ws_list.join(", "));
+    }
+    term.kv("Total jobs", &node.total_jobs.to_string());
+    if !node.last_seen_at.is_empty() {
+        term.kv("Last seen", &node.last_seen_at);
+    }
     Ok(0)
 }
 

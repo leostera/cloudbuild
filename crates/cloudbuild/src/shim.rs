@@ -11,10 +11,11 @@ pub enum ShimmedTool {
     Cargo,
     Bun,
     Vite,
+    Vp,
 }
 
 impl ShimmedTool {
-    pub const ALL: &[Self] = &[Self::Cargo, Self::Bun, Self::Vite];
+    pub const ALL: &[Self] = &[Self::Cargo, Self::Bun, Self::Vite, Self::Vp];
 
     pub fn from_argv0(arg0: &str) -> Option<Self> {
         let stem = Path::new(arg0).file_stem()?.to_str()?;
@@ -26,6 +27,7 @@ impl ShimmedTool {
             "cargo" => Some(Self::Cargo),
             "bun" => Some(Self::Bun),
             "vite" => Some(Self::Vite),
+            "vp" => Some(Self::Vp),
             _ => None,
         }
     }
@@ -35,6 +37,7 @@ impl ShimmedTool {
             Self::Cargo => "cargo",
             Self::Bun => "bun",
             Self::Vite => "vite",
+            Self::Vp => "vp",
         }
     }
 
@@ -44,6 +47,7 @@ impl ShimmedTool {
                 Self::Cargo => "cargo.exe",
                 Self::Bun => "bun.exe",
                 Self::Vite => "vite.exe",
+                Self::Vp => "vp.exe",
             }
         } else {
             self.program_name()
@@ -93,6 +97,41 @@ pub fn classify_tool_args_pure(tool: ShimmedTool, args: &[String]) -> RouteDecis
         ShimmedTool::Cargo => classify_cargo_args_pure(args),
         ShimmedTool::Bun => classify_bun_args_pure(args),
         ShimmedTool::Vite => classify_vite_args_pure(args),
+        ShimmedTool::Vp => classify_vp_args_pure(args),
+    }
+}
+
+/// Pure Vite+ (`vp`) command router:
+/// - `vp build`, `vp pack` -> Remote (fetches `dist/`, preserves `node_modules` & `.vite`)
+/// - `vp test`, `vp check`, `vp lint`, `vp run` -> Remote
+/// - `vp dev`, `vp preview`, `vp fmt`, `vp install`, `--version` -> Local
+pub fn classify_vp_args_pure(args: &[String]) -> RouteDecision {
+    let preserve = vec![
+        RelPath::parse("node_modules").expect("valid rel path"),
+        RelPath::parse(".vite").expect("valid rel path"),
+    ];
+    let dist = vec![RelPath::parse("dist").expect("valid rel path")];
+
+    let Some(cmd) = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str)
+    else {
+        return RouteDecision::LocalPassthrough;
+    };
+
+    match cmd {
+        "build" | "pack" => RouteDecision::Remote {
+            fetch_artifacts: true,
+            preserve_dirs: preserve,
+            artifact_dirs: dist,
+        },
+        "test" | "check" | "lint" | "run" => RouteDecision::Remote {
+            fetch_artifacts: false,
+            preserve_dirs: preserve,
+            artifact_dirs: Vec::new(),
+        },
+        _ => RouteDecision::LocalPassthrough,
     }
 }
 

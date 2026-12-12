@@ -1,0 +1,16 @@
+{
+  "name": "vp-cloudbuild",
+  "version": "0.1.0",
+  "description": "Vite & Vite+ (vp) plugin to offload production builds transparently to CloudBuild Mesh / Cloudflare Containers",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "../../workers/cloudbuild-worker/node_modules/.bin/tsc --noEmit",
+    "test": "bun test"
+  }
+}

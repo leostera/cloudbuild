@@ -4,11 +4,12 @@
   "type": "module",
   "workspaces": [
     "workers/*",
-    "sites/*"
+    "sites/*",
+    "packages/*"
   ],
   "scripts": {
-    "typecheck": "bun run --cwd workers/cloudbuild-worker typecheck && bun run --cwd sites/cloudbuild.leostera.dev typecheck",
-    "test:workers": "bun run --cwd workers/cloudbuild-worker test",
+    "typecheck": "bun run --cwd workers/cloudbuild-worker typecheck && bun run --cwd sites/cloudbuild.leostera.dev typecheck && bun run --cwd packages/vp-cloudbuild typecheck",
+    "test:workers": "bun run --cwd workers/cloudbuild-worker test && bun run --cwd packages/vp-cloudbuild test",
     "site:build": "bun run --cwd sites/cloudbuild.leostera.dev build",
     "check:spec": "spock fmt --check && spock check",
     "check": "cargo fmt --all --check && cargo gc clippy --workspace --all-targets -- -D warnings && cargo gc test --workspace && bun run typecheck && bun run test:workers && bun run site:build"
