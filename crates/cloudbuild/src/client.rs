@@ -48,6 +48,7 @@ pub struct RemoteExecRequest {
 
 impl RpcClient {
     pub async fn connect(host: &HostConfig, workspace_id: Option<&WorkspaceId>) -> Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let ws_url = host.ws_url()?;
         let mut req = ws_url
             .as_str()
