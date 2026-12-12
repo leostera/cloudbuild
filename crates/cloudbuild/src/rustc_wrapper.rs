@@ -100,12 +100,29 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
             .is_ok()
     {
         debug!(crate_name = %parsed.crate_name, key = %action_digest.hash, "rustc-wrapper R2 HIT");
+        let restored_bytes: u64 = cached
+            .output_files
+            .iter()
+            .filter_map(|f| f.digest.as_ref().map(|d| d.size_bytes.max(0) as u64))
+            .sum();
         crate::local_mesh::emit_local_event_bg(
             "cache",
             "ok",
             "rustc",
             format!("HIT {} ({})", parsed.crate_name, &action_digest.hash[..8]),
         );
+        crate::local_mesh::emit_local_transfer_bg(crate::local_mesh::TransferRecord {
+            id: format!("rc-hit-{}", &action_digest.hash[..12]),
+            ts_epoch_ms: 0,
+            from: "cache".to_owned(),
+            to: "local".to_owned(),
+            kind: "cache".to_owned(),
+            label: format!("rustc {}", parsed.crate_name),
+            bytes: restored_bytes,
+            total_bytes: Some(restored_bytes),
+            duration_ms: 0,
+            status: "done".to_owned(),
+        });
         if !cached.stdout_raw.is_empty() {
             let _ = std::io::stdout().write_all(&cached.stdout_raw);
         }
@@ -145,12 +162,25 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
             .await
             .is_ok()
         {
+            let stored_bytes: u64 = produced.iter().map(|(_, data, _)| data.len() as u64).sum();
             crate::local_mesh::emit_local_event_bg(
                 "cache",
                 "info",
                 "rustc",
                 format!("STORE {} ({})", parsed.crate_name, &action_digest.hash[..8]),
             );
+            crate::local_mesh::emit_local_transfer_bg(crate::local_mesh::TransferRecord {
+                id: format!("rc-put-{}", &action_digest.hash[..12]),
+                ts_epoch_ms: 0,
+                from: "local".to_owned(),
+                to: "cache".to_owned(),
+                kind: "cache".to_owned(),
+                label: format!("rustc {}", parsed.crate_name),
+                bytes: stored_bytes,
+                total_bytes: Some(stored_bytes),
+                duration_ms: 0,
+                status: "done".to_owned(),
+            });
         }
     }
 

@@ -18,7 +18,9 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use cloudbuild_protocol::{NodeSummary, NodesListResponse, RouteConstraints, WorkspaceId};
+use cloudbuild_protocol::{
+    CloudContainerSummary, NodeSummary, NodesListResponse, RouteConstraints, WorkspaceId,
+};
 use futures_util::future::join_all;
 use futures_util::stream::StreamExt;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
@@ -35,9 +37,31 @@ use crate::config::{Config, HostConfig};
 use crate::relay::{ResolvedCacheTierInfo, build_tiered_cas};
 
 pub const DEFAULT_LOCAL_CONTROL_LISTEN: &str = "127.0.0.1:8981";
-const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const REFRESH_INTERVAL: Duration = Duration::from_millis(750);
 const PEER_PROBE_TIMEOUT_MS: u64 = 450;
 const MAX_EVENT_HISTORY: usize = 250;
+const MAX_TRANSFER_HISTORY: usize = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferRecord {
+    pub id: String,
+    pub ts_epoch_ms: u64,
+    /// Source peer/tier (e.g. `"local"`, `"mac-01"`, `"linux_01"`, `"rbe-cache"`).
+    pub from: String,
+    /// Destination peer/tier (e.g. `"linux_01"`, `"local"`, `"cf-container"`, `"rbe-cache"`).
+    pub to: String,
+    /// Transfer category: `"sync"`, `"artifact"`, `"cache"`, `"cas"`.
+    pub kind: String,
+    /// Short human label (e.g. `"main (14 files)"`, `"rustc cloudbuild"`).
+    pub label: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// `"active"`, `"done"`, or `"err"`.
+    pub status: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshEvent {
@@ -79,6 +103,8 @@ pub struct DirectPeerProbe {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalNodesSnapshot {
     pub nodes: Vec<NodeSummary>,
+    #[serde(default)]
+    pub containers: Vec<CloudContainerSummary>,
     pub direct_peers: BTreeMap<String, DirectPeerProbe>,
     pub upstream_rtt_ms: Option<u64>,
     pub updated_at_epoch_ms: u64,
@@ -121,6 +147,14 @@ struct HotState {
     cache: Option<LocalCacheSnapshot>,
     jobs: Vec<JobSummary>,
     events: VecDeque<MeshEvent>,
+    transfers: VecDeque<TransferRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "stream", rename_all = "lowercase")]
+pub enum LiveStreamItem {
+    Event(MeshEvent),
+    Transfer(TransferRecord),
 }
 
 #[derive(Clone)]
@@ -128,7 +162,7 @@ struct ControlState {
     self_node_id: Option<String>,
     host: HostConfig,
     hot: Arc<RwLock<HotState>>,
-    events_tx: broadcast::Sender<MeshEvent>,
+    events_tx: broadcast::Sender<LiveStreamItem>,
 }
 
 impl ControlState {
@@ -140,7 +174,22 @@ impl ControlState {
             }
             guard.events.push_back(ev.clone());
         }
-        let _ = self.events_tx.send(ev);
+        let _ = self.events_tx.send(LiveStreamItem::Event(ev));
+    }
+
+    async fn upsert_transfer(&self, tr: TransferRecord) {
+        {
+            let mut guard = self.hot.write().await;
+            if let Some(existing) = guard.transfers.iter_mut().find(|t| t.id == tr.id) {
+                *existing = tr.clone();
+            } else {
+                if guard.transfers.len() >= MAX_TRANSFER_HISTORY {
+                    guard.transfers.pop_front();
+                }
+                guard.transfers.push_back(tr.clone());
+            }
+        }
+        let _ = self.events_tx.send(LiveStreamItem::Transfer(tr));
     }
 }
 
@@ -225,7 +274,7 @@ fn peer_lan_url(node: &NodeSummary) -> Option<String> {
         .or_else(|| node.capabilities.relay.as_ref().map(|r| r.url.clone()))
 }
 
-async fn refresh_once(state: &ControlState) {
+async fn refresh_once(state: &ControlState, include_cache_tiers: bool) {
     let t0 = Instant::now();
     let Ok(resp) = fetch_mesh_nodes(&state.host).await else {
         return;
@@ -261,11 +310,15 @@ async fn refresh_once(state: &ControlState) {
         }
     }
 
-    let cfg = Config::load().unwrap_or_default();
-    let cache_tiers = build_tiered_cas(&cfg, &state.host, state.self_node_id.as_deref())
-        .await
-        .ok()
-        .map(|(_, tiers)| tiers);
+    let cache_tiers = if include_cache_tiers {
+        let cfg = Config::load().unwrap_or_default();
+        build_tiered_cas(&cfg, &state.host, state.self_node_id.as_deref())
+            .await
+            .ok()
+            .map(|(_, tiers)| tiers)
+    } else {
+        None
+    };
 
     let recent_jobs = fetch_recent_jobs(&state.host, 15).await.unwrap_or_default();
 
@@ -347,6 +400,7 @@ async fn refresh_once(state: &ControlState) {
         let mut guard = state.hot.write().await;
         guard.nodes = Some(LocalNodesSnapshot {
             nodes: resp.nodes,
+            containers: resp.containers,
             direct_peers,
             upstream_rtt_ms: Some(upstream_rtt_ms),
             updated_at_epoch_ms: ts,
@@ -476,15 +530,18 @@ pub async fn serve_local_control_forever(
         })
         .await;
 
-    // Background refresher keeps the peer table & LAN reachability probes hot every 2s.
+    // Background refresher keeps the peer table & LAN reachability probes hot every 750ms
+    // (cache tier probe runs on tick 0 and every 4th tick ~= 3s).
     let bg = state.clone();
     tokio::spawn(async move {
-        refresh_once(&bg).await;
+        refresh_once(&bg, true).await;
         let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick: u64 = 0;
         loop {
             ticker.tick().await;
-            refresh_once(&bg).await;
+            tick = tick.wrapping_add(1);
+            refresh_once(&bg, tick.is_multiple_of(4)).await;
         }
     });
 
@@ -492,6 +549,10 @@ pub async fn serve_local_control_forever(
         .route("/local/nodes", get(handle_local_nodes))
         .route("/local/cache", get(handle_local_cache))
         .route("/local/jobs", get(handle_local_jobs))
+        .route(
+            "/local/transfers",
+            get(handle_local_transfers_get).post(handle_local_transfers_post),
+        )
         .route(
             "/local/events",
             get(handle_local_events_get).post(handle_local_events_post),
@@ -502,6 +563,23 @@ pub async fn serve_local_control_forever(
 
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+async fn handle_local_transfers_get(State(state): State<ControlState>) -> impl IntoResponse {
+    let guard = state.hot.read().await;
+    let items: Vec<TransferRecord> = guard.transfers.iter().cloned().collect();
+    Json(items)
+}
+
+async fn handle_local_transfers_post(
+    State(state): State<ControlState>,
+    Json(mut tr): Json<TransferRecord>,
+) -> impl IntoResponse {
+    if tr.ts_epoch_ms == 0 {
+        tr.ts_epoch_ms = now_epoch_ms();
+    }
+    state.upsert_transfer(tr).await;
+    StatusCode::ACCEPTED
 }
 
 async fn handle_local_jobs(State(state): State<ControlState>) -> impl IntoResponse {
@@ -753,6 +831,25 @@ pub async fn try_local_events() -> Option<Vec<MeshEvent>> {
     serde_json::from_slice(&bytes).ok()
 }
 
+pub async fn try_local_transfers() -> Option<Vec<TransferRecord>> {
+    let bytes = local_http(Method::GET, "/local/transfers", Bytes::new()).await?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Non-blocking fire-and-forget transfer publisher to the local daemon (feeds `cloudbuild dash`).
+pub fn emit_local_transfer_bg(mut rec: TransferRecord) {
+    if rec.ts_epoch_ms == 0 {
+        rec.ts_epoch_ms = now_epoch_ms();
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if let Ok(payload) = serde_json::to_vec(&rec) {
+                let _ = local_http(Method::POST, "/local/transfers", Bytes::from(payload)).await;
+            }
+        });
+    }
+}
+
 /// Non-blocking fire-and-forget event publisher to the local daemon event bus (feeds `cloudbuild dash`).
 pub fn emit_local_event_bg(
     kind: impl Into<String>,
@@ -808,7 +905,10 @@ pub async fn try_local_direct_route(
 
 /// Convert a [`LocalNodesSnapshot`] into the standard [`NodesListResponse`].
 pub fn snapshot_to_nodes_response(snap: LocalNodesSnapshot) -> NodesListResponse {
-    NodesListResponse { nodes: snap.nodes }
+    NodesListResponse {
+        nodes: snap.nodes,
+        containers: snap.containers,
+    }
 }
 
 /// Suppress unused warning if caller only uses subset.

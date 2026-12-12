@@ -1,12 +1,12 @@
 //! `cloudbuild dash` — Real-time streaming Build Mesh TUI (ratatui + crossterm)
-//! and `--json` live NDJSON event stream.
+//! and `--json` live NDJSON event + transfer stream.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IsTerminal};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use cloudbuild_protocol::NodeSummary;
+use cloudbuild_protocol::{CloudContainerSummary, NodeSummary};
 use crossterm::event::{self, Event as CEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -28,35 +28,44 @@ use tokio::sync::mpsc;
 use crate::client::fetch_mesh_nodes;
 use crate::config::{Config, DEFAULT_RBE_LISTEN, HostConfig};
 use crate::local_mesh::{
-    DEFAULT_LOCAL_CONTROL_LISTEN, DirectPeerProbe, JobSummary, MeshEvent, fetch_recent_jobs,
-    try_local_cache, try_local_events, try_local_jobs, try_local_nodes,
+    DEFAULT_LOCAL_CONTROL_LISTEN, DirectPeerProbe, JobSummary, LiveStreamItem, MeshEvent,
+    TransferRecord, fetch_recent_jobs, try_local_cache, try_local_events, try_local_jobs,
+    try_local_nodes, try_local_transfers,
 };
 use crate::relay::{ResolvedCacheTierInfo, build_tiered_cas};
 
 const MAX_DISPLAY_EVENTS: usize = 300;
+const MAX_DISPLAY_TRANSFERS: usize = 120;
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const EVENT_FILTERS: &[&str] = &["all", "cache", "route", "job", "node", "system"];
 
 enum DashMsg {
     Snapshot {
         nodes: Vec<NodeSummary>,
+        containers: Vec<CloudContainerSummary>,
         direct_peers: BTreeMap<String, DirectPeerProbe>,
         tiers: Vec<ResolvedCacheTierInfo>,
         jobs: Vec<JobSummary>,
+        transfers: Vec<TransferRecord>,
         rbe_up: bool,
         control_up: bool,
         upstream_rtt_ms: Option<u64>,
     },
     Event(MeshEvent),
+    Transfer(TransferRecord),
 }
 
 struct DashApp {
     host_label: String,
+    self_node_id: Option<String>,
     nodes: Vec<NodeSummary>,
+    containers: Vec<CloudContainerSummary>,
     direct_peers: BTreeMap<String, DirectPeerProbe>,
     tiers: Vec<ResolvedCacheTierInfo>,
     jobs: Vec<JobSummary>,
     events: VecDeque<MeshEvent>,
+    transfers: VecDeque<TransferRecord>,
     table_state: TableState,
     filter_idx: usize,
     tick: usize,
@@ -66,19 +75,23 @@ struct DashApp {
     cache_hits: u64,
     cache_stores: u64,
     lan_routes: u64,
+    total_transferred_bytes: u64,
 }
 
 impl DashApp {
-    fn new(host_label: String) -> Self {
+    fn new(host_label: String, self_node_id: Option<String>) -> Self {
         let mut table_state = TableState::default();
         table_state.select(Some(0));
         Self {
             host_label,
+            self_node_id,
             nodes: Vec::new(),
+            containers: Vec::new(),
             direct_peers: BTreeMap::new(),
             tiers: Vec::new(),
             jobs: Vec::new(),
             events: VecDeque::new(),
+            transfers: VecDeque::new(),
             table_state,
             filter_idx: 0,
             tick: 0,
@@ -88,7 +101,12 @@ impl DashApp {
             cache_hits: 0,
             cache_stores: 0,
             lan_routes: 0,
+            total_transferred_bytes: 0,
         }
+    }
+
+    fn total_fleet_rows(&self) -> usize {
+        self.nodes.len() + self.containers.len()
     }
 
     fn push_event(&mut self, ev: MeshEvent) {
@@ -107,34 +125,51 @@ impl DashApp {
         self.events.push_front(ev);
     }
 
+    fn upsert_transfer(&mut self, tr: TransferRecord) {
+        if let Some(pos) = self.transfers.iter().position(|t| t.id == tr.id) {
+            let prev_bytes = self.transfers[pos].bytes;
+            if tr.bytes > prev_bytes {
+                self.total_transferred_bytes = self
+                    .total_transferred_bytes
+                    .saturating_add(tr.bytes - prev_bytes);
+            }
+            self.transfers[pos] = tr;
+        } else {
+            self.total_transferred_bytes = self.total_transferred_bytes.saturating_add(tr.bytes);
+            if self.transfers.len() >= MAX_DISPLAY_TRANSFERS {
+                self.transfers.pop_back();
+            }
+            self.transfers.push_front(tr);
+        }
+    }
+
     fn clamp_selection(&mut self) {
-        if self.nodes.is_empty() {
+        let len = self.total_fleet_rows();
+        if len == 0 {
             self.table_state.select(None);
         } else {
             let cur = self.table_state.selected().unwrap_or(0);
             self.table_state
-                .select(Some(cur.min(self.nodes.len().saturating_sub(1))));
+                .select(Some(cur.min(len.saturating_sub(1))));
         }
     }
 
     fn select_next(&mut self) {
-        if self.nodes.is_empty() {
+        let len = self.total_fleet_rows();
+        if len == 0 {
             return;
         }
         let cur = self.table_state.selected().unwrap_or(0);
-        self.table_state.select(Some((cur + 1) % self.nodes.len()));
+        self.table_state.select(Some((cur + 1) % len));
     }
 
     fn select_prev(&mut self) {
-        if self.nodes.is_empty() {
+        let len = self.total_fleet_rows();
+        if len == 0 {
             return;
         }
         let cur = self.table_state.selected().unwrap_or(0);
-        let prev = if cur == 0 {
-            self.nodes.len() - 1
-        } else {
-            cur - 1
-        };
+        let prev = if cur == 0 { len - 1 } else { cur - 1 };
         self.table_state.select(Some(prev));
     }
 
@@ -159,7 +194,7 @@ impl Drop for TerminalGuard {
 
 async fn check_tcp_open(addr: &str) -> bool {
     matches!(
-        tokio::time::timeout(Duration::from_millis(80), TcpStream::connect(addr)).await,
+        tokio::time::timeout(Duration::from_millis(60), TcpStream::connect(addr)).await,
         Ok(Ok(_))
     )
 }
@@ -170,23 +205,38 @@ async fn poll_snapshot(cfg: &Config, host: &HostConfig, force_hub: bool) -> Dash
         .as_ref()
         .map(|r| r.listen.as_str())
         .unwrap_or(DEFAULT_RBE_LISTEN);
-    let rbe_up = check_tcp_open(rbe_addr).await;
+
+    // Query local hot loopback endpoints concurrently (takes <2ms total when daemon is up!).
+    let (rbe_up, local_nodes, local_cache, local_jobs, local_xfers) = if !force_hub {
+        tokio::join!(
+            check_tcp_open(rbe_addr),
+            try_local_nodes(),
+            try_local_cache(),
+            try_local_jobs(),
+            try_local_transfers(),
+        )
+    } else {
+        (check_tcp_open(rbe_addr).await, None, None, None, None)
+    };
 
     let mut control_up = false;
     let mut nodes = Vec::new();
+    let mut containers = Vec::new();
     let mut direct_peers = BTreeMap::new();
     let mut upstream_rtt_ms = None;
 
-    if !force_hub && let Some(snap) = try_local_nodes().await {
+    if let Some(snap) = local_nodes {
         control_up = true;
         nodes = snap.nodes;
+        containers = snap.containers;
         direct_peers = snap.direct_peers;
         upstream_rtt_ms = snap.upstream_rtt_ms;
     } else if let Ok(resp) = fetch_mesh_nodes(host).await {
         nodes = resp.nodes;
+        containers = resp.containers;
     }
 
-    let tiers = if !force_hub && let Some(c) = try_local_cache().await {
+    let tiers = if let Some(c) = local_cache {
         control_up = true;
         c.tiers
     } else {
@@ -200,31 +250,40 @@ async fn poll_snapshot(cfg: &Config, host: &HostConfig, force_hub: bool) -> Dash
             .unwrap_or_default()
     };
 
-    let jobs = if !force_hub && let Some(j) = try_local_jobs().await {
+    let jobs = if let Some(j) = local_jobs {
         control_up = true;
         j
     } else {
         fetch_recent_jobs(host, 15).await.unwrap_or_default()
     };
 
+    let transfers = local_xfers.unwrap_or_default();
+
     DashMsg::Snapshot {
         nodes,
+        containers,
         direct_peers,
         tiers,
         jobs,
+        transfers,
         rbe_up,
         control_up,
         upstream_rtt_ms,
     }
 }
 
-/// Subscribe to the local daemon's live SSE event stream (`127.0.0.1:8981/local/events/stream`).
+/// Subscribe to the local daemon's live SSE event & transfer stream (`127.0.0.1:8981/local/events/stream`).
 /// Reconnects automatically if the daemon restarts.
 async fn spawn_sse_listener(tx: mpsc::UnboundedSender<DashMsg>) {
-    // Load initial recent event ring buffer first.
+    // Load initial recent ring buffers first.
     if let Some(history) = try_local_events().await {
         for ev in history {
             let _ = tx.send(DashMsg::Event(ev));
+        }
+    }
+    if let Some(xfers) = try_local_transfers().await {
+        for tr in xfers {
+            let _ = tx.send(DashMsg::Transfer(tr));
         }
     }
 
@@ -261,18 +320,28 @@ async fn spawn_sse_listener(tx: mpsc::UnboundedSender<DashMsg>) {
                         while let Some(pos) = buf.find('\n') {
                             let line = buf[..pos].trim_end_matches('\r').to_owned();
                             buf.drain(..=pos);
-                            if let Some(data) = line.strip_prefix("data:")
-                                && let Ok(ev) = serde_json::from_str::<MeshEvent>(data.trim())
-                                && tx.send(DashMsg::Event(ev)).is_err()
-                            {
-                                return;
+                            if let Some(data) = line.strip_prefix("data:") {
+                                let raw = data.trim();
+                                if let Ok(item) = serde_json::from_str::<LiveStreamItem>(raw) {
+                                    let msg = match item {
+                                        LiveStreamItem::Event(ev) => DashMsg::Event(ev),
+                                        LiveStreamItem::Transfer(tr) => DashMsg::Transfer(tr),
+                                    };
+                                    if tx.send(msg).is_err() {
+                                        return;
+                                    }
+                                } else if let Ok(ev) = serde_json::from_str::<MeshEvent>(raw)
+                                    && tx.send(DashMsg::Event(ev)).is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -290,14 +359,14 @@ pub async fn run_dash(
     let (tx, mut rx) = mpsc::unbounded_channel::<DashMsg>();
     let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel::<bool>();
 
-    // Background snapshot poller (every 1s, or immediately on `r` keypress).
+    // Fast 250ms loopback poller (reads hot local daemon cache in <2ms, or hub on `r`).
     let tx_poll = tx.clone();
     let cfg_poll = cfg.clone();
     let host_poll = host.clone();
     let poll_task = tokio::spawn(async move {
         let initial = poll_snapshot(&cfg_poll, &host_poll, false).await;
         let _ = tx_poll.send(initial);
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut ticker = tokio::time::interval(POLL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let force = tokio::select! {
@@ -314,7 +383,7 @@ pub async fn run_dash(
         }
     });
 
-    // Background real-time SSE event stream listener.
+    // Background real-time SSE event + transfer stream listener.
     let sse_task = tokio::spawn(spawn_sse_listener(tx));
 
     enable_raw_mode()?;
@@ -326,13 +395,17 @@ pub async fn run_dash(
     terminal.clear()?;
 
     let host_label = format!("{} ({})", host_name, host.url);
-    let mut app = DashApp::new(host_label);
+    let self_node_id = cfg
+        .agent
+        .as_ref()
+        .and_then(|a| a.name.as_ref().map(|n| n.as_str().to_owned()));
+    let mut app = DashApp::new(host_label, self_node_id);
     app.push_event(MeshEvent {
         ts_epoch_ms: now_ms(),
         kind: "system".to_owned(),
         level: "info".to_owned(),
         source: "dash".to_owned(),
-        message: "streaming build mesh telemetry & events".to_owned(),
+        message: "streaming live mesh telemetry, cloud containers & transfers (4Hz)".to_owned(),
     });
 
     loop {
@@ -340,29 +413,36 @@ pub async fn run_dash(
             match msg {
                 DashMsg::Snapshot {
                     nodes,
+                    containers,
                     direct_peers,
                     tiers,
                     jobs,
+                    transfers,
                     rbe_up,
                     control_up,
                     upstream_rtt_ms,
                 } => {
                     app.nodes = nodes;
+                    app.containers = containers;
                     app.direct_peers = direct_peers;
                     app.tiers = tiers;
                     app.jobs = jobs;
+                    for tr in transfers {
+                        app.upsert_transfer(tr);
+                    }
                     app.rbe_up = rbe_up;
                     app.control_up = control_up;
                     app.upstream_rtt_ms = upstream_rtt_ms;
                     app.clamp_selection();
                 }
                 DashMsg::Event(ev) => app.push_event(ev),
+                DashMsg::Transfer(tr) => app.upsert_transfer(tr),
             }
         }
 
         terminal.draw(|f| draw_ui(f, &mut app))?;
 
-        if event::poll(Duration::from_millis(120))?
+        if event::poll(Duration::from_millis(80))?
             && let CEvent::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
@@ -372,7 +452,10 @@ pub async fn run_dash(
                 KeyCode::Down | KeyCode::Char('j') => app.select_next(),
                 KeyCode::Up | KeyCode::Char('k') => app.select_prev(),
                 KeyCode::Char('f') => app.cycle_filter(),
-                KeyCode::Char('c') => app.events.clear(),
+                KeyCode::Char('c') => {
+                    app.events.clear();
+                    app.transfers.clear();
+                }
                 KeyCode::Char('r') => {
                     let _ = refresh_tx.send(true);
                     app.push_event(MeshEvent {
@@ -399,7 +482,7 @@ async fn run_dash_ndjson(cfg: Config, host: HostConfig) -> Result<i32> {
     let tx_sse = tx.clone();
     let sse_task = tokio::spawn(spawn_sse_listener(tx_sse));
     let poll_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
             ticker.tick().await;
             let snap = poll_snapshot(&cfg, &host, false).await;
@@ -414,14 +497,19 @@ async fn run_dash_ndjson(cfg: Config, host: HostConfig) -> Result<i32> {
     enum StreamLine {
         Snapshot {
             nodes: Vec<NodeSummary>,
+            containers: Vec<CloudContainerSummary>,
             direct_peers: BTreeMap<String, DirectPeerProbe>,
             tiers: Vec<ResolvedCacheTierInfo>,
             jobs: Vec<JobSummary>,
+            transfers: Vec<TransferRecord>,
             rbe_up: bool,
             control_up: bool,
         },
         Event {
             event: MeshEvent,
+        },
+        Transfer {
+            transfer: TransferRecord,
         },
     }
 
@@ -429,13 +517,16 @@ async fn run_dash_ndjson(cfg: Config, host: HostConfig) -> Result<i32> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             msg = rx.recv() => match msg {
-                Some(DashMsg::Snapshot { nodes, direct_peers, tiers, jobs, rbe_up, control_up, .. }) => {
+                Some(DashMsg::Snapshot { nodes, containers, direct_peers, tiers, jobs, transfers, rbe_up, control_up, .. }) => {
                     println!("{}", serde_json::to_string(&StreamLine::Snapshot {
-                        nodes, direct_peers, tiers, jobs, rbe_up, control_up
+                        nodes, containers, direct_peers, tiers, jobs, transfers, rbe_up, control_up
                     })?);
                 }
                 Some(DashMsg::Event(event)) => {
                     println!("{}", serde_json::to_string(&StreamLine::Event { event })?);
+                }
+                Some(DashMsg::Transfer(transfer)) => {
+                    println!("{}", serde_json::to_string(&StreamLine::Transfer { transfer })?);
                 }
                 None => break,
             }
@@ -453,8 +544,8 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut DashApp) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Percentage(52),
-            Constraint::Min(8),
+            Constraint::Percentage(50),
+            Constraint::Min(9),
             Constraint::Length(1),
         ])
         .split(area);
@@ -463,23 +554,29 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut DashApp) {
 
     let mid = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(63), Constraint::Percentage(37)])
+        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
         .split(root[1]);
     draw_nodes_table(f, app, mid[0]);
 
     let right_col = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
         .split(mid[1]);
     draw_selected_node(f, app, right_col[0]);
     draw_cache_tiers(f, app, right_col[1]);
 
     let bot = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
         .split(root[2]);
     draw_event_stream(f, app, bot[0]);
-    draw_jobs_panel(f, app, bot[1]);
+
+    let bot_right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .split(bot[1]);
+    draw_transfers_panel(f, app, bot_right[0]);
+    draw_jobs_panel(f, app, bot_right[1]);
 
     draw_footer(f, app, root[3]);
 }
@@ -493,18 +590,29 @@ fn draw_header(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .iter()
         .filter(|n| n.online)
         .map(|n| n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0))
-        .sum();
+        .sum::<u32>()
+        + app
+            .containers
+            .iter()
+            .map(|c| c.active_sessions)
+            .sum::<u32>();
     let lan_count = app.direct_peers.values().filter(|p| p.direct).count();
+    let cloud_running = app
+        .containers
+        .iter()
+        .filter(|c| c.status == "running")
+        .count();
+    let cloud_total = app.containers.len();
 
     let rbe_badge = if app.rbe_up {
-        Span::styled("RBE :8980 ●", Style::default().fg(Color::Green))
+        Span::styled("RBE ●", Style::default().fg(Color::Green))
     } else {
-        Span::styled("RBE :8980 ○", Style::default().fg(Color::DarkGray))
+        Span::styled("RBE ○", Style::default().fg(Color::DarkGray))
     };
     let ctrl_badge = if app.control_up {
-        Span::styled("LAN :8981 ●", Style::default().fg(Color::Cyan))
+        Span::styled("LAN ●", Style::default().fg(Color::Cyan))
     } else {
-        Span::styled("LAN :8981 ○", Style::default().fg(Color::DarkGray))
+        Span::styled("LAN ○", Style::default().fg(Color::DarkGray))
     };
     let jobs_badge = if active_jobs > 0 {
         Span::styled(
@@ -515,6 +623,21 @@ fn draw_header(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         )
     } else {
         Span::styled("idle", Style::default().fg(Color::DarkGray))
+    };
+    let cloud_badge = if cloud_running > 0 {
+        Span::styled(
+            format!(" · ☁ {cloud_running}/{cloud_total}"),
+            Style::default()
+                .fg(Color::Rgb(249, 115, 22))
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if cloud_total > 0 {
+        Span::styled(
+            format!(" · ☁ {cloud_total} warm"),
+            Style::default().fg(Color::Cyan),
+        )
+    } else {
+        Span::styled(" · ☁ 0", Style::default().fg(Color::DarkGray))
     };
 
     let line = Line::from(vec![
@@ -530,19 +653,21 @@ fn draw_header(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
             Style::default().fg(Color::Green),
         ),
         Span::styled(
-            format!(" · {offline} off · {lan_count} LAN  "),
+            format!(" · {offline} off · {lan_count} LAN"),
             Style::default().fg(Color::DarkGray),
         ),
-        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        cloud_badge,
+        Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
         jobs_badge,
         Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
         rbe_badge,
-        Span::raw("  "),
+        Span::raw(" "),
         ctrl_badge,
         Span::styled(
             format!(
-                "  │ hits:{} stores:{} lan:{}",
-                app.cache_hits, app.cache_stores, app.lan_routes
+                "  │ xfer:{} hits:{}",
+                format_bytes(app.total_transferred_bytes),
+                app.cache_hits
             ),
             Style::default().fg(Color::Gray),
         ),
@@ -563,7 +688,8 @@ fn draw_header(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
 fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     let header_cells = [
         "NODE",
-        "LINK",
+        "STATUS",
+        "LATENCY",
         "PLATFORM",
         "SLOTS",
         "RAM",
@@ -580,22 +706,36 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     });
     let header = Row::new(header_cells).height(1);
 
-    let rows: Vec<Row> = app
+    let mut rows: Vec<Row> = app
         .nodes
         .iter()
         .map(|n| {
-            let (link_text, link_style) = if n.online {
-                match app.direct_peers.get(n.node_id.as_str()) {
-                    Some(p) if p.direct => (
-                        format!("● LAN {}ms", p.latency_ms),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    _ => ("● HUB".to_owned(), Style::default().fg(Color::Green)),
-                }
+            let (status_text, status_style) = if n.online {
+                ("● online", Style::default().fg(Color::Green))
             } else {
-                ("○ OFF".to_owned(), Style::default().fg(Color::DarkGray))
+                ("○ offline", Style::default().fg(Color::DarkGray))
+            };
+            let (lat_text, lat_style) = if !n.online {
+                ("-".to_owned(), Style::default().fg(Color::DarkGray))
+            } else if app
+                .self_node_id
+                .as_deref()
+                .is_some_and(|me| me.eq_ignore_ascii_case(n.node_id.as_str()))
+            {
+                ("local".to_owned(), Style::default().fg(Color::DarkGray))
+            } else if let Some(p) = app.direct_peers.get(n.node_id.as_str())
+                && p.direct
+            {
+                (
+                    format!("{}ms lan", p.latency_ms),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if let Some(ms) = app.upstream_rtt_ms {
+                (format!("{ms}ms hub"), Style::default().fg(Color::DarkGray))
+            } else {
+                ("hub".to_owned(), Style::default().fg(Color::DarkGray))
             };
 
             let active = n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
@@ -658,7 +798,8 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
 
             Row::new(vec![
                 Cell::from(n.node_id.as_str()).style(name_style),
-                Cell::from(link_text).style(link_style),
+                Cell::from(status_text).style(status_style),
+                Cell::from(lat_text).style(lat_style),
                 Cell::from(format!("{}/{}", n.capabilities.os, n.capabilities.arch)),
                 Cell::from(slots).style(slots_style),
                 Cell::from(ram),
@@ -668,16 +809,69 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
         })
         .collect();
 
+    // Append active / warm Cloudflare Containers right into the Fleet table!
+    for c in &app.containers {
+        let is_running = c.status == "running";
+        let (st_text, st_style) = if is_running {
+            (
+                "● running",
+                Style::default()
+                    .fg(Color::Rgb(249, 115, 22))
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            ("◐ warm", Style::default().fg(Color::Cyan))
+        };
+        let lat = match app.upstream_rtt_ms {
+            Some(ms) => format!("{ms}ms cf"),
+            None => "cloud".to_owned(),
+        };
+        let slots = if is_running {
+            format!("█ {}/1", c.active_sessions)
+        } else {
+            "░ 0/1".to_owned()
+        };
+        rows.push(Row::new(vec![
+            Cell::from(format!("☁ {}", c.workspace_id)).style(
+                Style::default()
+                    .fg(Color::Rgb(249, 115, 22))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Cell::from(st_text).style(st_style),
+            Cell::from(lat).style(Style::default().fg(Color::DarkGray)),
+            Cell::from("linux/x86_64"),
+            Cell::from(slots).style(if is_running {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            }),
+            Cell::from("cf"),
+            Cell::from("-"),
+            Cell::from(format!("cloudflare-container ({} jobs)", c.total_jobs)),
+        ]));
+    }
+
+    let title = if app.containers.is_empty() {
+        " Mesh Fleet ".to_owned()
+    } else {
+        format!(
+            " Mesh Fleet ({} nodes · {} cloud containers) ",
+            app.nodes.len(),
+            app.containers.len()
+        )
+    };
+
     let table = Table::new(
         rows,
         [
             Constraint::Length(13),
-            Constraint::Length(12),
-            Constraint::Length(14),
             Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(14),
             Constraint::Length(9),
+            Constraint::Length(8),
             Constraint::Length(6),
-            Constraint::Min(14),
+            Constraint::Min(12),
         ],
     )
     .header(header)
@@ -686,7 +880,7 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray))
             .title(Span::styled(
-                " Mesh Nodes ",
+                title,
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
@@ -703,83 +897,108 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
 }
 
 fn draw_selected_node(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
-    let lines = if let Some(idx) = app.table_state.selected()
-        && let Some(n) = app.nodes.get(idx)
-    {
-        let mut out = vec![Line::from(vec![
-            Span::styled("Host: ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!(
-                "{} ({}c · {} jobs total)",
-                n.capabilities.hostname, n.capabilities.cpu_cores, n.total_jobs
-            )),
-        ])];
-        if !n.capabilities.gpus.is_empty() {
-            let gpu_str = n
-                .capabilities
-                .gpus
-                .iter()
-                .map(|g| match g.vram_mb {
-                    Some(v) => format!("{} ({}G)", g.model, v / 1024),
-                    None => g.model.clone(),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push(Line::from(vec![
-                Span::styled("GPU:  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(gpu_str, Style::default().fg(Color::Magenta)),
-            ]));
-        }
-        if let Some(sc) = &n.capabilities.storage {
-            out.push(Line::from(vec![
-                Span::styled("CAS:  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!(
-                        "{} ({:.1}/{:.0}G)",
-                        sc.url,
-                        sc.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                        sc.max_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    let sel = app.table_state.selected();
+    let (title, lines) = match sel {
+        Some(idx) if idx < app.nodes.len() => {
+            let n = &app.nodes[idx];
+            let mut out = vec![Line::from(vec![
+                Span::styled("Host: ", Style::default().fg(Color::DarkGray)),
+                Span::raw(format!(
+                    "{} ({}c · {} jobs total)",
+                    n.capabilities.hostname, n.capabilities.cpu_cores, n.total_jobs
+                )),
+            ])];
+            if !n.capabilities.gpus.is_empty() {
+                let gpu_str = n
+                    .capabilities
+                    .gpus
+                    .iter()
+                    .map(|g| match g.vram_mb {
+                        Some(v) => format!("{} ({}G)", g.model, v / 1024),
+                        None => g.model.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push(Line::from(vec![
+                    Span::styled("GPU:  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(gpu_str, Style::default().fg(Color::Magenta)),
+                ]));
+            }
+            if let Some(sc) = &n.capabilities.storage {
+                out.push(Line::from(vec![
+                    Span::styled("CAS:  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!(
+                            "{} ({:.1}/{:.0}G)",
+                            sc.url,
+                            sc.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            sc.max_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                        ),
+                        Style::default().fg(Color::Green),
                     ),
-                    Style::default().fg(Color::Green),
-                ),
-            ]));
+                ]));
+            }
+            if let Some(rc) = &n.capabilities.relay {
+                out.push(Line::from(vec![
+                    Span::styled("Relay:", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!(" {} -> {}", rc.url, rc.upstream),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                ]));
+            }
+            if let Some(t) = &n.telemetry
+                && !t.warm_workspaces.is_empty()
+            {
+                out.push(Line::from(vec![
+                    Span::styled("Warm: ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(format!("{} workspaces", t.warm_workspaces.len())),
+                ]));
+            }
+            if !n.capabilities.toolchains.is_empty() {
+                out.push(Line::from(vec![
+                    Span::styled("Tools:", Style::default().fg(Color::DarkGray)),
+                    Span::raw(format!(" {}", n.capabilities.toolchains.join(", "))),
+                ]));
+            }
+            (format!(" Node: {} ", n.node_id), out)
         }
-        if let Some(rc) = &n.capabilities.relay {
-            out.push(Line::from(vec![
-                Span::styled("Relay:", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!(" {} -> {}", rc.url, rc.upstream),
-                    Style::default().fg(Color::Cyan),
-                ),
-            ]));
+        Some(idx) if idx - app.nodes.len() < app.containers.len() => {
+            let c = &app.containers[idx - app.nodes.len()];
+            let out = vec![
+                Line::from(vec![
+                    Span::styled("Type:      ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "Cloudflare Container (BuildBox DO)",
+                        Style::default().fg(Color::Rgb(249, 115, 22)),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Workspace: ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(c.workspace_id.clone()),
+                ]),
+                Line::from(vec![
+                    Span::styled("Status:    ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(format!(
+                        "{} ({} active, {} total jobs)",
+                        c.status, c.active_sessions, c.total_jobs
+                    )),
+                ]),
+                Line::from(vec![
+                    Span::styled("Started:   ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(c.started_at.clone()),
+                ]),
+            ];
+            (format!(" Cloud Container: {} ", c.workspace_id), out)
         }
-        if let Some(t) = &n.telemetry
-            && !t.warm_workspaces.is_empty()
-        {
-            out.push(Line::from(vec![
-                Span::styled("Warm: ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!("{} workspaces", t.warm_workspaces.len())),
-            ]));
-        }
-        if !n.capabilities.toolchains.is_empty() {
-            out.push(Line::from(vec![
-                Span::styled("Tools:", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!(" {}", n.capabilities.toolchains.join(", "))),
-            ]));
-        }
-        out
-    } else {
-        vec![Line::from(Span::styled(
-            "Waiting for mesh telemetry...",
-            Style::default().fg(Color::DarkGray),
-        ))]
+        _ => (
+            " Node Inspector ".to_owned(),
+            vec![Line::from(Span::styled(
+                "Waiting for mesh telemetry...",
+                Style::default().fg(Color::DarkGray),
+            ))],
+        ),
     };
-
-    let title = app
-        .table_state
-        .selected()
-        .and_then(|i| app.nodes.get(i))
-        .map(|n| format!(" Node: {} ", n.node_id))
-        .unwrap_or_else(|| " Node Inspector ".to_owned());
 
     let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
         Block::default()
@@ -831,7 +1050,7 @@ fn draw_cache_tiers(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("{:<16} ", t.name),
+                        format!("{:<15} ", t.name),
                         Style::default().fg(Color::White),
                     ),
                     Span::styled(dot, style),
@@ -847,6 +1066,84 @@ fn draw_cache_tiers(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
             .border_style(Style::default().fg(Color::DarkGray))
             .title(Span::styled(
                 " Tiered Cache ",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )),
+    );
+    f.render_widget(p, area);
+}
+
+fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let max_lines = area.height.saturating_sub(2) as usize;
+    let active_count = app
+        .transfers
+        .iter()
+        .filter(|t| t.status == "active")
+        .count();
+    let lines: Vec<Line> = if app.transfers.is_empty() {
+        vec![Line::from(Span::styled(
+            "No transfers yet — syncs, artifacts & cache hits appear here.",
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else {
+        app.transfers
+            .iter()
+            .take(max_lines.max(1))
+            .map(|tr| {
+                let (icon, icon_color) = match tr.status.as_str() {
+                    "active" => ("▶", Color::Yellow),
+                    "done" => ("✓", Color::Green),
+                    _ => ("✗", Color::Red),
+                };
+                let size_str = match tr.total_bytes {
+                    Some(tot) if tr.status == "active" && tot > 0 => {
+                        format!("{}/{}", format_bytes(tr.bytes), format_bytes(tot))
+                    }
+                    _ => format_bytes(tr.bytes),
+                };
+                let rate_str = if tr.duration_ms >= 5 && tr.bytes > 0 {
+                    let bps = (tr.bytes as f64) / (tr.duration_ms as f64 / 1000.0);
+                    format!(" {}/s", format_bytes(bps as u64))
+                } else {
+                    String::new()
+                };
+                let route_color = match tr.kind.as_str() {
+                    "sync" => Color::Cyan,
+                    "artifact" => Color::Magenta,
+                    "cache" => Color::Green,
+                    _ => Color::Blue,
+                };
+                Line::from(vec![
+                    Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
+                    Span::styled(
+                        format!("{} ──▶ {} ", tr.from, tr.to),
+                        Style::default()
+                            .fg(route_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{size_str}{rate_str} "),
+                        Style::default().fg(Color::White),
+                    ),
+                    Span::styled(tr.label.clone(), Style::default().fg(Color::DarkGray)),
+                ])
+            })
+            .collect()
+    };
+
+    let title = if active_count > 0 {
+        format!(" Data Transfers ({active_count} active) ")
+    } else {
+        format!(" Data Transfers ({}) ", app.transfers.len())
+    };
+
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(Span::styled(
+                title,
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
@@ -980,9 +1277,28 @@ fn draw_footer(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         Span::raw(" clear  "),
         Span::styled("q", Style::default().fg(Color::Yellow)),
         Span::raw(" quit  "),
-        Span::styled(format!("│ {rtt}"), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("│ {rtt} · 4Hz"),
+            Style::default().fg(Color::DarkGray),
+        ),
     ]);
     f.render_widget(Paragraph::new(line), area);
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn now_ms() -> u64 {

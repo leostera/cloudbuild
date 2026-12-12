@@ -810,21 +810,27 @@ async fn handle_ping(
 }
 
 async fn handle_nodes(host_flag: Option<&str>, wide: bool, fresh: bool, json: bool) -> Result<i32> {
-    let (resp, direct_peers) = if !fresh
+    let local_cfg = Config::load().unwrap_or_default();
+    let self_node_id = local_cfg
+        .agent
+        .as_ref()
+        .and_then(|a| a.name.as_ref().map(|n| n.as_str().to_owned()));
+
+    let (resp, direct_peers, upstream_rtt_ms) = if !fresh
         && host_flag.is_none()
         && let Some(snap) = try_local_nodes().await
     {
         let peers = snap.direct_peers.clone();
-        (snapshot_to_nodes_response(snap), peers)
+        let rtt = snap.upstream_rtt_ms;
+        (snapshot_to_nodes_response(snap), peers, rtt)
     } else {
         let cwd = std::env::current_dir()?;
-        let cfg = Config::load()?;
         let proj = load_project_cloud_config(&cwd);
-        let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
-        (
-            fetch_mesh_nodes(&host).await?,
-            std::collections::BTreeMap::new(),
-        )
+        let (_name, host) = local_cfg.resolve_host(host_flag, proj.as_ref())?;
+        let started = std::time::Instant::now();
+        let resp = fetch_mesh_nodes(&host).await?;
+        let rtt = Some(started.elapsed().as_millis() as u64);
+        (resp, std::collections::BTreeMap::new(), rtt)
     };
     if json {
         print_json(&resp)?;
@@ -836,7 +842,7 @@ async fn handle_nodes(host_flag: Option<&str>, wide: bool, fresh: bool, json: bo
         println!(
             "{}",
             term.warn_badge(
-                "No mesh nodes registered yet — run `cloudbuild install` on a machine to join."
+                "No mesh nodes registered yet — run `cloudbuild daemon install` on a machine to join."
             )
         );
         return Ok(0);
@@ -849,13 +855,26 @@ async fn handle_nodes(host_flag: Option<&str>, wide: bool, fresh: bool, json: bo
     for n in &resp.nodes {
         let status = if n.online {
             online_count += 1;
-            match direct_peers.get(n.node_id.as_str()) {
-                Some(p) if p.direct => term.ok_badge(&format!("lan {}ms", p.latency_ms)),
-                _ => term.ok_badge("online"),
-            }
+            term.ok_badge("online")
         } else {
             offline_count += 1;
             term.off_badge("offline")
+        };
+        let latency = if !n.online {
+            term.dim("-")
+        } else if self_node_id
+            .as_deref()
+            .is_some_and(|me| me.eq_ignore_ascii_case(n.node_id.as_str()))
+        {
+            term.dim("local")
+        } else if let Some(p) = direct_peers.get(n.node_id.as_str())
+            && p.direct
+        {
+            term.cyan(&format!("{}ms lan", p.latency_ms))
+        } else if let Some(ms) = upstream_rtt_ms {
+            term.dim(&format!("{ms}ms hub"))
+        } else {
+            term.dim("hub")
         };
         let plat = format!("{}/{}", n.capabilities.os, n.capabilities.arch);
         let jobs = format!(
@@ -884,13 +903,16 @@ async fn handle_nodes(host_flag: Option<&str>, wide: bool, fresh: bool, json: bo
         } else {
             term.dim(n.node_id.as_str())
         };
-        rows.push(vec![node_label, status, plat, jobs, ram, load, tags_col]);
+        rows.push(vec![
+            node_label, status, latency, plat, jobs, ram, load, tags_col,
+        ]);
     }
 
     let headers: &[&str] = if wide {
         &[
             "NODE",
             "STATUS",
+            "LATENCY",
             "PLATFORM",
             "JOBS",
             "RAM",
@@ -898,7 +920,9 @@ async fn handle_nodes(host_flag: Option<&str>, wide: bool, fresh: bool, json: bo
             "TAGS / GPUS",
         ]
     } else {
-        &["NODE", "STATUS", "PLATFORM", "JOBS", "RAM", "LOAD", "TAGS"]
+        &[
+            "NODE", "STATUS", "LATENCY", "PLATFORM", "JOBS", "RAM", "LOAD", "TAGS",
+        ]
     };
     term.table(headers, &rows);
     let footer = if wide {

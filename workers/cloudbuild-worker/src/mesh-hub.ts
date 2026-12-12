@@ -58,6 +58,28 @@ export interface NodeSummaryJson {
   total_jobs: number;
 }
 
+export interface CloudContainerSummaryJson {
+  workspace_id: string;
+  instance_id: string;
+  status: "running" | "warm";
+  active_sessions: number;
+  total_jobs: number;
+  started_at: string;
+  last_seen_at: string;
+}
+
+interface TrackedContainer {
+  workspaceId: string;
+  instanceId: string;
+  activeSessions: number;
+  totalJobs: number;
+  startedAt: string;
+  lastSeenAt: string;
+  lastActivityMs: number;
+}
+
+const CONTAINER_WARM_TTL_MS = 10 * 60 * 1000;
+
 function safeClose(ws: WebSocket, code = 1000, reason = ""): void {
   const validCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
   try {
@@ -85,6 +107,7 @@ function parseWorkspaceId(raw: string | null): string {
 export class MeshHub extends DurableObject<WorkerEnv> {
   private readonly agents = new Map<string, ConnectedAgent>();
   private readonly pendingSessions = new Map<string, PendingSession>();
+  private readonly containers = new Map<string, TrackedContainer>();
   private historicalNodes: NodeSummaryJson[] | null = null;
   private historicalFetchedAtMs = 0;
   private historicalRefreshInFlight = false;
@@ -103,7 +126,21 @@ export class MeshHub extends DurableObject<WorkerEnv> {
 
     if (url.pathname === "/mesh/nodes" && request.method === "GET") {
       const nodes = await this.mergedNodeSummaries();
-      return Response.json({ nodes });
+      const containers = this.activeContainerSummaries();
+      return Response.json({ nodes, containers });
+    }
+
+    if (url.pathname === "/mesh/container-release" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { workspace_id?: string };
+      if (body.workspace_id) {
+        const entry = this.containers.get(body.workspace_id);
+        if (entry) {
+          entry.activeSessions = Math.max(0, entry.activeSessions - 1);
+          entry.lastActivityMs = Date.now();
+          entry.lastSeenAt = new Date(entry.lastActivityMs).toISOString();
+        }
+      }
+      return Response.json({ ok: true });
     }
 
     if (url.pathname === "/mesh/route-preview" && request.method === "POST") {
@@ -115,6 +152,30 @@ export class MeshHub extends DurableObject<WorkerEnv> {
     }
 
     return new Response("not found", { status: 404 });
+  }
+
+  private activeContainerSummaries(nowMs = Date.now()): CloudContainerSummaryJson[] {
+    const out: CloudContainerSummaryJson[] = [];
+    for (const [wsId, c] of this.containers.entries()) {
+      if (c.activeSessions === 0 && nowMs - c.lastActivityMs > CONTAINER_WARM_TTL_MS) {
+        this.containers.delete(wsId);
+        continue;
+      }
+      out.push({
+        workspace_id: c.workspaceId,
+        instance_id: c.instanceId,
+        status: c.activeSessions > 0 ? "running" : "warm",
+        active_sessions: c.activeSessions,
+        total_jobs: c.totalJobs,
+        started_at: c.startedAt,
+        last_seen_at: c.lastSeenAt,
+      });
+    }
+    out.sort((a, b) => {
+      if (a.status !== b.status) return a.status === "running" ? -1 : 1;
+      return b.last_seen_at.localeCompare(a.last_seen_at);
+    });
+    return out;
   }
 
   private liveNodes(nowMs = Date.now()): LiveNodeView[] {
@@ -387,6 +448,18 @@ export class MeshHub extends DurableObject<WorkerEnv> {
     }
 
     if (decision.kind === "container") {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const prev = this.containers.get(workspaceId);
+      this.containers.set(workspaceId, {
+        workspaceId,
+        instanceId: `cf:${workspaceId}`,
+        activeSessions: (prev?.activeSessions ?? 0) + 1,
+        totalJobs: (prev?.totalJobs ?? 0) + 1,
+        startedAt: prev?.startedAt ?? nowIso,
+        lastSeenAt: nowIso,
+        lastActivityMs: nowMs,
+      });
       const stub = this.env.BUILD_BOX.getByName(workspaceId);
       return stub.fetch(request);
     }

@@ -173,6 +173,16 @@ export class BuildBox extends DurableObject<WorkerEnv> {
       savedAtMs,
     };
     await this.ctx.storage.put(SNAPSHOT_KEY, record);
+    if (this.env.MESH_HUB) {
+      const hub = this.env.MESH_HUB.getByName("global");
+      await hub
+        .fetch("https://mesh-hub.internal/mesh/container-release", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ workspace_id: workspaceId }),
+        })
+        .catch(() => {});
+    }
     if (this.env.KEYSTONE) {
       await recordWorkspaceSnapshot(
         this.env.KEYSTONE,

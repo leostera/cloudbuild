@@ -375,9 +375,26 @@ pub struct NodeSummary {
     pub total_jobs: u64,
 }
 
+/// Active or warm Cloudflare Container (`BuildBox`) tracked by `MeshHub`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudContainerSummary {
+    pub workspace_id: String,
+    pub instance_id: String,
+    /// `"running"` while at least one WebSocket session is active, or `"warm"` while kept alive.
+    pub status: String,
+    #[serde(default)]
+    pub active_sessions: u32,
+    #[serde(default)]
+    pub total_jobs: u64,
+    pub started_at: String,
+    pub last_seen_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodesListResponse {
     pub nodes: Vec<NodeSummary>,
+    #[serde(default)]
+    pub containers: Vec<CloudContainerSummary>,
 }
 
 #[cfg(test)]

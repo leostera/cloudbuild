@@ -26,7 +26,9 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::config::HostConfig;
-use crate::local_mesh::{emit_local_event_bg, try_local_direct_route};
+use crate::local_mesh::{
+    TransferRecord, emit_local_event_bg, emit_local_transfer_bg, try_local_direct_route,
+};
 
 pub struct RpcClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -643,13 +645,87 @@ pub async fn run_remote_exec(
         })
         .await?;
 
+    let target_peer_name = routed_to
+        .as_deref()
+        .map(|s| {
+            let trimmed = s.trim_start_matches("direct:").trim_start_matches("node:");
+            trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or(trimmed)
+                .to_owned()
+        })
+        .unwrap_or_else(|| "remote".to_owned());
+
     let uploaded_blobs = diff.missing_blobs.len();
-    for hash in &diff.missing_blobs {
-        let local_path = scanned
-            .hash_to_path
-            .get(hash)
-            .with_context(|| format!("missing local file for hash {hash}"))?;
-        rpc.put_blob(*hash, local_path).await?;
+    if uploaded_blobs > 0 {
+        let total_sync_bytes: u64 = diff
+            .missing_blobs
+            .iter()
+            .filter_map(|h| scanned.hash_to_path.get(h))
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        let xfer_id = format!(
+            "sync-{}-{}",
+            scanned.workspace_id.as_str(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let label = format!("{} ({uploaded_blobs} files)", scanned.workspace_id.as_str());
+        let xfer_started = std::time::Instant::now();
+        emit_local_transfer_bg(TransferRecord {
+            id: xfer_id.clone(),
+            ts_epoch_ms: 0,
+            from: "local".to_owned(),
+            to: target_peer_name.clone(),
+            kind: "sync".to_owned(),
+            label: label.clone(),
+            bytes: 0,
+            total_bytes: Some(total_sync_bytes),
+            duration_ms: 0,
+            status: "active".to_owned(),
+        });
+
+        let mut sent_bytes: u64 = 0;
+        let mut last_emit = std::time::Instant::now();
+        for hash in &diff.missing_blobs {
+            let local_path = scanned
+                .hash_to_path
+                .get(hash)
+                .with_context(|| format!("missing local file for hash {hash}"))?;
+            let flen = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+            rpc.put_blob(*hash, local_path).await?;
+            sent_bytes = sent_bytes.saturating_add(flen);
+            if last_emit.elapsed() >= std::time::Duration::from_millis(250) {
+                last_emit = std::time::Instant::now();
+                emit_local_transfer_bg(TransferRecord {
+                    id: xfer_id.clone(),
+                    ts_epoch_ms: 0,
+                    from: "local".to_owned(),
+                    to: target_peer_name.clone(),
+                    kind: "sync".to_owned(),
+                    label: label.clone(),
+                    bytes: sent_bytes,
+                    total_bytes: Some(total_sync_bytes),
+                    duration_ms: xfer_started.elapsed().as_millis() as u64,
+                    status: "active".to_owned(),
+                });
+            }
+        }
+        emit_local_transfer_bg(TransferRecord {
+            id: xfer_id,
+            ts_epoch_ms: 0,
+            from: "local".to_owned(),
+            to: target_peer_name.clone(),
+            kind: "sync".to_owned(),
+            label,
+            bytes: sent_bytes,
+            total_bytes: Some(total_sync_bytes),
+            duration_ms: xfer_started.elapsed().as_millis() as u64,
+            status: "done".to_owned(),
+        });
     }
 
     let _applied = rpc
@@ -714,13 +790,54 @@ pub async fn run_remote_exec(
         .await?;
 
     let mut fetched_artifacts = Vec::new();
-    if exec_result.exit_code == 0 && req.fetch_artifacts {
+    if exec_result.exit_code == 0 && req.fetch_artifacts && !exec_result.artifacts.is_empty() {
+        let total_art_bytes: u64 = exec_result.artifacts.iter().map(|a| a.len).sum();
+        let xfer_id = format!(
+            "art-{}-{}",
+            scanned.workspace_id.as_str(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let label = format!(
+            "{} ({} artifacts)",
+            scanned.workspace_id.as_str(),
+            exec_result.artifacts.len()
+        );
+        let xfer_started = std::time::Instant::now();
+        emit_local_transfer_bg(TransferRecord {
+            id: xfer_id.clone(),
+            ts_epoch_ms: 0,
+            from: target_peer_name.clone(),
+            to: "local".to_owned(),
+            kind: "artifact".to_owned(),
+            label: label.clone(),
+            bytes: 0,
+            total_bytes: Some(total_art_bytes),
+            duration_ms: 0,
+            status: "active".to_owned(),
+        });
+        let mut recvd_bytes: u64 = 0;
         for art in &exec_result.artifacts {
             let dest = art.path.join_under(&ws_root);
             rpc.download_artifact(&scanned.workspace_id, &art.path, &dest)
                 .await?;
+            recvd_bytes = recvd_bytes.saturating_add(art.len);
             fetched_artifacts.push(art.path.clone());
         }
+        emit_local_transfer_bg(TransferRecord {
+            id: xfer_id,
+            ts_epoch_ms: 0,
+            from: target_peer_name,
+            to: "local".to_owned(),
+            kind: "artifact".to_owned(),
+            label,
+            bytes: recvd_bytes,
+            total_bytes: Some(total_art_bytes),
+            duration_ms: xfer_started.elapsed().as_millis() as u64,
+            status: "done".to_owned(),
+        });
     }
 
     rpc.close().await;
