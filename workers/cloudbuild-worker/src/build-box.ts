@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 import type { AuthEnv } from "./auth.ts";
+import type { MeshHub } from "./mesh-hub.ts";
 import {
   recordBuildSession,
   recordWorkspaceSnapshot,
@@ -61,6 +62,7 @@ export interface ContainerHandle {
 
 export interface WorkerEnv extends AuthEnv {
   BUILD_BOX: DurableObjectNamespace<BuildBox>;
+  MESH_HUB?: DurableObjectNamespace<MeshHub>;
   KEYSTONE?: KeystoneServiceRpc;
   DEFAULT_INSTANCE_TYPE?: string;
 }
@@ -128,6 +130,7 @@ export class BuildBox extends DurableObject<WorkerEnv> {
           startedAt: new Date().toISOString(),
           coldStart: !wasRunning,
           restoredSnapshot,
+          routedTo: `container:${imageName}`,
         }).catch((err) => console.warn("keystone metadata write failed", err)),
       );
     }

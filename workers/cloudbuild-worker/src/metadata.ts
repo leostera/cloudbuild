@@ -1,3 +1,5 @@
+import type { NodeCapabilities, NodeTelemetry } from "./mesh-router.ts";
+
 /** Minimal Workers RPC surface for a bound KeystoneDB service (`env.KEYSTONE`). */
 export type TupleItem = null | boolean | number | string | readonly TupleItem[];
 export type TupleKey = readonly TupleItem[];
@@ -46,6 +48,17 @@ export interface BuildSessionRecord {
   readonly startedAt: string;
   readonly coldStart: boolean;
   readonly restoredSnapshot: boolean;
+  readonly routedTo?: string | undefined;
+}
+
+export interface MeshNodeRecord {
+  readonly nodeId: string;
+  readonly online: boolean;
+  readonly capabilities: NodeCapabilities;
+  readonly telemetry: NodeTelemetry | null;
+  readonly connectedAt: string | null;
+  readonly lastSeenAt: string;
+  readonly totalJobs: number;
 }
 
 const TABLE_NAME = "cloudbuild";
@@ -174,6 +187,57 @@ export async function getBuildStats(keystone: KeystoneServiceRpc | undefined): P
     buildCount: buildCount.count,
     recentWorkspaces,
   };
+}
+
+export async function recordMeshNode(
+  keystone: KeystoneServiceRpc | undefined,
+  node: {
+    nodeId: string;
+    online: boolean;
+    capabilities: NodeCapabilities;
+    telemetry: NodeTelemetry | null;
+    connectedAt: string | null;
+    lastSeenAt: string;
+    incrementJobs?: boolean;
+  },
+): Promise<MeshNodeRecord | null> {
+  const db = openTable(keystone);
+  if (!db) return null;
+
+  const existing = await db.get(["mesh", "node", node.nodeId]);
+  const prev = existing.found ? (existing.value as unknown as MeshNodeRecord) : null;
+  const record: MeshNodeRecord = {
+    nodeId: node.nodeId,
+    online: node.online,
+    capabilities: node.capabilities,
+    telemetry: node.telemetry ?? prev?.telemetry ?? null,
+    connectedAt: node.online ? (node.connectedAt ?? prev?.connectedAt ?? node.lastSeenAt) : null,
+    lastSeenAt: node.lastSeenAt,
+    totalJobs: (prev?.totalJobs ?? 0) + (node.incrementJobs ? 1 : 0),
+  };
+  await db.put(["mesh", "node", node.nodeId], record as unknown as JsonValue);
+  return record;
+}
+
+export async function listMeshNodes(
+  keystone: KeystoneServiceRpc | undefined,
+  limit = 100,
+): Promise<MeshNodeRecord[]> {
+  const db = openTable(keystone);
+  if (!db) return [];
+  const res = await db.scan(["mesh", "node"], { limit: clampLimit(limit), direction: "asc" });
+  return res.entries.map((e) => e.value as unknown as MeshNodeRecord);
+}
+
+export async function getMeshNode(
+  keystone: KeystoneServiceRpc | undefined,
+  nodeId: string,
+): Promise<MeshNodeRecord | null> {
+  const db = openTable(keystone);
+  if (!db) return null;
+  const res = await db.get(["mesh", "node", nodeId]);
+  if (!res.found) return null;
+  return res.value as unknown as MeshNodeRecord;
 }
 
 function clampLimit(n: number): number {

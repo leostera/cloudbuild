@@ -58,6 +58,28 @@ impl HostConfig {
         }
     }
 
+    /// Normalize the configured URL into an HTTP(S) base URL without trailing `/ws` or `/`.
+    pub fn http_base_url(&self) -> Result<String> {
+        let trimmed = self.url.trim().trim_end_matches('/');
+        let base = if let Some(rest) = trimmed.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            trimmed.to_owned()
+        } else {
+            bail!(
+                "host url {:?} must start with ws://, wss://, http://, or https://",
+                self.url
+            );
+        };
+        Ok(base
+            .strip_suffix("/ws")
+            .unwrap_or(&base)
+            .trim_end_matches('/')
+            .to_owned())
+    }
+
     pub fn resolved_token(&self) -> Option<String> {
         if let Ok(env_tok) = std::env::var("CLOUDBUILD_TOKEN")
             && !env_tok.is_empty()

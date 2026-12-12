@@ -153,6 +153,7 @@ mod tests {
             fetch_artifacts: true,
             preserve_dirs: vec![RelPath::parse("node_modules").unwrap()],
             artifact_dirs: vec![RelPath::parse("dist").unwrap()],
+            constraints: Default::default(),
         },
     )
     .await

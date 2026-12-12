@@ -4,9 +4,18 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cloudbuild_protocol::{HostName, RelPath};
+use cloudbuild_protocol::{
+    ArchKind, CapabilityTag, FallbackPolicy, HostName, NodeId, OsKind, RelPath, RouteConstraints,
+};
 
-use crate::client::{RemoteExecRequest, RpcClient, run_remote_cargo, run_remote_exec};
+use crate::agent::{
+    AgentOptions, AgentServiceInstallOptions, agent_service_status, default_agent_state_dir,
+    detect_hostname, install_agent_service, run_agent_forever, uninstall_agent_service,
+};
+use crate::client::{
+    RemoteExecRequest, RpcClient, fetch_mesh_nodes, run_remote_cargo_with_constraints,
+    run_remote_exec,
+};
 use crate::config::{Config, HostConfig, load_project_cloud_config};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
@@ -33,8 +42,67 @@ struct Cli {
     #[arg(long, global = true)]
     fetch: bool,
 
+    /// Pin this build to a specific mesh node id (e.g. `--node mac-01`).
+    #[arg(long, global = true)]
+    node: Option<String>,
+
+    /// Require capability tags or toolchains on the build node (repeatable, e.g. `--require ios-signing`).
+    #[arg(long = "require", global = true, value_delimiter = ',')]
+    require_tags: Vec<String>,
+
+    /// Require a specific OS on the build node (`linux`, `macos`, `windows`).
+    #[arg(long, global = true)]
+    os: Option<String>,
+
+    /// Require a specific CPU architecture on the build node (`x86_64`, `aarch64`).
+    #[arg(long, global = true)]
+    arch: Option<String>,
+
+    /// Require a node with a GPU.
+    #[arg(long, global = true)]
+    gpu: bool,
+
+    /// Require at least this much RAM (MiB) on the build node.
+    #[arg(long = "min-ram-mb", global = true)]
+    min_ram_mb: Option<u64>,
+
+    /// Disable automatic Cloudflare Container fallback when no mesh agent matches.
+    #[arg(long = "no-container", global = true)]
+    no_container: bool,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+impl Cli {
+    fn route_constraints(&self) -> Result<RouteConstraints> {
+        let node = self.node.as_deref().map(NodeId::parse).transpose()?;
+        let require_tags = self
+            .require_tags
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(CapabilityTag::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        let os = self.os.as_deref().map(str::parse::<OsKind>).transpose()?;
+        let arch = self
+            .arch
+            .as_deref()
+            .map(str::parse::<ArchKind>)
+            .transpose()?;
+        Ok(RouteConstraints {
+            node,
+            require_tags,
+            os,
+            arch,
+            gpu: self.gpu,
+            min_memory_mb: self.min_ram_mb,
+            fallback: if self.no_container {
+                FallbackPolicy::None
+            } else {
+                FallbackPolicy::Container
+            },
+        })
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -74,6 +142,19 @@ enum Commands {
 
     /// Check connectivity and inspect remote host capabilities.
     Ping,
+
+    /// List registered machines in the CloudBuild Mesh Hub (online/offline, GPUs, tags, load).
+    Nodes {
+        /// Output raw JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Connect this machine outbound to a CloudBuild Mesh Hub or manage its OS background service.
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
 
     /// Manage the transparent `cargo` PATH shim (~/.cloudbuild/shims/cargo).
     Shim {
@@ -131,6 +212,58 @@ enum HostAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum AgentAction {
+    /// Run the mesh agent daemon in the foreground (connects outbound to the hub).
+    Run {
+        /// Node id advertised to the mesh hub (defaults to sanitized hostname).
+        #[arg(long, env = "CLOUDBUILD_NODE_NAME")]
+        name: Option<String>,
+
+        /// Declared capability tags (repeatable or comma-separated, e.g. `--tag ios-signing,xcode`).
+        #[arg(long = "tag", value_delimiter = ',', env = "CLOUDBUILD_TAGS")]
+        tags: Vec<String>,
+
+        /// Directory for CAS blobs and remote workspaces on this machine.
+        #[arg(long, env = "CLOUDBUILD_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+
+        /// Optional Docker image to isolate builds inside.
+        #[arg(long, env = "CLOUDBUILD_DOCKER_IMAGE")]
+        docker: Option<String>,
+
+        /// Maximum concurrent build jobs accepted by this machine.
+        #[arg(long, default_value_t = 4, env = "CLOUDBUILD_MAX_CONCURRENCY")]
+        max_concurrency: u32,
+    },
+    /// Install & start a persistent OS service (`launchd` on macOS, `systemd --user` on Linux).
+    Install {
+        /// Node id advertised to the mesh hub (defaults to sanitized hostname).
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Declared capability tags (repeatable or comma-separated, e.g. `--tag ios-signing,xcode`).
+        #[arg(long = "tag", value_delimiter = ',')]
+        tags: Vec<String>,
+
+        /// Directory for CAS blobs and remote workspaces on this machine.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+
+        /// Optional Docker image to isolate builds inside.
+        #[arg(long)]
+        docker: Option<String>,
+
+        /// Maximum concurrent build jobs accepted by this machine.
+        #[arg(long, default_value_t = 4)]
+        max_concurrency: u32,
+    },
+    /// Stop and remove the installed OS background service.
+    Uninstall,
+    /// Show status of the installed OS background service.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
 enum ShimAction {
     /// Install transparent shims in ~/.cloudbuild/shims/ (default: cargo,bun,vite).
     Install {
@@ -182,6 +315,7 @@ async fn run() -> Result<i32> {
     };
 
     let cli = Cli::parse_from(cli_args);
+    let constraints = cli.route_constraints()?;
 
     match cli.command {
         Commands::Serve {
@@ -213,11 +347,13 @@ async fn run() -> Result<i32> {
             let cfg = Config::load()?;
             let proj = load_project_cloud_config(&cwd);
             let (name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
-            let mut rpc = RpcClient::connect(&host, None).await?;
+            let mut rpc = RpcClient::connect_with_constraints(&host, None, &constraints).await?;
             let info = rpc.host_info().await?;
+            let routed = rpc.routed_to().unwrap_or("direct");
             println!(
-                "host={} url={} target={} runner={:?} cpus={} rustc={}",
+                "host={} routed_to={} url={} target={} runner={:?} cpus={} rustc={}",
                 name,
+                routed,
                 host.url,
                 info.target_triple,
                 info.runner,
@@ -229,6 +365,73 @@ async fn run() -> Result<i32> {
             );
             Ok(0)
         }
+        Commands::Nodes { json } => {
+            let cwd = std::env::current_dir()?;
+            let cfg = Config::load()?;
+            let proj = load_project_cloud_config(&cwd);
+            let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
+            let resp = fetch_mesh_nodes(&host).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                return Ok(0);
+            }
+            if resp.nodes.is_empty() {
+                println!(
+                    "no mesh nodes registered yet (run `cloudbuild agent run` on a machine to join)"
+                );
+                return Ok(0);
+            }
+            println!(
+                "{:<20} {:<8} {:<14} {:<10} {:<14} {:<10} TAGS / GPUS",
+                "NODE", "STATUS", "PLATFORM", "JOBS", "RAM FREE/TOT", "LOAD"
+            );
+            for n in &resp.nodes {
+                let status = if n.online { "online" } else { "offline" };
+                let plat = format!("{}/{}", n.capabilities.os, n.capabilities.arch);
+                let jobs = format!(
+                    "{}/{}",
+                    n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0),
+                    n.capabilities.max_concurrency
+                );
+                let ram = match &n.telemetry {
+                    Some(t) => format!(
+                        "{:.1}/{:.1}G",
+                        t.free_memory_mb as f64 / 1024.0,
+                        n.capabilities.total_memory_mb as f64 / 1024.0
+                    ),
+                    None => format!("-/{:.1}G", n.capabilities.total_memory_mb as f64 / 1024.0),
+                };
+                let load = match &n.telemetry {
+                    Some(t) => format!("{:.2}", t.load_avg_1m),
+                    None => "-".to_string(),
+                };
+                let mut extras: Vec<String> = n
+                    .capabilities
+                    .tags
+                    .iter()
+                    .map(|t| t.as_str().to_string())
+                    .collect();
+                for gpu in &n.capabilities.gpus {
+                    let g = match gpu.vram_mb {
+                        Some(v) => format!("gpu:{} ({}G)", gpu.model, v / 1024),
+                        None => format!("gpu:{}", gpu.model),
+                    };
+                    extras.push(g);
+                }
+                println!(
+                    "{:<20} {:<8} {:<14} {:<10} {:<14} {:<10} {}",
+                    n.node_id.as_str(),
+                    status,
+                    plat,
+                    jobs,
+                    ram,
+                    load,
+                    extras.join(", ")
+                );
+            }
+            Ok(0)
+        }
+        Commands::Agent { action } => handle_agent_action(cli.host.as_deref(), action).await,
         Commands::Shim { action } => handle_shim_action(action),
         Commands::Exec {
             preserve_dirs,
@@ -260,6 +463,7 @@ async fn run() -> Result<i32> {
                     fetch_artifacts,
                     preserve_dirs,
                     artifact_dirs,
+                    constraints,
                 },
             )
             .await?;
@@ -281,8 +485,86 @@ async fn run() -> Result<i32> {
                         ..
                     }
                 );
-            let summary = run_remote_cargo(&host, &cwd, args, fetch).await?;
+            let summary =
+                run_remote_cargo_with_constraints(&host, &cwd, args, fetch, constraints).await?;
             Ok(summary.exit_code)
+        }
+    }
+}
+
+async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Result<i32> {
+    match action {
+        AgentAction::Run {
+            name,
+            tags,
+            state_dir,
+            docker,
+            max_concurrency,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let cfg = Config::load()?;
+            let proj = load_project_cloud_config(&cwd);
+            let (_host_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+            let node_id = match name {
+                Some(n) => NodeId::parse(n)?,
+                None => NodeId::from_hostname(&detect_hostname()),
+            };
+            let parsed_tags = tags
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(CapabilityTag::parse)
+                .collect::<Result<Vec<_>, _>>()?;
+            let state_dir = state_dir.unwrap_or_else(default_agent_state_dir);
+            run_agent_forever(AgentOptions {
+                host,
+                node_id,
+                tags: parsed_tags,
+                state_dir,
+                docker_image: docker,
+                max_concurrency,
+            })
+            .await?;
+            Ok(0)
+        }
+        AgentAction::Install {
+            name,
+            tags,
+            state_dir,
+            docker,
+            max_concurrency,
+        } => {
+            let node_id = match name {
+                Some(n) => NodeId::parse(n)?,
+                None => NodeId::from_hostname(&detect_hostname()),
+            };
+            let parsed_tags = tags
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(CapabilityTag::parse)
+                .collect::<Result<Vec<_>, _>>()?;
+            let state_dir = state_dir.unwrap_or_else(default_agent_state_dir);
+            let path = install_agent_service(&AgentServiceInstallOptions {
+                host_name: host_flag.map(ToOwned::to_owned),
+                node_id: node_id.clone(),
+                tags: parsed_tags,
+                state_dir,
+                docker_image: docker,
+                max_concurrency,
+            })?;
+            println!(
+                "installed and started cloudbuild agent `{}` ({})",
+                node_id,
+                path.display()
+            );
+            Ok(0)
+        }
+        AgentAction::Uninstall => {
+            uninstall_agent_service()?;
+            Ok(0)
+        }
+        AgentAction::Status => {
+            println!("{}", agent_service_status()?);
+            Ok(0)
         }
     }
 }
@@ -317,6 +599,7 @@ async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {
             fetch_artifacts,
             preserve_dirs,
             artifact_dirs,
+            constraints: RouteConstraints::default(),
         },
     )
     .await?;

@@ -1,4 +1,5 @@
 pub mod frame;
+pub mod mesh;
 pub mod rpc;
 pub mod types;
 
@@ -6,6 +7,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 
 pub use frame::{BinaryFrame, FrameError, FrameKind};
+pub use mesh::{
+    ArchKind, CapabilityTag, FallbackPolicy, GpuInfo, MeshAgentMessage, MeshHubMessage,
+    NodeCapabilities, NodeId, NodeSummary, NodeTelemetry, NodesListResponse, OsKind,
+    RouteConstraints,
+};
 pub use rpc::{
     ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BlobPutParams, BlobPutResult, ColorMode,
     DigestFunction, ExecCancelParams, ExecOutputParams, ExecPhase, ExecRunParams, ExecRunResult,

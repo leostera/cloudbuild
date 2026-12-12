@@ -31,11 +31,19 @@
       {
         "name": "BUILD_BOX",
         "class_name": "BuildBox"
+      },
+      {
+        "name": "MESH_HUB",
+        "class_name": "MeshHub"
       }
     ]
   },
   "exports": {
     "BuildBox": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "MeshHub": {
       "type": "durable-object",
       "storage": "sqlite"
     }

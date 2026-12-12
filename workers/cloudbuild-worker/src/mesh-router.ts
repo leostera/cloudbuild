@@ -1,0 +1,394 @@
+export type OsKind = "linux" | "macos" | "windows";
+export type ArchKind = "x86_64" | "aarch64";
+export type FallbackPolicy = "container" | "none";
+
+export interface GpuInfo {
+  readonly vendor: string;
+  readonly model: string;
+  readonly vram_mb?: number | undefined;
+}
+
+export interface NodeCapabilities {
+  readonly node_id: string;
+  readonly hostname: string;
+  readonly os: OsKind;
+  readonly arch: ArchKind;
+  readonly cpu_cores: number;
+  readonly total_memory_mb: number;
+  readonly gpus: readonly GpuInfo[];
+  readonly toolchains: readonly string[];
+  readonly tags: readonly string[];
+  readonly max_concurrency: number;
+  readonly protocol_version: number;
+}
+
+export interface NodeTelemetry {
+  readonly load_avg_1m: number;
+  readonly free_memory_mb: number;
+  readonly disk_free_gb: number;
+  readonly active_jobs: number;
+  readonly warm_workspaces: readonly string[];
+  readonly uptime_secs: number;
+}
+
+export interface LiveNodeView {
+  readonly node_id: string;
+  readonly online: boolean;
+  readonly capabilities: NodeCapabilities;
+  readonly telemetry: NodeTelemetry | null;
+  readonly connected_at: string | null;
+  readonly last_seen_at: string;
+  readonly last_heartbeat_ms: number;
+  readonly total_jobs: number;
+}
+
+export interface RouteConstraints {
+  readonly node?: string | undefined;
+  readonly require_tags: readonly string[];
+  readonly os?: OsKind | undefined;
+  readonly arch?: ArchKind | undefined;
+  readonly gpu: boolean;
+  readonly min_memory_mb?: number | undefined;
+  readonly fallback: FallbackPolicy;
+}
+
+export type RouteDecision =
+  | {
+      readonly kind: "agent";
+      readonly node_id: string;
+      readonly score: number;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "container";
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "reject";
+      readonly status: number;
+      readonly reason: string;
+    };
+
+export const NODE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const CAPABILITY_TAG_RE = /^[a-z0-9][a-z0-9._:/-]{0,63}$/;
+export const HEARTBEAT_STALE_MS = 45_000;
+
+const CONTAINER_BUILTIN_TAGS = new Set<string>([
+  "linux",
+  "x86_64",
+  "cargo",
+  "rustc",
+  "rust",
+  "bun",
+  "node",
+  "vite",
+  "container",
+]);
+
+export function parseOsKind(raw: string | null | undefined): OsKind | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === "linux") return "linux";
+  if (v === "macos" || v === "darwin" || v === "osx") return "macos";
+  if (v === "windows" || v === "win32") return "windows";
+  return undefined;
+}
+
+export function parseArchKind(raw: string | null | undefined): ArchKind | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === "x86_64" || v === "amd64") return "x86_64";
+  if (v === "aarch64" || v === "arm64") return "aarch64";
+  return undefined;
+}
+
+export function parseFallbackPolicy(raw: string | null | undefined): FallbackPolicy {
+  if (!raw) return "container";
+  return raw.trim().toLowerCase() === "none" ? "none" : "container";
+}
+
+export function parseConstraintsFromHeaders(
+  headers: Headers,
+): { ok: true; constraints: RouteConstraints } | { ok: false; error: string } {
+  const rawNode = headers.get("X-Cloudbuild-Node")?.trim();
+  if (rawNode && !NODE_ID_RE.test(rawNode)) {
+    return { ok: false, error: `invalid X-Cloudbuild-Node "${rawNode}"` };
+  }
+
+  const rawOs = headers.get("X-Cloudbuild-Os")?.trim();
+  const os = rawOs ? parseOsKind(rawOs) : undefined;
+  if (rawOs && !os) {
+    return { ok: false, error: `invalid X-Cloudbuild-Os "${rawOs}" (expected linux, macos, windows)` };
+  }
+
+  const rawArch = headers.get("X-Cloudbuild-Arch")?.trim();
+  const arch = rawArch ? parseArchKind(rawArch) : undefined;
+  if (rawArch && !arch) {
+    return { ok: false, error: `invalid X-Cloudbuild-Arch "${rawArch}" (expected x86_64, aarch64)` };
+  }
+
+  const requireTags: string[] = [];
+  const rawRequire = headers.get("X-Cloudbuild-Require");
+  if (rawRequire) {
+    for (const part of rawRequire.split(",")) {
+      const tag = part.trim().toLowerCase();
+      if (!tag) continue;
+      if (!CAPABILITY_TAG_RE.test(tag)) {
+        return { ok: false, error: `invalid capability tag "${tag}" in X-Cloudbuild-Require` };
+      }
+      if (!requireTags.includes(tag)) {
+        requireTags.push(tag);
+      }
+    }
+  }
+
+  const rawGpu = headers.get("X-Cloudbuild-Gpu")?.trim().toLowerCase();
+  const gpu = rawGpu === "1" || rawGpu === "true" || rawGpu === "yes";
+
+  const rawMinRam = headers.get("X-Cloudbuild-Min-Ram-Mb")?.trim();
+  let minMemoryMb: number | undefined;
+  if (rawMinRam) {
+    const parsed = Number(rawMinRam);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { ok: false, error: `invalid X-Cloudbuild-Min-Ram-Mb "${rawMinRam}"` };
+    }
+    minMemoryMb = Math.floor(parsed);
+  }
+
+  const fallback = parseFallbackPolicy(headers.get("X-Cloudbuild-Fallback"));
+
+  return {
+    ok: true,
+    constraints: {
+      node: rawNode || undefined,
+      require_tags: requireTags,
+      os,
+      arch,
+      gpu,
+      min_memory_mb: minMemoryMb,
+      fallback,
+    },
+  };
+}
+
+export function parseConstraintsFromObject(
+  input: Record<string, unknown>,
+): { ok: true; constraints: RouteConstraints } | { ok: false; error: string } {
+  const headers = new Headers();
+  if (typeof input.node === "string" && input.node) {
+    headers.set("X-Cloudbuild-Node", input.node);
+  }
+  if (typeof input.os === "string" && input.os) {
+    headers.set("X-Cloudbuild-Os", input.os);
+  }
+  if (typeof input.arch === "string" && input.arch) {
+    headers.set("X-Cloudbuild-Arch", input.arch);
+  }
+  if (Array.isArray(input.require_tags)) {
+    const tags = input.require_tags.filter((t): t is string => typeof t === "string");
+    if (tags.length > 0) {
+      headers.set("X-Cloudbuild-Require", tags.join(","));
+    }
+  } else if (typeof input.require === "string" && input.require) {
+    headers.set("X-Cloudbuild-Require", input.require);
+  }
+  if (input.gpu === true) {
+    headers.set("X-Cloudbuild-Gpu", "true");
+  }
+  if (typeof input.min_memory_mb === "number") {
+    headers.set("X-Cloudbuild-Min-Ram-Mb", String(input.min_memory_mb));
+  }
+  if (typeof input.fallback === "string" && input.fallback) {
+    headers.set("X-Cloudbuild-Fallback", input.fallback);
+  }
+  return parseConstraintsFromHeaders(headers);
+}
+
+export function nodeSatisfiesConstraints(
+  node: LiveNodeView,
+  constraints: RouteConstraints,
+  nowMs: number,
+): { ok: true } | { ok: false; reason: string } {
+  if (!node.online) {
+    return { ok: false, reason: "offline" };
+  }
+  if (nowMs - node.last_heartbeat_ms > HEARTBEAT_STALE_MS) {
+    return { ok: false, reason: "heartbeat stale" };
+  }
+
+  const cap = node.capabilities;
+  const tel = node.telemetry;
+
+  if (constraints.node && cap.node_id !== constraints.node) {
+    return { ok: false, reason: `node_id != ${constraints.node}` };
+  }
+  if (constraints.os && cap.os !== constraints.os) {
+    return { ok: false, reason: `os ${cap.os} != ${constraints.os}` };
+  }
+  if (constraints.arch && cap.arch !== constraints.arch) {
+    return { ok: false, reason: `arch ${cap.arch} != ${constraints.arch}` };
+  }
+
+  const normalizedTags = new Set<string>([
+    ...cap.tags.map((t) => t.toLowerCase()),
+    ...cap.toolchains.map((t) => t.toLowerCase()),
+    cap.os,
+    cap.arch,
+  ]);
+  if (cap.gpus.length > 0) {
+    normalizedTags.add("gpu");
+  }
+
+  if (constraints.gpu && cap.gpus.length === 0 && !normalizedTags.has("gpu")) {
+    return { ok: false, reason: "no GPU available" };
+  }
+
+  for (const reqTag of constraints.require_tags) {
+    if (!normalizedTags.has(reqTag.toLowerCase())) {
+      return { ok: false, reason: `missing capability "${reqTag}"` };
+    }
+  }
+
+  if (constraints.min_memory_mb !== undefined) {
+    if (cap.total_memory_mb < constraints.min_memory_mb) {
+      return {
+        ok: false,
+        reason: `total RAM ${cap.total_memory_mb} MiB < ${constraints.min_memory_mb} MiB`,
+      };
+    }
+    if (tel && tel.free_memory_mb < constraints.min_memory_mb * 0.5) {
+      return {
+        ok: false,
+        reason: `free RAM ${tel.free_memory_mb} MiB too low for ${constraints.min_memory_mb} MiB`,
+      };
+    }
+  }
+
+  const activeJobs = tel?.active_jobs ?? 0;
+  const maxConc = Math.max(1, cap.max_concurrency);
+  if (activeJobs >= maxConc) {
+    return { ok: false, reason: `busy (${activeJobs}/${maxConc} active jobs)` };
+  }
+
+  return { ok: true };
+}
+
+export function scoreNode(node: LiveNodeView, workspaceId: string): number {
+  const cap = node.capabilities;
+  const tel = node.telemetry;
+
+  const warmBonus = tel?.warm_workspaces.includes(workspaceId) ? 50 : 0;
+
+  const maxConc = Math.max(1, cap.max_concurrency);
+  const activeJobs = tel?.active_jobs ?? 0;
+  const slotScore = 25 * clamp01((maxConc - activeJobs) / maxConc);
+
+  const totalRam = Math.max(1, cap.total_memory_mb);
+  const freeRam = tel?.free_memory_mb ?? totalRam * 0.5;
+  const memScore = 15 * clamp01(freeRam / totalRam);
+
+  const cores = Math.max(1, cap.cpu_cores);
+  const load = tel?.load_avg_1m ?? 0;
+  const cpuScore = 10 * clamp01(1 - load / cores);
+
+  return Math.round((warmBonus + slotScore + memScore + cpuScore) * 100) / 100;
+}
+
+export function canUseContainerFallback(constraints: RouteConstraints): {
+  allowed: boolean;
+  reason?: string;
+} {
+  if (constraints.fallback === "none") {
+    return { allowed: false, reason: "container fallback disabled (--no-container)" };
+  }
+  if (constraints.node) {
+    return { allowed: false, reason: `pinned to node "${constraints.node}"` };
+  }
+  if (constraints.gpu) {
+    return { allowed: false, reason: "GPU requested (Cloudflare Containers have no GPU)" };
+  }
+  if (constraints.os && constraints.os !== "linux") {
+    return { allowed: false, reason: `os "${constraints.os}" cannot run on Linux containers` };
+  }
+  if (constraints.arch && constraints.arch !== "x86_64") {
+    return { allowed: false, reason: `arch "${constraints.arch}" cannot run on x86_64 containers` };
+  }
+  for (const tag of constraints.require_tags) {
+    if (!CONTAINER_BUILTIN_TAGS.has(tag.toLowerCase())) {
+      return {
+        allowed: false,
+        reason: `required capability "${tag}" is not provided by Cloudflare Containers`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+export function routeBuild(
+  constraints: RouteConstraints,
+  workspaceId: string,
+  nodes: readonly LiveNodeView[],
+  nowMs = Date.now(),
+): RouteDecision {
+  const eligible: Array<{ node: LiveNodeView; score: number }> = [];
+  const rejections: string[] = [];
+
+  for (const node of nodes) {
+    const check = nodeSatisfiesConstraints(node, constraints, nowMs);
+    if (check.ok) {
+      eligible.push({ node, score: scoreNode(node, workspaceId) });
+    } else {
+      rejections.push(`${node.node_id}: ${check.reason}`);
+    }
+  }
+
+  if (eligible.length > 0) {
+    eligible.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.node.node_id.localeCompare(b.node.node_id);
+    });
+    const best = eligible[0]!;
+    const warm = best.node.telemetry?.warm_workspaces.includes(workspaceId)
+      ? " (warm workspace)"
+      : "";
+    return {
+      kind: "agent",
+      node_id: best.node.node_id,
+      score: best.score,
+      reason: `selected mesh node ${best.node.node_id} score=${best.score}${warm}`,
+    };
+  }
+
+  const fallback = canUseContainerFallback(constraints);
+  if (fallback.allowed) {
+    const detail =
+      nodes.length === 0
+        ? "no mesh agents connected"
+        : `no eligible mesh node (${rejections.slice(0, 4).join("; ")})`;
+    return {
+      kind: "container",
+      reason: `bursting to Cloudflare Container (${detail})`,
+    };
+  }
+
+  const onlineList = nodes
+    .filter((n) => n.online && nowMs - n.last_heartbeat_ms <= HEARTBEAT_STALE_MS)
+    .map((n) => `${n.node_id}[${n.capabilities.os}/${n.capabilities.arch}${n.capabilities.tags.length ? `:${n.capabilities.tags.join(",")}` : ""}]`);
+
+  const summary =
+    onlineList.length > 0
+      ? `online nodes: ${onlineList.join(", ")}`
+      : "no mesh nodes currently online";
+
+  return {
+    kind: "reject",
+    status: 503,
+    reason: `no eligible build node (${fallback.reason ?? "constraints unmet"}; ${summary}${rejections.length > 0 ? `; checked: ${rejections.slice(0, 5).join("; ")}` : ""})`,
+  };
+}
+
+function clamp01(v: number): number {
+  if (!Number.isFinite(v) || v <= 0) return 0;
+  if (v >= 1) return 1;
+  return v;
+}

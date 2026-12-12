@@ -46,7 +46,7 @@ pub struct ServeOptions {
     pub cloudflare_mode: bool,
 }
 
-struct ServerState {
+pub struct ServerState {
     cas: CasStore,
     sha256_cas_dir: PathBuf,
     ac_dir: PathBuf,
@@ -59,6 +59,59 @@ struct ServerState {
 }
 
 impl ServerState {
+    pub fn open_for_agent(state_dir: &Path, docker_image: Option<String>) -> Result<Arc<Self>> {
+        let opts = ServeOptions {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            state_dir: state_dir.to_path_buf(),
+            token: None,
+            allow_unauthenticated: true,
+            docker_image,
+            cloudflare_mode: false,
+        };
+        Self::new(opts)
+    }
+
+    fn new(opts: ServeOptions) -> Result<Arc<Self>> {
+        fs::create_dir_all(&opts.state_dir)
+            .with_context(|| format!("creating state dir {}", opts.state_dir.display()))?;
+        let cas = CasStore::open(&opts.state_dir)?;
+        let sha256_cas_dir = opts.state_dir.join("sha256-cas");
+        let ac_dir = opts.state_dir.join("ac");
+        let workspaces_dir = opts.state_dir.join("workspaces");
+        fs::create_dir_all(&sha256_cas_dir)?;
+        fs::create_dir_all(&ac_dir)?;
+        fs::create_dir_all(&workspaces_dir)?;
+
+        let host_info = detect_host_info(&opts);
+        Ok(Arc::new(Self {
+            cas,
+            sha256_cas_dir,
+            ac_dir,
+            workspaces_dir,
+            token: opts.token,
+            allow_unauthenticated: opts.allow_unauthenticated,
+            docker_image: opts.docker_image,
+            workspace_locks: Mutex::new(HashMap::new()),
+            host_info,
+        }))
+    }
+
+    /// List workspace IDs currently materialized on disk (for mesh cache-affinity routing).
+    pub fn warm_workspaces(&self) -> Vec<WorkspaceId> {
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.workspaces_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Ok(id) = WorkspaceId::parse(name)
+                {
+                    out.push(id);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     fn workspace_dir(&self, id: &WorkspaceId) -> PathBuf {
         self.workspaces_dir.join(id.as_str())
     }
@@ -100,28 +153,8 @@ pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
         );
     }
 
-    fs::create_dir_all(&opts.state_dir)
-        .with_context(|| format!("creating state dir {}", opts.state_dir.display()))?;
-    let cas = CasStore::open(&opts.state_dir)?;
-    let sha256_cas_dir = opts.state_dir.join("sha256-cas");
-    let ac_dir = opts.state_dir.join("ac");
-    let workspaces_dir = opts.state_dir.join("workspaces");
-    fs::create_dir_all(&sha256_cas_dir)?;
-    fs::create_dir_all(&ac_dir)?;
-    fs::create_dir_all(&workspaces_dir)?;
-
-    let host_info = detect_host_info(&opts);
-    let state = Arc::new(ServerState {
-        cas,
-        sha256_cas_dir,
-        ac_dir,
-        workspaces_dir,
-        token: opts.token,
-        allow_unauthenticated: opts.allow_unauthenticated,
-        docker_image: opts.docker_image,
-        workspace_locks: Mutex::new(HashMap::new()),
-        host_info,
-    });
+    let listen = opts.listen;
+    let state = ServerState::new(opts)?;
 
     // Supports both:
     // - WebSocket + JSON-RPC 2.0 streaming builds at `/ws`
@@ -133,9 +166,9 @@ pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
         .route("/ac/{hash}", get(bazel_ac_get).put(bazel_ac_put))
         .with_state(state);
 
-    let listener = TcpListener::bind(opts.listen)
+    let listener = TcpListener::bind(listen)
         .await
-        .with_context(|| format!("binding to {}", opts.listen))?;
+        .with_context(|| format!("binding to {}", listen))?;
     let addr = listener.local_addr()?;
     info!(%addr, "cloudbuild server listening");
 
@@ -382,6 +415,70 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
     }
 
     // Cancel any running builds owned by this dropped WebSocket connection.
+    let builds = ctx.active_builds.lock().await;
+    for cancel_tx in builds.values() {
+        let _ = cancel_tx.send(true);
+    }
+    drop(builds);
+    drop(ctx.out_tx);
+    let _ = writer_task.await;
+}
+
+/// Serve a single cloudbuild RPC build session over an outbound `tokio-tungstenite` WebSocket
+/// (used by the mesh agent when accepting a reverse-tunneled `/mesh/session/:id` connection).
+pub async fn handle_tungstenite_socket(
+    socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    state: Arc<ServerState>,
+) {
+    use tokio_tungstenite::tungstenite::Message as TMsg;
+
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let wire = match msg {
+                Message::Text(t) => TMsg::Text(t.to_string().into()),
+                Message::Binary(b) => TMsg::Binary(b),
+                Message::Ping(p) => TMsg::Ping(p),
+                Message::Pong(p) => TMsg::Pong(p),
+                Message::Close(_) => TMsg::Close(None),
+            };
+            if ws_sink.send(wire).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut ctx = ConnectionContext {
+        state,
+        out_tx,
+        active_blobs: HashMap::new(),
+        active_builds: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    while let Some(frame_res) = ws_stream.next().await {
+        match frame_res {
+            Ok(TMsg::Text(text)) => {
+                handle_text_message(&mut ctx, text.as_str()).await;
+            }
+            Ok(TMsg::Binary(bytes)) => {
+                handle_binary_message(&mut ctx, &bytes).await;
+            }
+            Ok(TMsg::Ping(payload)) => {
+                let _ = ctx.out_tx.send(Message::Pong(payload)).await;
+            }
+            Ok(TMsg::Close(_)) => break,
+            Ok(TMsg::Pong(_)) | Ok(TMsg::Frame(_)) => {}
+            Err(err) => {
+                debug!(?err, "mesh session websocket read error");
+                break;
+            }
+        }
+    }
+
     let builds = ctx.active_builds.lock().await;
     for cancel_tx in builds.values() {
         let _ = cancel_tx.send(true);

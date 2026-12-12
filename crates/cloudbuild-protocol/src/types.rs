@@ -14,6 +14,14 @@ pub enum ValidationError {
     InvalidContentHash(String),
     #[error("relative path {0:?} is invalid: {1}")]
     InvalidRelPath(String, &'static str),
+    #[error("node id {0:?} must match [a-z0-9][a-z0-9._-]{{0,63}}")]
+    InvalidNodeId(String),
+    #[error("capability tag {0:?} must match [a-z0-9][a-z0-9._:/-]{{0,63}}")]
+    InvalidCapabilityTag(String),
+    #[error("unsupported os {0:?}; expected linux, macos, or windows")]
+    InvalidOsKind(String),
+    #[error("unsupported arch {0:?}; expected x86_64 or aarch64")]
+    InvalidArchKind(String),
 }
 
 /// Validated identifier for a remote workspace (`[a-z0-9][a-z0-9_-]{0,63}`).

@@ -1,0 +1,907 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use cloudbuild_protocol::{
+    ArchKind, CapabilityTag, GpuInfo, MeshAgentMessage, MeshHubMessage, NodeCapabilities, NodeId,
+    NodeTelemetry, OsKind, PROTOCOL_VERSION,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::watch;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tracing::{info, warn};
+
+use crate::config::HostConfig;
+use crate::server::{self, ServerState};
+
+#[derive(Debug, Clone)]
+pub struct AgentOptions {
+    pub host: HostConfig,
+    pub node_id: NodeId,
+    pub tags: Vec<CapabilityTag>,
+    pub state_dir: PathBuf,
+    pub docker_image: Option<String>,
+    pub max_concurrency: u32,
+}
+
+struct ActiveJobGuard(Arc<AtomicU32>);
+
+impl ActiveJobGuard {
+    fn enter(counter: Arc<AtomicU32>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn default_agent_state_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("cloudbuild-agent");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".cloudbuild").join("agent-state");
+    }
+    PathBuf::from(".cloudbuild-agent")
+}
+
+pub fn detect_hostname() -> String {
+    if let Ok(out) = StdCommand::new("hostname").output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_string())
+}
+
+pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
+    let hostname = detect_hostname();
+    let os = OsKind::current();
+    let arch = ArchKind::current();
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let (total_memory_mb, _) = detect_memory_mb();
+    let gpus = detect_gpus(os, arch);
+    let toolchains = detect_toolchains();
+
+    let mut tags: BTreeSet<CapabilityTag> = opts.tags.iter().cloned().collect();
+    if os == OsKind::Macos && arch == ArchKind::Aarch64 {
+        let _ = CapabilityTag::parse("apple-silicon").map(|t| tags.insert(t));
+    }
+    if toolchains.iter().any(|t| t == "xcodebuild") {
+        let _ = CapabilityTag::parse("xcode").map(|t| tags.insert(t));
+    }
+    if !gpus.is_empty() {
+        let _ = CapabilityTag::parse("gpu").map(|t| tags.insert(t));
+        if gpus.iter().any(|g| g.vendor.eq_ignore_ascii_case("nvidia")) {
+            let _ = CapabilityTag::parse("cuda").map(|t| tags.insert(t));
+        }
+        if gpus.iter().any(|g| g.vendor.eq_ignore_ascii_case("apple")) {
+            let _ = CapabilityTag::parse("metal").map(|t| tags.insert(t));
+        }
+    }
+
+    NodeCapabilities {
+        node_id: opts.node_id.clone(),
+        hostname,
+        os,
+        arch,
+        cpu_cores,
+        total_memory_mb,
+        gpus,
+        toolchains,
+        tags,
+        max_concurrency: opts.max_concurrency.max(1),
+        protocol_version: PROTOCOL_VERSION,
+    }
+}
+
+pub fn collect_telemetry(
+    state: &ServerState,
+    state_dir: &Path,
+    active_jobs: u32,
+    started_at: Instant,
+) -> NodeTelemetry {
+    let (_, free_memory_mb) = detect_memory_mb();
+    NodeTelemetry {
+        load_avg_1m: detect_load_avg_1m(),
+        free_memory_mb,
+        disk_free_gb: detect_disk_free_gb(state_dir),
+        active_jobs,
+        warm_workspaces: state.warm_workspaces(),
+        uptime_secs: started_at.elapsed().as_secs(),
+    }
+}
+
+pub fn build_mesh_ws_url(host: &HostConfig, path: &str) -> Result<String> {
+    let base = host.ws_url()?;
+    let trimmed = base.strip_suffix("/ws").unwrap_or(&base);
+    let trimmed = trimmed.trim_end_matches('/');
+    Ok(format!("{trimmed}{path}"))
+}
+
+fn build_authed_ws_request(
+    host: &HostConfig,
+    url: &str,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    let mut req = url
+        .into_client_request()
+        .with_context(|| format!("invalid WebSocket URL {url:?}"))?;
+    if let Some(token) = host.resolved_token() {
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {token}"))?,
+        );
+    }
+    if let Some(id) = &host.cf_access_client_id {
+        req.headers_mut()
+            .insert("CF-Access-Client-Id", HeaderValue::from_str(id)?);
+    }
+    if let Some(secret) = &host.cf_access_client_secret {
+        req.headers_mut()
+            .insert("CF-Access-Client-Secret", HeaderValue::from_str(secret)?);
+    }
+    Ok(req)
+}
+
+/// Run the outbound mesh agent daemon until Ctrl-C / shutdown signal.
+pub async fn run_agent_forever(opts: AgentOptions) -> Result<()> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ctrl_c = tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(true);
+    });
+    let res = run_agent(opts, shutdown_rx).await;
+    ctrl_c.abort();
+    res
+}
+
+pub async fn run_agent(opts: AgentOptions, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
+    let state = ServerState::open_for_agent(&opts.state_dir, opts.docker_image.clone())?;
+    let capabilities = detect_capabilities(&opts);
+    let active_jobs = Arc::new(AtomicU32::new(0));
+    let started_at = Instant::now();
+    let agent_url = build_mesh_ws_url(&opts.host, "/mesh/agent")?;
+
+    let tag_list: Vec<&str> = capabilities.tags.iter().map(|t| t.as_str()).collect();
+    eprintln!(
+        "cloudbuild agent {:?} starting ({}/{}, {} cores, {} MiB RAM, tags=[{}], hub={})",
+        capabilities.node_id.as_str(),
+        capabilities.os,
+        capabilities.arch,
+        capabilities.cpu_cores,
+        capabilities.total_memory_mb,
+        tag_list.join(","),
+        agent_url
+    );
+
+    let mut backoff = Duration::from_secs(1);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let req = build_authed_ws_request(&opts.host, &agent_url)?;
+        match connect_async(req).await {
+            Ok((ws, _)) => {
+                backoff = Duration::from_secs(1);
+                info!(node = %capabilities.node_id, url = %agent_url, "connected to mesh hub");
+                if let Err(err) = run_control_loop(
+                    ws,
+                    &opts,
+                    &capabilities,
+                    Arc::clone(&state),
+                    Arc::clone(&active_jobs),
+                    started_at,
+                    &mut shutdown_rx,
+                )
+                .await
+                {
+                    warn!(?err, "mesh control connection ended");
+                    eprintln!("cloudbuild agent: control connection dropped: {err:#}");
+                }
+            }
+            Err(err) => {
+                warn!(?err, ?backoff, "failed to connect to mesh hub");
+                eprintln!(
+                    "cloudbuild agent: connect failed ({err}); retrying in {}s...",
+                    backoff.as_secs()
+                );
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+
+    eprintln!(
+        "cloudbuild agent {:?} stopped.",
+        capabilities.node_id.as_str()
+    );
+    Ok(())
+}
+
+async fn run_control_loop(
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    opts: &AgentOptions,
+    capabilities: &NodeCapabilities,
+    state: Arc<ServerState>,
+    active_jobs: Arc<AtomicU32>,
+    started_at: Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let (mut sink, mut stream) = ws.split();
+
+    let register = MeshAgentMessage::Register {
+        capabilities: capabilities.clone(),
+        telemetry: collect_telemetry(
+            &state,
+            &opts.state_dir,
+            active_jobs.load(Ordering::SeqCst),
+            started_at,
+        ),
+    };
+    sink.send(Message::Text(serde_json::to_string(&register)?.into()))
+        .await
+        .context("sending mesh register frame")?;
+
+    let mut heartbeat_ms: u64 = 5_000;
+    let mut ticker = tokio::time::interval(Duration::from_millis(heartbeat_ms));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = sink.send(Message::Close(None)).await;
+                    return Ok(());
+                }
+            }
+            _ = ticker.tick() => {
+                let hb = MeshAgentMessage::Heartbeat {
+                    telemetry: collect_telemetry(
+                        &state,
+                        &opts.state_dir,
+                        active_jobs.load(Ordering::SeqCst),
+                        started_at,
+                    ),
+                };
+                sink.send(Message::Text(serde_json::to_string(&hb)?.into()))
+                    .await
+                    .context("sending mesh heartbeat")?;
+            }
+            maybe_msg = stream.next() => {
+                let Some(msg_res) = maybe_msg else {
+                    return Err(anyhow!("hub closed control WebSocket"));
+                };
+                let msg = msg_res.context("reading control WebSocket")?;
+                match msg {
+                    Message::Text(text) => {
+                        let parsed: MeshHubMessage = match serde_json::from_str(text.as_str()) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                warn!(?err, "ignoring malformed hub control message");
+                                continue;
+                            }
+                        };
+                        match parsed {
+                            MeshHubMessage::Registered { node_id, heartbeat_interval_ms } => {
+                                eprintln!(
+                                    "cloudbuild agent: registered as {:?} (heartbeat {}ms)",
+                                    node_id.as_str(),
+                                    heartbeat_interval_ms
+                                );
+                                if heartbeat_interval_ms >= 1000 && heartbeat_interval_ms != heartbeat_ms {
+                                    heartbeat_ms = heartbeat_interval_ms;
+                                    ticker = tokio::time::interval(Duration::from_millis(heartbeat_ms));
+                                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                }
+                            }
+                            MeshHubMessage::AcceptSession { session_id, workspace_id } => {
+                                let host = opts.host.clone();
+                                let state_cloned = Arc::clone(&state);
+                                let jobs_cloned = Arc::clone(&active_jobs);
+                                eprintln!(
+                                    "cloudbuild agent: accepting session {session_id} for workspace {workspace_id}"
+                                );
+                                tokio::spawn(async move {
+                                    let _guard = ActiveJobGuard::enter(jobs_cloned);
+                                    if let Err(err) = handle_session_tunnel(&host, &session_id, state_cloned).await {
+                                        eprintln!("cloudbuild agent: session {session_id} failed: {err:#}");
+                                    }
+                                });
+                            }
+                            MeshHubMessage::Ping { ts } => {
+                                let pong = MeshAgentMessage::Pong { ts };
+                                let _ = sink
+                                    .send(Message::Text(serde_json::to_string(&pong)?.into()))
+                                    .await;
+                            }
+                            MeshHubMessage::Error { message } => {
+                                bail!("mesh hub rejected agent: {message}");
+                            }
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        let _ = sink.send(Message::Pong(payload)).await;
+                    }
+                    Message::Close(_) => {
+                        return Err(anyhow!("hub sent Close frame"));
+                    }
+                    Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn handle_session_tunnel(
+    host: &HostConfig,
+    session_id: &str,
+    state: Arc<ServerState>,
+) -> Result<()> {
+    let url = build_mesh_ws_url(host, &format!("/mesh/session/{session_id}"))?;
+    let req = build_authed_ws_request(host, &url)?;
+    let (ws, _) = connect_async(req)
+        .await
+        .with_context(|| format!("dialing mesh session tunnel {url}"))?;
+    server::handle_tungstenite_socket(ws, state).await;
+    Ok(())
+}
+
+// --- Native daemon installer (launchd on macOS, systemd --user on Linux) ---
+
+pub struct AgentServiceInstallOptions {
+    pub host_name: Option<String>,
+    pub node_id: NodeId,
+    pub tags: Vec<CapabilityTag>,
+    pub state_dir: PathBuf,
+    pub docker_image: Option<String>,
+    pub max_concurrency: u32,
+}
+
+fn agent_cli_args(opts: &AgentServiceInstallOptions) -> Vec<String> {
+    let mut args = vec!["agent".to_string(), "run".to_string()];
+    if let Some(host) = &opts.host_name {
+        args.push("--host".to_string());
+        args.push(host.clone());
+    }
+    args.push("--name".to_string());
+    args.push(opts.node_id.as_str().to_string());
+    for tag in &opts.tags {
+        args.push("--tag".to_string());
+        args.push(tag.as_str().to_string());
+    }
+    args.push("--state-dir".to_string());
+    args.push(opts.state_dir.display().to_string());
+    if let Some(img) = &opts.docker_image {
+        args.push("--docker-image".to_string());
+        args.push(img.clone());
+    }
+    args.push("--max-concurrency".to_string());
+    args.push(opts.max_concurrency.max(1).to_string());
+    args
+}
+
+pub fn install_agent_service(opts: &AgentServiceInstallOptions) -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("locating current cloudbuild binary")?;
+    let args = agent_cli_args(opts);
+
+    if cfg!(target_os = "macos") {
+        install_launchd_service(&exe, &args)
+    } else if cfg!(target_os = "linux") {
+        install_systemd_user_service(&exe, &args)
+    } else {
+        bail!(
+            "automatic daemon installation is currently supported on macOS (launchd) and Linux (systemd --user); run `cloudbuild agent run` under your OS service manager"
+        )
+    }
+}
+
+pub fn uninstall_agent_service() -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let plist = launchd_plist_path()?;
+        if let Ok(uid) = current_uid() {
+            let _ = StdCommand::new("launchctl")
+                .args([
+                    "bootout",
+                    &format!("gui/{uid}"),
+                    &plist.display().to_string(),
+                ])
+                .status();
+        }
+        if plist.exists() {
+            fs::remove_file(&plist)?;
+        }
+        eprintln!("Removed launchd agent {}", plist.display());
+        Ok(())
+    } else if cfg!(target_os = "linux") {
+        let unit = systemd_unit_path()?;
+        let _ = StdCommand::new("systemctl")
+            .args(["--user", "disable", "--now", "cloudbuild-agent.service"])
+            .status();
+        if unit.exists() {
+            fs::remove_file(&unit)?;
+        }
+        let _ = StdCommand::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        eprintln!("Removed systemd user service {}", unit.display());
+        Ok(())
+    } else {
+        bail!("daemon uninstall is supported on macOS and Linux")
+    }
+}
+
+pub fn agent_service_status() -> Result<String> {
+    if cfg!(target_os = "macos") {
+        let plist = launchd_plist_path()?;
+        if !plist.exists() {
+            return Ok(format!("not installed (missing {})", plist.display()));
+        }
+        let out = StdCommand::new("launchctl")
+            .args(["list", "dev.cloudbuild.agent"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => Ok(format!(
+                "installed ({})\n{}",
+                plist.display(),
+                String::from_utf8_lossy(&o.stdout).trim()
+            )),
+            _ => Ok(format!(
+                "installed ({}) but not currently loaded",
+                plist.display()
+            )),
+        }
+    } else if cfg!(target_os = "linux") {
+        let unit = systemd_unit_path()?;
+        if !unit.exists() {
+            return Ok(format!("not installed (missing {})", unit.display()));
+        }
+        let out = StdCommand::new("systemctl")
+            .args(["--user", "status", "--no-pager", "cloudbuild-agent.service"])
+            .output()?;
+        Ok(format!(
+            "installed ({})\n{}",
+            unit.display(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        ))
+    } else {
+        Ok("unsupported OS for native service status".to_string())
+    }
+}
+
+fn home_dir() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
+    Ok(PathBuf::from(home))
+}
+
+fn launchd_plist_path() -> Result<PathBuf> {
+    Ok(home_dir()?
+        .join("Library")
+        .join("LaunchAgents")
+        .join("dev.cloudbuild.agent.plist"))
+}
+
+fn systemd_unit_path() -> Result<PathBuf> {
+    Ok(home_dir()?
+        .join(".config")
+        .join("systemd")
+        .join("user")
+        .join("cloudbuild-agent.service"))
+}
+
+fn current_uid() -> Result<String> {
+    let out = StdCommand::new("id").arg("-u").output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn install_launchd_service(exe: &Path, args: &[String]) -> Result<PathBuf> {
+    let home = home_dir()?;
+    let plist = launchd_plist_path()?;
+    if let Some(parent) = plist.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let log_dir = home.join("Library").join("Logs");
+    fs::create_dir_all(&log_dir)?;
+
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| {
+        format!(
+            "{}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            home.display()
+        )
+    });
+
+    let mut program_args = String::new();
+    program_args.push_str(&format!(
+        "      <string>{}</string>\n",
+        xml_escape(&exe.display().to_string())
+    ));
+    for arg in args {
+        program_args.push_str(&format!("      <string>{}</string>\n", xml_escape(arg)));
+    }
+
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>dev.cloudbuild.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+{program_args}    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>PATH</key>
+      <string>{path}</string>
+      <key>HOME</key>
+      <string>{home}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{stdout}</string>
+    <key>StandardErrorPath</key>
+    <string>{stderr}</string>
+  </dict>
+</plist>
+"#,
+        path = xml_escape(&path_env),
+        home = xml_escape(&home.display().to_string()),
+        stdout = xml_escape(
+            &log_dir
+                .join("cloudbuild-agent.out.log")
+                .display()
+                .to_string()
+        ),
+        stderr = xml_escape(
+            &log_dir
+                .join("cloudbuild-agent.err.log")
+                .display()
+                .to_string()
+        ),
+    );
+    fs::write(&plist, content)?;
+
+    let uid = current_uid()?;
+    let domain = format!("gui/{uid}");
+    let _ = StdCommand::new("launchctl")
+        .args(["bootout", &domain, &plist.display().to_string()])
+        .status();
+    let status = StdCommand::new("launchctl")
+        .args(["bootstrap", &domain, &plist.display().to_string()])
+        .status()
+        .context("running launchctl bootstrap")?;
+    if !status.success() {
+        bail!("launchctl bootstrap failed with {status}");
+    }
+    Ok(plist)
+}
+
+fn install_systemd_user_service(exe: &Path, args: &[String]) -> Result<PathBuf> {
+    let unit = systemd_unit_path()?;
+    if let Some(parent) = unit.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut exec_parts = vec![shell_quote(&exe.display().to_string())];
+    for arg in args {
+        exec_parts.push(shell_quote(arg));
+    }
+    let exec_start = exec_parts.join(" ");
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+
+    let content = format!(
+        r#"[Unit]
+Description=CloudBuild Mesh Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={exec_start}
+Environment="PATH={path_env}"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"#
+    );
+    fs::write(&unit, content)?;
+
+    let _ = StdCommand::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    let status = StdCommand::new("systemctl")
+        .args(["--user", "enable", "--now", "cloudbuild-agent.service"])
+        .status()
+        .context("running systemctl --user enable --now")?;
+    if !status.success() {
+        bail!("systemctl enable --now failed with {status}");
+    }
+    Ok(unit)
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '='))
+    {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+// --- Cross-platform hardware / telemetry probes ---
+
+fn detect_memory_mb() -> (u64, u64) {
+    if cfg!(target_os = "linux")
+        && let Ok(meminfo) = fs::read_to_string("/proc/meminfo")
+    {
+        let mut total_kb = 0u64;
+        let mut avail_kb = 0u64;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = parse_first_u64(rest).unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = parse_first_u64(rest).unwrap_or(0);
+            }
+        }
+        return (total_kb / 1024, avail_kb / 1024);
+    }
+
+    if cfg!(target_os = "macos") {
+        let total_bytes = StdCommand::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0);
+        let total_mb = total_bytes / (1024 * 1024);
+
+        let free_mb = StdCommand::new("vm_stat")
+            .output()
+            .ok()
+            .map(|o| parse_macos_vm_stat_free_mb(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or(total_mb / 2);
+        return (total_mb, free_mb.min(total_mb));
+    }
+
+    (0, 0)
+}
+
+fn parse_macos_vm_stat_free_mb(text: &str) -> u64 {
+    let mut page_size = 16_384u64;
+    let mut free_pages = 0u64;
+    for line in text.lines() {
+        if let Some(idx) = line.find("page size of ") {
+            let after = &line[idx + "page size of ".len()..];
+            if let Some(ps) = parse_first_u64(after) {
+                page_size = ps;
+            }
+        } else if (line.starts_with("Pages free:")
+            || line.starts_with("Pages inactive:")
+            || line.starts_with("Pages speculative:")
+            || line.starts_with("Pages purgeable:"))
+            && let Some((_, val)) = line.split_once(':')
+        {
+            free_pages += parse_first_u64(val).unwrap_or(0);
+        }
+    }
+    (free_pages.saturating_mul(page_size)) / (1024 * 1024)
+}
+
+fn detect_load_avg_1m() -> f32 {
+    if cfg!(target_os = "linux")
+        && let Ok(text) = fs::read_to_string("/proc/loadavg")
+        && let Some(first) = text.split_whitespace().next()
+        && let Ok(val) = first.parse::<f32>()
+    {
+        return val;
+    }
+
+    if cfg!(target_os = "macos")
+        && let Ok(out) = StdCommand::new("sysctl")
+            .args(["-n", "vm.loadavg"])
+            .output()
+    {
+        let s = String::from_utf8_lossy(&out.stdout);
+        for tok in s.split(|c: char| c.is_whitespace() || c == '{' || c == '}') {
+            if let Ok(val) = tok.parse::<f32>() {
+                return val;
+            }
+        }
+    }
+    0.0
+}
+
+fn detect_disk_free_gb(path: &Path) -> u64 {
+    let Ok(out) = StdCommand::new("df").arg("-Pk").arg(path).output() else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(line) = text.lines().nth(1) else {
+        return 0;
+    };
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    // POSIX `df -Pk`: Filesystem 1024-blocks Used Available Capacity Mounted
+    cols.get(3)
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|kb| kb / (1024 * 1024))
+        .unwrap_or(0)
+}
+
+fn detect_gpus(os: OsKind, arch: ArchKind) -> Vec<GpuInfo> {
+    let mut gpus = Vec::new();
+
+    // Probe NVIDIA GPUs via nvidia-smi when available.
+    if let Ok(out) = StdCommand::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+            if let Some(model) = parts.first().filter(|s| !s.is_empty()) {
+                let vram_mb = parts.get(1).and_then(|s| s.parse::<u64>().ok());
+                gpus.push(GpuInfo {
+                    vendor: "nvidia".to_string(),
+                    model: (*model).to_string(),
+                    vram_mb,
+                });
+            }
+        }
+    }
+
+    // On Apple Silicon macOS, expose the integrated Metal GPU cleanly without slow system_profiler.
+    if gpus.is_empty()
+        && os == OsKind::Macos
+        && arch == ArchKind::Aarch64
+        && let Ok(out) = StdCommand::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+        && out.status.success()
+    {
+        let brand = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !brand.is_empty() {
+            gpus.push(GpuInfo {
+                vendor: "apple".to_string(),
+                model: brand,
+                vram_mb: None,
+            });
+        }
+    }
+
+    gpus
+}
+
+fn detect_toolchains() -> Vec<String> {
+    const CANDIDATES: &[&str] = &[
+        "cargo",
+        "rustc",
+        "bun",
+        "node",
+        "npm",
+        "pnpm",
+        "xcodebuild",
+        "swift",
+        "docker",
+        "nvcc",
+        "python3",
+        "uv",
+        "go",
+        "zig",
+        "cmake",
+    ];
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+
+    let mut found = Vec::new();
+    for &bin in CANDIDATES {
+        if dirs.iter().any(|d| d.join(bin).is_file()) {
+            found.push(bin.to_string());
+        }
+    }
+    found
+}
+
+fn parse_first_u64(s: &str) -> Option<u64> {
+    s.split(|c: char| !c.is_ascii_digit())
+        .find(|tok| !tok.is_empty())
+        .and_then(|tok| tok.parse::<u64>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_macos_vm_stat_output() {
+        let sample = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               100000.
+Pages active:                             200000.
+Pages inactive:                            50000.
+Pages speculative:                         10000.
+Pages purgeable:                           40000.
+";
+        // 200,000 pages * 16384 B = 3276.8 MB -> 3125 MiB
+        assert_eq!(parse_macos_vm_stat_free_mb(sample), 3125);
+    }
+
+    #[test]
+    fn builds_mesh_ws_urls_cleanly() {
+        let host = HostConfig {
+            url: "https://cloudbuild.example.com".to_string(),
+            token: None,
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            target: None,
+            image: None,
+            instance: None,
+        };
+        assert_eq!(
+            build_mesh_ws_url(&host, "/mesh/agent").unwrap(),
+            "wss://cloudbuild.example.com/mesh/agent"
+        );
+        assert_eq!(
+            build_mesh_ws_url(&host, "/mesh/session/abc").unwrap(),
+            "wss://cloudbuild.example.com/mesh/session/abc"
+        );
+    }
+}

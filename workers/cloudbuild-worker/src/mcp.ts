@@ -1,9 +1,11 @@
+import type { WorkerEnv } from "./build-box.ts";
 import {
   getBuildSession,
   getBuildStats,
+  getMeshNode,
   listBuilds,
+  listMeshNodes,
   listWorkspaces,
-  type KeystoneServiceRpc,
 } from "./metadata.ts";
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -16,6 +18,48 @@ interface JsonRpcReq {
 }
 
 const TOOLS = [
+  {
+    name: "list_nodes",
+    description:
+      "List all registered mesh build machines (online and offline), with OS, arch, GPUs, capability tags (e.g. ios-signing, gpu), free RAM, load, active jobs, and warm workspaces.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "get_node",
+    description: "Inspect live capabilities and telemetry for a single mesh node by node_id.",
+    inputSchema: {
+      type: "object",
+      required: ["node_id"],
+      properties: {
+        node_id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "route_preview",
+    description:
+      "Dry-run the mesh constraint router to see which machine (or Cloudflare Container fallback) would handle a build and why.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: { type: "string", default: "default" },
+        node: { type: "string", description: "Optional pinned node_id" },
+        require_tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Required capability tags or toolchains (e.g. ['ios-signing', 'xcode'])",
+        },
+        os: { type: "string", enum: ["linux", "macos", "windows"] },
+        arch: { type: "string", enum: ["x86_64", "aarch64"] },
+        gpu: { type: "boolean" },
+        min_memory_mb: { type: "integer" },
+        fallback: { type: "string", enum: ["container", "none"], default: "container" },
+      },
+    },
+  },
   {
     name: "list_workspaces",
     description:
@@ -80,13 +124,13 @@ function toolJson(data: unknown) {
 }
 
 /**
- * Streamable HTTP MCP handler (`POST /mcp`) backed by KeystoneDB.
+ * Streamable HTTP MCP handler (`POST /mcp`) backed by MeshHub + KeystoneDB.
  *
  * Authentication is enforced by the caller (`src/index.ts`) before this handler runs.
  */
 export async function handleMcpRequest(
   request: Request,
-  keystone: KeystoneServiceRpc | undefined,
+  env: Pick<WorkerEnv, "KEYSTONE" | "MESH_HUB">,
 ): Promise<Response> {
   if (request.method === "GET") {
     return Response.json({
@@ -145,9 +189,47 @@ export async function handleMcpRequest(
 
     try {
       switch (toolName) {
+        case "list_nodes": {
+          if (env.MESH_HUB) {
+            const hub = env.MESH_HUB.getByName("global");
+            const res = await hub.fetch("http://mesh/mesh/nodes");
+            const data = (await res.json()) as { nodes: unknown[] };
+            return rpcResult(id, toolJson(data));
+          }
+          const stored = await listMeshNodes(env.KEYSTONE, 100);
+          return rpcResult(id, toolJson({ nodes: stored }));
+        }
+        case "get_node": {
+          const nodeId = typeof args.node_id === "string" ? args.node_id : "";
+          if (!nodeId) {
+            return rpcError(id, -32602, "missing required parameter: node_id");
+          }
+          if (env.MESH_HUB) {
+            const hub = env.MESH_HUB.getByName("global");
+            const res = await hub.fetch("http://mesh/mesh/nodes");
+            const data = (await res.json()) as { nodes: Array<{ node_id: string }> };
+            const found = data.nodes.find((n) => n.node_id === nodeId) ?? null;
+            return rpcResult(id, toolJson({ found: found !== null, node: found }));
+          }
+          const node = await getMeshNode(env.KEYSTONE, nodeId);
+          return rpcResult(id, toolJson({ found: node !== null, node }));
+        }
+        case "route_preview": {
+          if (!env.MESH_HUB) {
+            return rpcError(id, -32603, "mesh hub binding unavailable");
+          }
+          const hub = env.MESH_HUB.getByName("global");
+          const res = await hub.fetch("http://mesh/mesh/route-preview", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(args),
+          });
+          const data = await res.json();
+          return rpcResult(id, toolJson(data));
+        }
         case "list_workspaces": {
           const limit = typeof args.limit === "number" ? args.limit : 50;
-          const workspaces = await listWorkspaces(keystone, limit);
+          const workspaces = await listWorkspaces(env.KEYSTONE, limit);
           return rpcResult(id, toolJson({ workspaces }));
         }
         case "list_builds": {
@@ -156,7 +238,7 @@ export async function handleMcpRequest(
               ? args.workspace_id
               : undefined;
           const limit = typeof args.limit === "number" ? args.limit : 25;
-          const builds = await listBuilds(keystone, {
+          const builds = await listBuilds(env.KEYSTONE, {
             ...(workspaceId !== undefined ? { workspaceId } : {}),
             limit,
           });
@@ -167,11 +249,11 @@ export async function handleMcpRequest(
           if (!sessionId) {
             return rpcError(id, -32602, "missing required parameter: session_id");
           }
-          const build = await getBuildSession(keystone, sessionId);
+          const build = await getBuildSession(env.KEYSTONE, sessionId);
           return rpcResult(id, toolJson({ found: build !== null, build }));
         }
         case "build_stats": {
-          const stats = await getBuildStats(keystone);
+          const stats = await getBuildStats(env.KEYSTONE);
           return rpcResult(id, toolJson(stats));
         }
         default:

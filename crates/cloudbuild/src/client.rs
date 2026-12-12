@@ -7,18 +7,22 @@ use anyhow::{Context, Result, anyhow, bail};
 use cloudbuild_protocol::{
     ArtifactGetParams, ArtifactGetResult, BinaryFrame, BlobPutParams, BlobPutResult, ColorMode,
     ContentHash, DEFAULT_CHUNK_SIZE, ExecCancelParams, ExecOutputParams, ExecRunParams,
-    ExecRunResult, FrameKind, HostInfoResult, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, OutputStream, RelPath, RequestId, WorkspaceApplyParams, WorkspaceApplyResult,
-    WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceId, methods,
+    ExecRunResult, FallbackPolicy, FrameKind, HostInfoResult, JsonRpcMessage, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, NodesListResponse, OutputStream, RelPath, RequestId,
+    RouteConstraints, WorkspaceApplyParams, WorkspaceApplyResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, WorkspaceId, methods,
 };
 use cloudbuild_sync::{find_workspace_root, scan_workspace};
 use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::config::HostConfig;
@@ -27,6 +31,7 @@ pub struct RpcClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_id: u64,
     next_stream_id: u32,
+    routed_to: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +40,7 @@ pub struct RemoteBuildSummary {
     pub duration_ms: u64,
     pub uploaded_blobs: usize,
     pub fetched_artifacts: Vec<RelPath>,
+    pub routed_to: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,10 +50,19 @@ pub struct RemoteExecRequest {
     pub fetch_artifacts: bool,
     pub preserve_dirs: Vec<RelPath>,
     pub artifact_dirs: Vec<RelPath>,
+    pub constraints: RouteConstraints,
 }
 
 impl RpcClient {
     pub async fn connect(host: &HostConfig, workspace_id: Option<&WorkspaceId>) -> Result<Self> {
+        Self::connect_with_constraints(host, workspace_id, &RouteConstraints::default()).await
+    }
+
+    pub async fn connect_with_constraints(
+        host: &HostConfig,
+        workspace_id: Option<&WorkspaceId>,
+        constraints: &RouteConstraints,
+    ) -> Result<Self> {
         let ws_url = host.ws_url()?;
         let mut req = ws_url
             .as_str()
@@ -80,16 +95,79 @@ impl RpcClient {
             let val = HeaderValue::from_str(instance)?;
             req.headers_mut().insert("X-Cloudbuild-Instance", val);
         }
+        if let Some(node) = &constraints.node {
+            req.headers_mut()
+                .insert("X-Cloudbuild-Node", HeaderValue::from_str(node.as_str())?);
+        }
+        if !constraints.require_tags.is_empty() {
+            let joined = constraints
+                .require_tags
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            req.headers_mut()
+                .insert("X-Cloudbuild-Require", HeaderValue::from_str(&joined)?);
+        }
+        if let Some(os) = constraints.os {
+            req.headers_mut()
+                .insert("X-Cloudbuild-Os", HeaderValue::from_str(os.as_str())?);
+        }
+        if let Some(arch) = constraints.arch {
+            req.headers_mut()
+                .insert("X-Cloudbuild-Arch", HeaderValue::from_str(arch.as_str())?);
+        }
+        if constraints.gpu {
+            req.headers_mut()
+                .insert("X-Cloudbuild-Gpu", HeaderValue::from_static("true"));
+        }
+        if let Some(min_ram) = constraints.min_memory_mb {
+            req.headers_mut().insert(
+                "X-Cloudbuild-Min-Ram-Mb",
+                HeaderValue::from_str(&min_ram.to_string())?,
+            );
+        }
+        if constraints.fallback == FallbackPolicy::None {
+            req.headers_mut()
+                .insert("X-Cloudbuild-Fallback", HeaderValue::from_static("none"));
+        }
 
-        let (ws, _) = connect_async(req)
-            .await
-            .with_context(|| format!("connecting to cloudbuild host at {ws_url}"))?;
+        let (ws, resp) = match connect_async(req).await {
+            Ok(pair) => pair,
+            Err(WsError::Http(http_resp)) => {
+                let status = http_resp.status();
+                let detail = http_resp
+                    .body()
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(msg) = detail {
+                    bail!("hub rejected connection (HTTP {status}): {msg}");
+                }
+                bail!("hub rejected connection (HTTP {status}) at {ws_url}");
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("connecting to cloudbuild host at {ws_url}"));
+            }
+        };
+
+        let routed_to = resp
+            .headers()
+            .get("x-cloudbuild-routed-to")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
 
         Ok(Self {
             ws,
             next_id: 1,
             next_stream_id: 1,
+            routed_to,
         })
+    }
+
+    pub fn routed_to(&self) -> Option<&str> {
+        self.routed_to.as_deref()
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -371,7 +449,13 @@ pub async fn run_remote_exec(
         .transpose()?;
 
     let scanned = scan_workspace(&ws_root)?;
-    let mut rpc = RpcClient::connect(host, Some(&scanned.workspace_id)).await?;
+    let mut rpc =
+        RpcClient::connect_with_constraints(host, Some(&scanned.workspace_id), &req.constraints)
+            .await?;
+    let routed_to = rpc.routed_to().map(ToOwned::to_owned);
+    if let Some(target) = &routed_to {
+        eprintln!("cloudbuild: routed to {target}");
+    }
 
     let diff = rpc
         .workspace_diff(&WorkspaceDiffParams {
@@ -450,6 +534,7 @@ pub async fn run_remote_exec(
         duration_ms: exec_result.duration_ms,
         uploaded_blobs,
         fetched_artifacts,
+        routed_to,
     })
 }
 
@@ -460,6 +545,23 @@ pub async fn run_remote_cargo(
     args: Vec<String>,
     fetch_artifacts: bool,
 ) -> Result<RemoteBuildSummary> {
+    run_remote_cargo_with_constraints(
+        host,
+        cwd,
+        args,
+        fetch_artifacts,
+        RouteConstraints::default(),
+    )
+    .await
+}
+
+pub async fn run_remote_cargo_with_constraints(
+    host: &HostConfig,
+    cwd: &Path,
+    args: Vec<String>,
+    fetch_artifacts: bool,
+    constraints: RouteConstraints,
+) -> Result<RemoteBuildSummary> {
     run_remote_exec(
         host,
         cwd,
@@ -469,7 +571,78 @@ pub async fn run_remote_cargo(
             fetch_artifacts,
             preserve_dirs: Vec::new(),
             artifact_dirs: Vec::new(),
+            constraints,
         },
     )
     .await
+}
+
+/// Fetch live and historical mesh nodes from `GET /mesh/nodes` on a Mesh Hub.
+pub async fn fetch_mesh_nodes(host: &HostConfig) -> Result<NodesListResponse> {
+    let base = host.http_base_url()?;
+    let url = format!("{base}/mesh/nodes");
+    let uri: http::Uri = url
+        .parse()
+        .with_context(|| format!("invalid mesh nodes URL {url:?}"))?;
+    let scheme = uri.scheme_str().unwrap_or("https");
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow!("missing host in URL {url:?}"))?;
+    let host_str = authority.host().to_string();
+    let port = authority
+        .port_u16()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+
+    let tcp = TcpStream::connect((host_str.as_str(), port))
+        .await
+        .with_context(|| format!("connecting to {host_str}:{port}"))?;
+
+    let mut req_builder = http::Request::builder()
+        .method(http::Method::GET)
+        .uri(
+            uri.path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/mesh/nodes"),
+        )
+        .header(http::header::HOST, authority.as_str())
+        .header(http::header::ACCEPT, "application/json");
+
+    if let Some(token) = host.resolved_token() {
+        req_builder = req_builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(id) = &host.cf_access_client_id {
+        req_builder = req_builder.header("CF-Access-Client-Id", id.as_str());
+    }
+    if let Some(secret) = &host.cf_access_client_secret {
+        req_builder = req_builder.header("CF-Access-Client-Secret", secret.as_str());
+    }
+
+    let request = req_builder.body(Empty::<Bytes>::new())?;
+
+    let resp = if scheme == "https" {
+        let connector = native_tls::TlsConnector::new()?;
+        let tls = tokio_native_tls::TlsConnector::from(connector)
+            .connect(&host_str, tcp)
+            .await
+            .with_context(|| format!("TLS handshake with {host_str}"))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(request).await?
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(request).await?
+    };
+
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    if !status.is_success() {
+        let body = String::from_utf8_lossy(&bytes);
+        bail!("GET {url} returned HTTP {status}: {}", body.trim());
+    }
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON from {url}"))
 }
