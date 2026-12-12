@@ -735,30 +735,31 @@ WantedBy=default.target
 }
 
 fn install_windows_scheduled_task(exe: &Path, args: &[String]) -> Result<PathBuf> {
-    let mut cmd = format!("\"{}\"", exe.display());
-    for arg in args {
-        cmd.push(' ');
-        cmd.push_str(arg);
-    }
-    let status = StdCommand::new("schtasks")
+    let exe_str = exe.display().to_string().replace('\'', "''");
+    let args_str = args.join(" ").replace('\'', "''");
+    let ps_script = format!(
+        "$a = New-ScheduledTaskAction -Execute '{exe_str}' -Argument '{args_str}'; \
+         $t = New-ScheduledTaskTrigger -AtStartup; \
+         $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Limited; \
+         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries \
+              -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 \
+              -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable; \
+         Register-ScheduledTask -TaskName 'CloudBuildAgent' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null; \
+         Start-ScheduledTask -TaskName 'CloudBuildAgent'"
+    );
+    let status = StdCommand::new("powershell")
         .args([
-            "/Create",
-            "/TN",
-            "CloudBuildAgent",
-            "/SC",
-            "ONLOGON",
-            "/TR",
-            &cmd,
-            "/F",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &ps_script,
         ])
         .status()
-        .context("running schtasks /Create")?;
+        .context("running powershell Register-ScheduledTask")?;
     if !status.success() {
-        bail!("schtasks /Create failed with {status}");
+        bail!("Register-ScheduledTask failed with {status}");
     }
-    let _ = StdCommand::new("schtasks")
-        .args(["/Run", "/TN", "CloudBuildAgent"])
-        .status();
     Ok(PathBuf::from("schtasks:CloudBuildAgent"))
 }
 
