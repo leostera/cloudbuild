@@ -1,6 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 
 import type { AuthEnv } from "./auth.ts";
+import {
+  recordBuildSession,
+  recordWorkspaceSnapshot,
+  type KeystoneServiceRpc,
+} from "./metadata.ts";
 
 export const CONTAINER_PORT = 8080;
 export const INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
@@ -51,11 +56,13 @@ export interface ContainerHandle {
 
 export interface WorkerEnv extends AuthEnv {
   BUILD_BOX: DurableObjectNamespace<BuildBox>;
+  KEYSTONE?: KeystoneServiceRpc;
   DEFAULT_INSTANCE_TYPE?: string;
 }
 
 const SNAPSHOT_KEY = "cloudbuild:snapshot";
 const IMAGE_KEY = "cloudbuild:image";
+const WORKSPACE_KEY = "cloudbuild:workspace";
 
 /**
  * Per-workspace Durable Object managing a Cloudflare Container running `cargo-cloud serve`.
@@ -83,19 +90,41 @@ export class BuildBox extends DurableObject<WorkerEnv> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    const workspaceId = request.headers.get("X-Cloudbuild-Workspace") || "default";
     const imageName = request.headers.get("X-Cloudbuild-Image") || DEFAULT_IMAGE_NAME;
     const instance = parseInstanceSize(
       request.headers.get("X-Cloudbuild-Instance") ?? this.env.DEFAULT_INSTANCE_TYPE ?? null,
     );
+    const wasRunning = Boolean(this.container()?.running);
+    let restoredSnapshot = false;
 
-    this.starting ??= this.startAndWaitForPort(imageName, instance).finally(() => {
+    this.starting ??= this.startAndWaitForPort(imageName, instance, (restored) => {
+      restoredSnapshot = restored;
+    }).finally(() => {
       this.starting = undefined;
     });
     await this.starting;
 
     // Schedule a snapshot alarm so warm caches survive container sleep.
     await this.ctx.storage.put(IMAGE_KEY, imageName);
+    await this.ctx.storage.put(WORKSPACE_KEY, workspaceId);
     await this.ctx.storage.setAlarm(Date.now() + SNAPSHOT_DELAY_MS);
+
+    // Record minimal build session metadata in KeystoneDB (best-effort, non-blocking).
+    if (new URL(request.url).pathname === "/ws" && this.env.KEYSTONE) {
+      const sessionId = crypto.randomUUID();
+      this.ctx.waitUntil(
+        recordBuildSession(this.env.KEYSTONE, {
+          sessionId,
+          workspaceId,
+          imageName,
+          instance,
+          startedAt: new Date().toISOString(),
+          coldStart: !wasRunning,
+          restoredSnapshot,
+        }).catch((err) => console.warn("keystone metadata write failed", err)),
+      );
+    }
 
     const url = new URL(request.url);
     url.protocol = "http:";
@@ -116,16 +145,30 @@ export class BuildBox extends DurableObject<WorkerEnv> {
       return;
     }
     const imageName = (await this.ctx.storage.get<string>(IMAGE_KEY)) ?? DEFAULT_IMAGE_NAME;
+    const workspaceId = (await this.ctx.storage.get<string>(WORKSPACE_KEY)) ?? "default";
     const snapshot = await container.snapshotContainer({});
+    const savedAtMs = Date.now();
     const record: StoredSnapshot = {
       snapshot,
       imageName,
-      savedAtMs: Date.now(),
+      savedAtMs,
     };
     await this.ctx.storage.put(SNAPSHOT_KEY, record);
+    if (this.env.KEYSTONE) {
+      await recordWorkspaceSnapshot(
+        this.env.KEYSTONE,
+        workspaceId,
+        imageName,
+        new Date(savedAtMs).toISOString(),
+      ).catch((err) => console.warn("keystone snapshot metadata write failed", err));
+    }
   }
 
-  private async startAndWaitForPort(imageName: string, instance: InstanceSize): Promise<void> {
+  private async startAndWaitForPort(
+    imageName: string,
+    instance: InstanceSize,
+    onStartMode?: (restoredSnapshot: boolean) => void,
+  ): Promise<void> {
     const container = this.container();
     if (!container) {
       throw new Error("container binding is not attached to BuildBox Durable Object");
@@ -134,12 +177,14 @@ export class BuildBox extends DurableObject<WorkerEnv> {
     if (!container.running) {
       const saved = await this.ctx.storage.get<StoredSnapshot>(SNAPSHOT_KEY);
       if (saved && saved.imageName === imageName) {
+        onStartMode?.(true);
         container.start({
           containerSnapshot: saved.snapshot,
           instance,
           enableInternet: true,
         });
       } else {
+        onStartMode?.(false);
         const imageRef = container.images?.[imageName];
         if (!imageRef) {
           const available = Object.keys(container.images ?? {}).join(", ") || "none";

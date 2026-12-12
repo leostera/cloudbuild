@@ -17,19 +17,35 @@ pub struct ScannedWorkspace {
     pub hash_to_path: BTreeMap<ContentHash, PathBuf>,
 }
 
-/// Walk up from `cwd` to locate the outermost Cargo workspace root containing `Cargo.toml`.
+/// Walk up from `cwd` to locate the outermost workspace root.
 ///
-/// Falls back to `cwd` if no `Cargo.toml` is found.
+/// Recognizes Cargo workspaces (`Cargo.toml` with `[workspace]`), JS/TS workspaces
+/// (`package.json` with `"workspaces"` or `bun.lock`/`pnpm-workspace.yaml`), and
+/// falls back to the nearest `Cargo.toml`, `package.json`, or `cwd`.
 pub fn find_workspace_root(cwd: &Path) -> PathBuf {
     let start = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut candidate: Option<PathBuf> = None;
     let mut cur = start.as_path();
     loop {
-        let manifest = cur.join("Cargo.toml");
-        if manifest.is_file() {
-            if let Ok(text) = fs::read_to_string(&manifest)
+        let cargo_toml = cur.join("Cargo.toml");
+        if cargo_toml.is_file() {
+            if let Ok(text) = fs::read_to_string(&cargo_toml)
                 && text.contains("[workspace]")
             {
+                return cur.to_path_buf();
+            }
+            if candidate.is_none() {
+                candidate = Some(cur.to_path_buf());
+            }
+        }
+        let pkg_json = cur.join("package.json");
+        if pkg_json.is_file() {
+            if let Ok(text) = fs::read_to_string(&pkg_json)
+                && text.contains("\"workspaces\"")
+            {
+                return cur.to_path_buf();
+            }
+            if cur.join("pnpm-workspace.yaml").is_file() {
                 return cur.to_path_buf();
             }
             if candidate.is_none() {
@@ -135,11 +151,14 @@ pub fn scan_workspace(root: &Path) -> Result<ScannedWorkspace> {
                 };
                 if let Some(first) = rel.components().next() {
                     let s = first.as_os_str();
-                    if s == ".git" || s == "target" {
+                    if s == ".git" || s == "target" || s == "node_modules" {
                         return false;
                     }
                 }
-                true
+                !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n == "node_modules" || n == ".wrangler")
             }
         })
         .build();

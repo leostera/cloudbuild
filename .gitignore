@@ -8,6 +8,10 @@
 /workers/*/.cloudflare
 /workers/*/wrangler.local.jsonc
 /workers/*/.dev.vars
+/sites/*/node_modules
+/sites/*/dist
+/sites/*/.wrangler
+/sites/*/.cloudflare
 /.wrangler
 /.cloudflare
 *.log

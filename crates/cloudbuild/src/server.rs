@@ -742,6 +742,29 @@ async fn run_exec(
     let started = Instant::now();
     send_phase(&out_tx, &build_id, ExecPhase::Running).await;
 
+    // For JS/TS builds (bun, vite, pnpm, npm), automatically ensure Linux/host node_modules
+    // are installed whenever package.json / bun.lock changed or node_modules is absent.
+    if state.docker_image.is_none()
+        && matches!(params.program.as_str(), "bun" | "vite" | "bunx")
+        && let Err(e) = ensure_js_dependencies(
+            &state.workspace_dir(&params.workspace_id),
+            &src_dir,
+            &cwd,
+            &out_tx,
+            &build_id,
+        )
+        .await
+    {
+        send_err(
+            &out_tx,
+            req_id,
+            error_codes::BUILD_FAILED_TO_SPAWN,
+            format!("failed to install JS dependencies: {e}"),
+        )
+        .await;
+        return;
+    }
+
     let mut cmd = build_exec_command(&state, &src_dir, &target_dir, &cwd, &params);
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -837,12 +860,13 @@ async fn run_exec(
     let artifacts = if exit_code == 0 && params.fetch_artifacts {
         send_phase(&out_tx, &build_id, ExecPhase::Collecting).await;
         let sdir = src_dir.clone();
+        let cdir = cwd.clone();
         let tdir = target_dir.clone();
         let artifact_dirs = params.artifact_dirs.clone();
         let is_cargo = params.program == "cargo";
         tokio::task::spawn_blocking(move || {
             if !artifact_dirs.is_empty() {
-                collect_workspace_artifact_dirs(&sdir, &artifact_dirs, build_started_wall)
+                collect_workspace_artifact_dirs(&sdir, &cdir, &artifact_dirs, build_started_wall)
             } else if is_cargo {
                 collect_cargo_artifacts(&tdir, build_started_wall)
             } else {
@@ -919,7 +943,21 @@ fn build_exec_command(
         return cmd;
     }
 
-    let mut cmd = Command::new(&params.program);
+    let resolved_program: PathBuf = if params.program == "vite" {
+        let local_bin = cwd.join("node_modules/.bin/vite");
+        let root_bin = src_dir.join("node_modules/.bin/vite");
+        if local_bin.is_file() {
+            local_bin
+        } else if root_bin.is_file() {
+            root_bin
+        } else {
+            PathBuf::from(&params.program)
+        }
+    } else {
+        PathBuf::from(&params.program)
+    };
+
+    let mut cmd = Command::new(&resolved_program);
     cmd.current_dir(cwd)
         .args(&params.args)
         .env("CARGO_TARGET_DIR", target_dir)
@@ -932,16 +970,92 @@ fn build_exec_command(
     cmd
 }
 
-/// Collect files inside generic output directories (e.g. `dist/` for Vite builds).
+/// Ensure JS dependencies (`node_modules/`) are installed on the remote host using `bun install`
+/// whenever `package.json` or `bun.lock` changes, caching the stamp so warm builds skip installs.
+async fn ensure_js_dependencies(
+    ws_dir: &Path,
+    src_dir: &Path,
+    cwd: &Path,
+    out_tx: &mpsc::Sender<Message>,
+    build_id: &str,
+) -> Result<()> {
+    let install_root = if src_dir.join("package.json").is_file() {
+        src_dir
+    } else if cwd.join("package.json").is_file() {
+        cwd
+    } else {
+        return Ok(());
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    for candidate in [
+        install_root.join("package.json"),
+        install_root.join("bun.lock"),
+        cwd.join("package.json"),
+    ] {
+        if let Ok(bytes) = fs::read(&candidate) {
+            hasher.update(candidate.to_string_lossy().as_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    let deps_hash = hasher.finalize().to_hex().to_string();
+    let stamp_path = ws_dir.join(".cloudbuild-js-deps.hash");
+    let has_node_modules = install_root.join("node_modules").is_dir();
+
+    if has_node_modules
+        && fs::read_to_string(&stamp_path)
+            .map(|s| s.trim() == deps_hash)
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    if let Ok(notif) = JsonRpcNotification::new(
+        methods::EXEC_OUTPUT,
+        ExecOutputParams {
+            build_id: build_id.to_owned(),
+            stream: OutputStream::Stderr,
+            text: "cloudbuild: installing remote JS dependencies with `bun install`...\n"
+                .to_owned(),
+        },
+    ) {
+        send_json(out_tx, &notif).await;
+    }
+
+    let output = Command::new("bun")
+        .arg("install")
+        .current_dir(install_root)
+        .env("CLOUDBUILD", "local")
+        .output()
+        .await
+        .context("running `bun install` on remote host")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("`bun install` exited with {}: {}", output.status, stderr);
+    }
+
+    fs::write(&stamp_path, &deps_hash)?;
+    Ok(())
+}
+
+/// Collect files inside generic output directories (e.g. `dist/` for Vite builds),
+/// resolving each directory under `cwd` (or `src_dir`) and returning paths relative to `src_dir`.
 fn collect_workspace_artifact_dirs(
     src_dir: &Path,
+    cwd: &Path,
     dirs: &[RelPath],
     since: SystemTime,
 ) -> Vec<ArtifactMeta> {
     let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
     let mut out = Vec::new();
     for rel_dir in dirs {
-        let full_dir = rel_dir.join_under(src_dir);
+        let cwd_candidate = rel_dir.join_under(cwd);
+        let full_dir = if cwd_candidate.is_dir() {
+            cwd_candidate
+        } else {
+            rel_dir.join_under(src_dir)
+        };
         collect_tree_rec(src_dir, &full_dir, cutoff, &mut out);
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));

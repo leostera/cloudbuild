@@ -1,0 +1,337 @@
+:root {
+  font-family:
+    ui-sans-serif,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+  color: #23333d;
+  background: #f7f7f0;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+a {
+  color: inherit;
+  text-underline-offset: 4px;
+}
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+a:focus-visible,
+button:focus-visible {
+  outline: 3px solid #6b9bc2;
+  outline-offset: 5px;
+}
+::selection {
+  background: #d3e5f3;
+}
+code {
+  font-family: "SFMono-Regular", Consolas, monospace;
+}
+.page {
+  max-width: 640px;
+  margin: auto;
+  padding: 0 28px;
+}
+.hero {
+  text-align: center;
+  padding: 52px 0 20px;
+}
+.cloud-mark {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  margin: 0 auto 4px;
+  background: #e6eff5;
+  border-radius: 41% 59% 54% 46% / 48% 46% 54% 52%;
+  transform: rotate(-4deg);
+}
+.cloud-mark svg {
+  transform: rotate(4deg);
+}
+h1 {
+  font-family: "Leckerli One", cursive;
+  font-size: 74px;
+  font-weight: 400;
+  letter-spacing: -1.5px;
+  font-kerning: normal;
+  line-height: 1.15;
+  margin: 0 0 4px;
+}
+.tagline {
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 16px;
+  color: #5b6973;
+  margin: 0 0 10px;
+  letter-spacing: -0.4px;
+}
+.description {
+  max-width: 520px;
+  margin: 0 auto 16px;
+  font-size: 15px;
+  line-height: 1.5;
+  color: #5b6973;
+}
+.description code {
+  font-size: 13.5px;
+  color: #23333d;
+}
+.tool-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 auto 20px;
+}
+.tool-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #eef3f7;
+  border: 1px solid #d7e2ea;
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 12.5px;
+  color: #355773;
+}
+.github-link {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  color: #5b6973;
+}
+.github-link:hover {
+  color: #23333d;
+}
+.onboard-action {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+.copy-toast {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 10px 16px;
+  border: 1px solid #dedfdc;
+  border-radius: 12px;
+  background: #fff;
+  color: #191b19;
+  box-shadow: 0 4px 12px #25302314;
+  font-size: 14px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.onboard {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: #fff;
+  color: #191b19;
+  border: 1.5px solid #dedfdc;
+  border-radius: 999px;
+  min-height: 48px;
+  padding: 9px 17px;
+  font: inherit;
+  font-weight: 500;
+  font-size: 15.5px;
+  box-shadow: 0 1px 2px #2530230c;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+.onboard:hover {
+  background: #fffefb;
+  border-color: #9bb5ca;
+}
+.agent-marks {
+  flex: none;
+  width: 104px;
+  height: 26px;
+}
+.install {
+  margin: 8px 0 0;
+  font-size: 14px;
+  color: #5b6973;
+}
+.install-command {
+  padding: 2px 8px;
+  border: 1px solid #dedfdc;
+  border-radius: 6px;
+  background: #fff;
+  color: #191b19;
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 13px;
+  cursor: pointer;
+}
+.install-command:hover {
+  border-color: #9bb5ca;
+}
+.install-command code {
+  font: inherit;
+}
+.benchmarks {
+  max-width: 540px;
+  margin: 8px auto 0;
+}
+.metric-switch {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.metric-switch button {
+  padding: 5px 12px;
+  border: 1px solid #dedfdc;
+  border-radius: 999px;
+  background: transparent;
+  color: #5b6973;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.metric-switch button[aria-pressed="true"] {
+  background: #fff;
+  border-color: #9bb5ca;
+  color: #23333d;
+  font-weight: 500;
+}
+.disk-chart {
+  margin: 0;
+  background: #fffef9;
+  border: 1px solid #dfe4e7;
+  border-radius: 14px;
+  padding: 16px 24px;
+}
+.disk-chart figcaption {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.disk-chart figcaption > span {
+  font-size: 13px;
+  color: #5b6973;
+}
+h2 {
+  font-size: 17px;
+  font-weight: 560;
+  margin: 0;
+}
+.repo-group + .repo-group {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #eaece7;
+}
+.repo-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+h3 {
+  font-size: 14.5px;
+  font-weight: 560;
+  margin: 0;
+}
+.cohort-count {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: 400;
+  color: #5b6973;
+}
+.less {
+  font-size: 14px;
+  font-weight: 500;
+  color: #3f6f96;
+  white-space: nowrap;
+}
+.bar-row {
+  display: grid;
+  grid-template-columns: 108px 1fr 72px;
+  align-items: center;
+  gap: 10px;
+}
+.bar-row + .bar-row {
+  margin-top: 4px;
+}
+.bar-row code {
+  font-size: 12.5px;
+  color: #55636d;
+}
+.bar-row > span {
+  text-align: right;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  color: #46545e;
+}
+.bar-track {
+  height: 11px;
+  border-radius: 3px;
+  background: #eef0ea;
+  overflow: hidden;
+}
+.bar {
+  height: 100%;
+  border-radius: 3px;
+}
+.bar.baseline {
+  background: #a8aea1;
+}
+.bar.cloudbuild {
+  background: #4f7fa6;
+}
+footer {
+  padding: 20px 0 calc(48px + env(safe-area-inset-bottom, 0px));
+  text-align: center;
+  font-size: 13px;
+  color: #5b6973;
+}
+footer a {
+  text-decoration: none;
+}
+footer a:hover {
+  text-decoration: underline;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+@media (max-width: 620px) {
+  .page {
+    padding: 0 18px;
+  }
+  h1 {
+    font-size: 58px;
+  }
+  .disk-chart {
+    padding: 14px 16px;
+  }
+  .bar-row {
+    grid-template-columns: 92px 1fr 64px;
+  }
+}

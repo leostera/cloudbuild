@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
@@ -10,8 +10,8 @@ use crate::client::{RemoteExecRequest, RpcClient, run_remote_cargo, run_remote_e
 use crate::config::{Config, HostConfig, load_project_cloud_config};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
-    RouteDecision, classify_cargo_args, default_shim_dir, install_shim, run_local_cargo,
-    shim_binary_name, uninstall_shim,
+    RouteDecision, ShimmedTool, classify_cargo_args, classify_tool_args, default_shim_dir,
+    install_shims, run_local_cargo, run_local_tool, uninstall_shims,
 };
 
 #[derive(Debug, Parser)]
@@ -132,20 +132,16 @@ enum HostAction {
 
 #[derive(Debug, Subcommand)]
 enum ShimAction {
-    /// Install ~/.cloudbuild/shims/cargo so plain `cargo build/check/test` runs remotely.
-    Install,
-    /// Remove ~/.cloudbuild/shims/cargo.
+    /// Install transparent shims in ~/.cloudbuild/shims/ (default: cargo,bun,vite).
+    Install {
+        /// Comma-separated tools to shim (cargo, bun, vite).
+        #[arg(long, value_delimiter = ',', default_values = ["cargo", "bun", "vite"])]
+        tools: Vec<String>,
+    },
+    /// Remove installed shims from ~/.cloudbuild/shims/.
     Uninstall,
-    /// Show whether the cargo shim is installed and active on PATH.
+    /// Show whether shims are installed and active on PATH.
     Status,
-}
-
-fn is_invoked_as_cargo_shim(arg0: &str) -> bool {
-    let stem = Path::new(arg0)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    stem.eq_ignore_ascii_case("cargo")
 }
 
 pub async fn entrypoint() -> ExitCode {
@@ -169,11 +165,11 @@ pub async fn entrypoint() -> ExitCode {
 async fn run() -> Result<i32> {
     let raw_args: Vec<String> = std::env::args().collect();
 
-    // 1. Transparent PATH shim mode: invoked as `cargo` via ~/.cloudbuild/shims/cargo.
+    // 1. Transparent PATH shim mode: invoked as `cargo`, `bun`, or `vite` via ~/.cloudbuild/shims/.
     if let Some(arg0) = raw_args.first()
-        && is_invoked_as_cargo_shim(arg0)
+        && let Some(tool) = ShimmedTool::from_argv0(arg0)
     {
-        return run_shim_mode(&raw_args[1..]).await;
+        return run_shim_mode(tool, &raw_args[1..]).await;
     }
 
     // 2. Cargo subcommand mode: `cargo cloud ...` passes "cloud" as argv[1].
@@ -281,7 +277,8 @@ async fn run() -> Result<i32> {
                 || matches!(
                     classify_cargo_args(&args),
                     RouteDecision::Remote {
-                        fetch_artifacts: true
+                        fetch_artifacts: true,
+                        ..
                     }
                 );
             let summary = run_remote_cargo(&host, &cwd, args, fetch).await?;
@@ -290,23 +287,39 @@ async fn run() -> Result<i32> {
     }
 }
 
-async fn run_shim_mode(args: &[String]) -> Result<i32> {
-    let RouteDecision::Remote { fetch_artifacts } = classify_cargo_args(args) else {
-        return run_local_cargo(args);
+async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {
+    let RouteDecision::Remote {
+        fetch_artifacts,
+        preserve_dirs,
+        artifact_dirs,
+    } = classify_tool_args(tool, args)
+    else {
+        return run_local_tool(tool, args);
     };
 
     let cwd = std::env::current_dir()?;
     let proj = load_project_cloud_config(&cwd);
     if proj.as_ref().and_then(|p| p.enabled) == Some(false) {
-        return run_local_cargo(args);
+        return run_local_tool(tool, args);
     }
 
     let cfg = Config::load()?;
     let Ok((_name, host)) = cfg.resolve_host(None, proj.as_ref()) else {
-        return run_local_cargo(args);
+        return run_local_tool(tool, args);
     };
 
-    let summary = run_remote_cargo(&host, &cwd, args.to_vec(), fetch_artifacts).await?;
+    let summary = run_remote_exec(
+        &host,
+        &cwd,
+        RemoteExecRequest {
+            program: tool.program_name().to_owned(),
+            args: args.to_vec(),
+            fetch_artifacts,
+            preserve_dirs,
+            artifact_dirs,
+        },
+    )
+    .await?;
     Ok(summary.exit_code)
 }
 
@@ -382,33 +395,48 @@ fn handle_host_action(action: HostAction) -> Result<i32> {
 
 fn handle_shim_action(action: ShimAction) -> Result<i32> {
     match action {
-        ShimAction::Install => {
-            let path = install_shim()?;
-            let dir = path.parent().unwrap_or(Path::new(""));
-            println!("installed shim at {}", path.display());
+        ShimAction::Install { tools } => {
+            let mut parsed = Vec::new();
+            for raw in &tools {
+                let tool = ShimmedTool::parse(raw).with_context(|| {
+                    format!("unknown tool `{raw}` (supported: cargo, bun, vite)")
+                })?;
+                if !parsed.contains(&tool) {
+                    parsed.push(tool);
+                }
+            }
+            let paths = install_shims(&parsed)?;
+            let dir = default_shim_dir()?;
+            for p in &paths {
+                println!("installed shim at {}", p.display());
+            }
             println!(
                 "add to your shell PATH:\n  export PATH=\"{}:$PATH\"",
                 dir.display()
             );
         }
         ShimAction::Uninstall => {
-            if uninstall_shim()? {
-                println!("removed cargo shim");
+            let removed = uninstall_shims(ShimmedTool::ALL)?;
+            if removed > 0 {
+                println!("removed {removed} shim(s)");
             } else {
-                println!("cargo shim was not installed");
+                println!("no shims were installed");
             }
         }
         ShimAction::Status => {
             let dir = default_shim_dir()?;
-            let path = dir.join(shim_binary_name());
-            let installed = path.symlink_metadata().is_ok();
             let on_path = std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).any(|d| d == dir))
                 .unwrap_or(false);
+            let installed: Vec<&str> = ShimmedTool::ALL
+                .iter()
+                .filter(|t| dir.join(t.binary_name()).symlink_metadata().is_ok())
+                .map(|t| t.program_name())
+                .collect();
             println!(
-                "shim_path={} installed={} on_path={}",
-                path.display(),
-                installed,
+                "shim_dir={} installed=[{}] on_path={}",
+                dir.display(),
+                installed.join(","),
                 on_path
             );
         }

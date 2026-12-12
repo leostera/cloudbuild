@@ -149,9 +149,12 @@ fn collect_rec(
         let rel_os = path.strip_prefix(root)?;
         if let Some(first) = rel_os.components().next() {
             let s = first.as_os_str();
-            if s == "target" || s == ".git" {
+            if s == "target" || s == ".git" || s == "node_modules" {
                 continue;
             }
+        }
+        if path.file_name().is_some_and(|n| n == "node_modules") {
+            continue;
         }
         let rel_parsed = RelPath::from_os_relative(rel_os).ok();
         if let Some(rel) = &rel_parsed

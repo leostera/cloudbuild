@@ -18,6 +18,10 @@
         "rust-stable": {
           "dockerfile": "./Dockerfile",
           "build_context": "../.."
+        },
+        "bun-vite": {
+          "dockerfile": "./Dockerfile.bun-vite",
+          "build_context": "../.."
         }
       }
     }

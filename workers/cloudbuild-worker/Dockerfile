@@ -1,5 +1,8 @@
 # Multi-stage container image for Cloudflare Containers (and optional self-hosted Docker).
-# Builds the `cloudbuild` server binary from the workspace root and runs it on port 8080.
+# Includes Rust (cargo/rustc), Bun, Node.js, and the `cloudbuild serve` daemon on port 8080.
+
+FROM oven/bun:1-slim AS bun-bin
+FROM node:22-bookworm-slim AS node-bin
 
 FROM rust:slim-bookworm AS builder
 WORKDIR /build
@@ -23,14 +26,18 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/cloudbuild /usr/local/bin/cloudbuild
+COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=node-bin /usr/local/bin/node /usr/local/bin/node
+RUN ln -sf /usr/local/bin/bun /usr/local/bin/bunx
 
 ENV CARGO_HOME=/var/lib/cloudbuild/cargo-home \
+    BUN_INSTALL_CACHE_DIR=/var/lib/cloudbuild/bun-cache \
     CLOUDBUILD_STATE_DIR=/var/lib/cloudbuild/state \
     CLOUDBUILD_LISTEN=0.0.0.0:8080 \
     CLOUDBUILD_CLOUDFLARE=true \
     CLOUDBUILD_ALLOW_UNAUTHENTICATED=true
 
-RUN mkdir -p /var/lib/cloudbuild/cargo-home /var/lib/cloudbuild/state
+RUN mkdir -p /var/lib/cloudbuild/cargo-home /var/lib/cloudbuild/bun-cache /var/lib/cloudbuild/state
 
 EXPOSE 8080
 ENTRYPOINT ["cloudbuild", "serve"]

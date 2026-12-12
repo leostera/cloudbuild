@@ -1,5 +1,6 @@
 import { authorizeRequest } from "./auth.ts";
 import { BuildBox, type WorkerEnv } from "./build-box.ts";
+import { handleMcpRequest } from "./mcp.ts";
 
 export { BuildBox };
 
@@ -21,20 +22,27 @@ export default {
         ok: true,
         service: "cloudbuild-worker",
         protocol_version: 1,
+        mcp: true,
+        keystone: Boolean(env.KEYSTONE),
       });
     }
 
     const isWs = url.pathname === "/ws";
+    const isMcp = url.pathname === "/mcp";
     const isBazelCache =
       url.pathname.startsWith("/cas/") || url.pathname.startsWith("/ac/");
 
-    if (!isWs && !isBazelCache) {
+    if (!isWs && !isMcp && !isBazelCache) {
       return new Response("not found", { status: 404 });
     }
 
     const auth = await authorizeRequest(request, env);
     if (!auth.ok) {
       return new Response(auth.reason, { status: auth.status });
+    }
+
+    if (isMcp) {
+      return handleMcpRequest(request, env.KEYSTONE);
     }
 
     if (isWs) {

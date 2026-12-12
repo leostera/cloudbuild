@@ -1,0 +1,42 @@
+# cloudbuild
+
+> Streaming remote build engine for your own servers (macOS, Linux, Windows) and Cloudflare Containers, over WebSocket + JSON-RPC 2.0 (+ Bazel HTTP Remote Cache `/cas` & `/ac`).
+
+## Install
+
+```sh
+cargo install cloudbuild --locked
+```
+
+This installs both `cloudbuild` and `cargo-cloud` (so `cargo cloud ...` works as a Cargo subcommand).
+
+## Quick start
+
+1. Start a self-hosted build server (Mac Studio, Linux, or Windows):
+   ```sh
+   TOKEN=$(openssl rand -hex 32)
+   cloudbuild serve --listen 0.0.0.0:7420 --token "$TOKEN"
+   ```
+   Or deploy `workers/cloudbuild-worker/` to Cloudflare Containers (custom domain + Cloudflare Access; `workers_dev: false`).
+
+2. Add the host and verify connectivity:
+   ```sh
+   cloudbuild host add cf https://build.example.com --token "$TOKEN" --default
+   cloudbuild ping
+   ```
+
+3. Run remote builds:
+   - Cargo: `cargo cloud test --workspace`, `cargo cloud build --release`, `cargo cloud check`
+   - Bun / Vite / any tool: `cloudbuild exec --preserve-dir node_modules --artifact-dir dist -- bun run build`
+   - Transparent shims for `cargo`, `bun`, and `vite`:
+     ```sh
+     cloudbuild shim install
+     export PATH="$HOME/.cloudbuild/shims:$PATH"
+     ```
+   - Bypass for a single command: `CLOUDBUILD=local cargo test`
+
+## Docs
+
+- Full setup guide: https://cloudbuild.leostera.dev/setup.md
+- Source repository: https://github.com/leostera/cloudbuild
+- Architecture RFD: https://github.com/leostera/cloudbuild/blob/main/docs/rfds/RFD0001-cloudbuild.md

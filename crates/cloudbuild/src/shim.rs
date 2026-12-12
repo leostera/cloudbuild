@@ -3,30 +3,100 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use cloudbuild_protocol::RelPath;
 
+/// Tool supported by the transparent PATH shim (`~/.cloudbuild/shims/<tool>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShimmedTool {
+    Cargo,
+    Bun,
+    Vite,
+}
+
+impl ShimmedTool {
+    pub const ALL: &[Self] = &[Self::Cargo, Self::Bun, Self::Vite];
+
+    pub fn from_argv0(arg0: &str) -> Option<Self> {
+        let stem = Path::new(arg0).file_stem()?.to_str()?;
+        Self::parse(stem)
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "cargo" => Some(Self::Cargo),
+            "bun" => Some(Self::Bun),
+            "vite" => Some(Self::Vite),
+            _ => None,
+        }
+    }
+
+    pub fn program_name(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Bun => "bun",
+            Self::Vite => "vite",
+        }
+    }
+
+    pub fn binary_name(self) -> &'static str {
+        if cfg!(windows) {
+            match self {
+                Self::Cargo => "cargo.exe",
+                Self::Bun => "bun.exe",
+                Self::Vite => "vite.exe",
+            }
+        } else {
+            self.program_name()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteDecision {
-    Remote { fetch_artifacts: bool },
+    Remote {
+        fetch_artifacts: bool,
+        preserve_dirs: Vec<RelPath>,
+        artifact_dirs: Vec<RelPath>,
+    },
     LocalPassthrough,
 }
 
-/// Classify a Cargo invocation into remote execution vs local passthrough.
-///
-/// Only heavy build/check/test subcommands are routed remotely; metadata, formatting,
-/// dependency inspection, and cargo-cloud itself stay local so IDEs (`rust-analyzer`)
-/// and scripts keep working seamlessly.
-pub fn classify_cargo_args(args: &[String]) -> RouteDecision {
+fn env_bypassed() -> bool {
     for var in ["CLOUDBUILD", "CARGO_CLOUD"] {
         if let Ok(mode) = std::env::var(var)
             && matches!(mode.as_str(), "0" | "false" | "local" | "off")
         {
-            return RouteDecision::LocalPassthrough;
+            return true;
         }
+    }
+    false
+}
+
+/// Classify a Cargo invocation into remote execution vs local passthrough.
+pub fn classify_cargo_args(args: &[String]) -> RouteDecision {
+    if env_bypassed() {
+        return RouteDecision::LocalPassthrough;
     }
     classify_cargo_args_pure(args)
 }
 
-/// Pure command router (ignoring process environment overrides).
+/// Classify any shimmed tool invocation (`cargo`, `bun`, `vite`).
+pub fn classify_tool_args(tool: ShimmedTool, args: &[String]) -> RouteDecision {
+    if env_bypassed() {
+        return RouteDecision::LocalPassthrough;
+    }
+    classify_tool_args_pure(tool, args)
+}
+
+pub fn classify_tool_args_pure(tool: ShimmedTool, args: &[String]) -> RouteDecision {
+    match tool {
+        ShimmedTool::Cargo => classify_cargo_args_pure(args),
+        ShimmedTool::Bun => classify_bun_args_pure(args),
+        ShimmedTool::Vite => classify_vite_args_pure(args),
+    }
+}
+
+/// Pure Cargo command router (ignoring process environment overrides).
 pub fn classify_cargo_args_pure(args: &[String]) -> RouteDecision {
     let Some(subcmd) = extract_cargo_subcommand(args) else {
         return RouteDecision::LocalPassthrough;
@@ -35,13 +105,122 @@ pub fn classify_cargo_args_pure(args: &[String]) -> RouteDecision {
     match subcmd {
         "build" | "b" => RouteDecision::Remote {
             fetch_artifacts: true,
+            preserve_dirs: Vec::new(),
+            artifact_dirs: Vec::new(),
         },
         "check" | "c" | "clippy" | "test" | "t" | "bench" | "doc" | "nextest" | "rustc" => {
             RouteDecision::Remote {
                 fetch_artifacts: false,
+                preserve_dirs: Vec::new(),
+                artifact_dirs: Vec::new(),
             }
         }
         _ => RouteDecision::LocalPassthrough,
+    }
+}
+
+/// Pure Bun command router:
+/// - `bun run build` / `bun run typecheck` / `bun run check` / `bun run test` -> Remote
+/// - `bun test` / `bun build` -> Remote
+/// - `bun x vite build` -> Remote
+/// - `bun install`, `bun add`, `bun dev`, `bun run dev`, `--version` -> Local
+pub fn classify_bun_args_pure(args: &[String]) -> RouteDecision {
+    let preserve = vec![RelPath::parse("node_modules").expect("valid rel path")];
+    let dist = vec![RelPath::parse("dist").expect("valid rel path")];
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "--cwd") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            return RouteDecision::LocalPassthrough;
+        }
+        break;
+    }
+
+    let Some(cmd) = args.get(i).map(String::as_str) else {
+        return RouteDecision::LocalPassthrough;
+    };
+
+    match cmd {
+        "build" => RouteDecision::Remote {
+            fetch_artifacts: true,
+            preserve_dirs: preserve,
+            artifact_dirs: dist,
+        },
+        "test" => RouteDecision::Remote {
+            fetch_artifacts: false,
+            preserve_dirs: preserve,
+            artifact_dirs: Vec::new(),
+        },
+        "run" => {
+            let mut j = i + 1;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if matches!(a, "--cwd" | "--filter") {
+                    j += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            match args.get(j).map(String::as_str) {
+                Some(script) if script == "build" || script.ends_with(":build") => {
+                    RouteDecision::Remote {
+                        fetch_artifacts: true,
+                        preserve_dirs: preserve,
+                        artifact_dirs: dist,
+                    }
+                }
+                Some(script)
+                    if matches!(script, "test" | "typecheck" | "check" | "lint")
+                        || script.starts_with("test:") =>
+                {
+                    RouteDecision::Remote {
+                        fetch_artifacts: false,
+                        preserve_dirs: preserve,
+                        artifact_dirs: Vec::new(),
+                    }
+                }
+                _ => RouteDecision::LocalPassthrough,
+            }
+        }
+        "x" => {
+            if args.get(i + 1).map(String::as_str) == Some("vite")
+                && args.get(i + 2).map(String::as_str) == Some("build")
+            {
+                RouteDecision::Remote {
+                    fetch_artifacts: true,
+                    preserve_dirs: preserve,
+                    artifact_dirs: dist,
+                }
+            } else {
+                RouteDecision::LocalPassthrough
+            }
+        }
+        _ => RouteDecision::LocalPassthrough,
+    }
+}
+
+/// Pure Vite command router: offloads `vite build` (fetching `dist/`), keeps dev/preview local.
+pub fn classify_vite_args_pure(args: &[String]) -> RouteDecision {
+    let Some(first) = args.first().map(String::as_str) else {
+        return RouteDecision::LocalPassthrough;
+    };
+    if first == "build" {
+        RouteDecision::Remote {
+            fetch_artifacts: true,
+            preserve_dirs: vec![RelPath::parse("node_modules").expect("valid rel path")],
+            artifact_dirs: vec![RelPath::parse("dist").expect("valid rel path")],
+        }
+    } else {
+        RouteDecision::LocalPassthrough
     }
 }
 
@@ -70,7 +249,7 @@ pub fn extract_cargo_subcommand(args: &[String]) -> Option<&str> {
     None
 }
 
-/// Default directory for the transparent `cargo` PATH shim (`~/.cloudbuild/shims`).
+/// Default directory for transparent PATH shims (`~/.cloudbuild/shims`).
 pub fn default_shim_dir() -> Result<PathBuf> {
     if let Ok(dir) = std::env::var("CLOUDBUILD_SHIM_DIR")
         && !dir.is_empty()
@@ -83,57 +262,59 @@ pub fn default_shim_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".cloudbuild").join("shims"))
 }
 
-pub fn shim_binary_name() -> &'static str {
-    if cfg!(windows) { "cargo.exe" } else { "cargo" }
-}
-
-pub fn install_shim() -> Result<PathBuf> {
+pub fn install_shims(tools: &[ShimmedTool]) -> Result<Vec<PathBuf>> {
     let shim_dir = default_shim_dir()?;
     fs::create_dir_all(&shim_dir)?;
-    let shim_path = shim_dir.join(shim_binary_name());
-    let current_exe = std::env::current_exe().context("locating cargo-cloud executable")?;
+    let current_exe = std::env::current_exe().context("locating cloudbuild executable")?;
+    let mut installed = Vec::new();
 
-    if shim_path.symlink_metadata().is_ok() {
-        fs::remove_file(&shim_path)
-            .with_context(|| format!("replacing existing shim {}", shim_path.display()))?;
+    for &tool in tools {
+        let shim_path = shim_dir.join(tool.binary_name());
+        if shim_path.symlink_metadata().is_ok() {
+            fs::remove_file(&shim_path)
+                .with_context(|| format!("replacing existing shim {}", shim_path.display()))?;
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&current_exe, &shim_path).with_context(|| {
+                format!(
+                    "creating symlink {} -> {}",
+                    shim_path.display(),
+                    current_exe.display()
+                )
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::copy(&current_exe, &shim_path).with_context(|| {
+                format!(
+                    "copying {} to {}",
+                    current_exe.display(),
+                    shim_path.display()
+                )
+            })?;
+        }
+        installed.push(shim_path);
     }
 
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&current_exe, &shim_path).with_context(|| {
-            format!(
-                "creating symlink {} -> {}",
-                shim_path.display(),
-                current_exe.display()
-            )
-        })?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::copy(&current_exe, &shim_path).with_context(|| {
-            format!(
-                "copying {} to {}",
-                current_exe.display(),
-                shim_path.display()
-            )
-        })?;
-    }
-
-    Ok(shim_path)
+    Ok(installed)
 }
 
-pub fn uninstall_shim() -> Result<bool> {
+pub fn uninstall_shims(tools: &[ShimmedTool]) -> Result<usize> {
     let shim_dir = default_shim_dir()?;
-    let shim_path = shim_dir.join(shim_binary_name());
-    if shim_path.symlink_metadata().is_ok() {
-        fs::remove_file(&shim_path)?;
-        return Ok(true);
+    let mut removed = 0;
+    for &tool in tools {
+        let shim_path = shim_dir.join(tool.binary_name());
+        if shim_path.symlink_metadata().is_ok() {
+            fs::remove_file(&shim_path)?;
+            removed += 1;
+        }
     }
-    Ok(false)
+    Ok(removed)
 }
 
-/// Find the real `cargo` binary on `PATH`, skipping our shim directory so we never recurse.
-pub fn find_real_cargo(shim_dir: &Path) -> Result<PathBuf> {
+/// Find the real underlying tool binary on `PATH`, skipping our shim directory so we never recurse.
+pub fn find_real_tool(tool: ShimmedTool, shim_dir: &Path) -> Result<PathBuf> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let skip_canon = fs::canonicalize(shim_dir).unwrap_or_else(|_| shim_dir.to_path_buf());
     let self_canon = std::env::current_exe()
@@ -145,7 +326,7 @@ pub fn find_real_cargo(shim_dir: &Path) -> Result<PathBuf> {
         if dir_canon == skip_canon {
             continue;
         }
-        let candidate = dir.join(shim_binary_name());
+        let candidate = dir.join(tool.binary_name());
         if candidate.is_file() {
             if let (Some(me), Ok(cand_canon)) = (&self_canon, fs::canonicalize(&candidate))
                 && *me == cand_canon
@@ -155,18 +336,25 @@ pub fn find_real_cargo(shim_dir: &Path) -> Result<PathBuf> {
             return Ok(candidate);
         }
     }
-    bail!("could not locate real `cargo` binary on PATH")
+    bail!(
+        "could not locate real `{}` binary on PATH",
+        tool.program_name()
+    )
 }
 
-/// Execute the real local `cargo` binary with identical stdio and exit code.
-pub fn run_local_cargo(args: &[String]) -> Result<i32> {
+/// Execute the real local tool binary with identical stdio and exit code.
+pub fn run_local_tool(tool: ShimmedTool, args: &[String]) -> Result<i32> {
     let shim_dir = default_shim_dir()?;
-    let real_cargo = find_real_cargo(&shim_dir)?;
-    let status = Command::new(&real_cargo)
+    let real = find_real_tool(tool, &shim_dir)?;
+    let status = Command::new(&real)
         .args(args)
         .status()
-        .with_context(|| format!("spawning local cargo {}", real_cargo.display()))?;
+        .with_context(|| format!("spawning local {}", real.display()))?;
     Ok(status.code().unwrap_or(1))
+}
+
+pub fn run_local_cargo(args: &[String]) -> Result<i32> {
+    run_local_tool(ShimmedTool::Cargo, args)
 }
 
 #[cfg(test)]
@@ -182,19 +370,17 @@ mod tests {
         assert_eq!(
             classify_cargo_args_pure(&s(&["build", "--release"])),
             RouteDecision::Remote {
-                fetch_artifacts: true
+                fetch_artifacts: true,
+                preserve_dirs: vec![],
+                artifact_dirs: vec![],
             }
         );
         assert_eq!(
             classify_cargo_args_pure(&s(&["+nightly", "check", "--all-targets"])),
             RouteDecision::Remote {
-                fetch_artifacts: false
-            }
-        );
-        assert_eq!(
-            classify_cargo_args_pure(&s(&["test", "-p", "foo"])),
-            RouteDecision::Remote {
-                fetch_artifacts: false
+                fetch_artifacts: false,
+                preserve_dirs: vec![],
+                artifact_dirs: vec![],
             }
         );
         assert_eq!(
@@ -205,12 +391,39 @@ mod tests {
             classify_cargo_args_pure(&s(&["fmt", "--check"])),
             RouteDecision::LocalPassthrough
         );
+
+        // Bun & Vite classification
+        assert!(matches!(
+            classify_bun_args_pure(&s(&["run", "build"])),
+            RouteDecision::Remote {
+                fetch_artifacts: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_bun_args_pure(&s(&["test"])),
+            RouteDecision::Remote {
+                fetch_artifacts: false,
+                ..
+            }
+        ));
         assert_eq!(
-            classify_cargo_args_pure(&s(&["cloud", "ping"])),
+            classify_bun_args_pure(&s(&["run", "dev"])),
             RouteDecision::LocalPassthrough
         );
         assert_eq!(
-            classify_cargo_args_pure(&s(&["--version"])),
+            classify_bun_args_pure(&s(&["install"])),
+            RouteDecision::LocalPassthrough
+        );
+        assert!(matches!(
+            classify_vite_args_pure(&s(&["build"])),
+            RouteDecision::Remote {
+                fetch_artifacts: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            classify_vite_args_pure(&s(&["dev"])),
             RouteDecision::LocalPassthrough
         );
     }

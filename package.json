@@ -3,11 +3,13 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "workers/*"
+    "workers/*",
+    "sites/*"
   ],
   "scripts": {
-    "typecheck": "bun run --cwd workers/cloudbuild-worker typecheck",
+    "typecheck": "bun run --cwd workers/cloudbuild-worker typecheck && bun run --cwd sites/cloudbuild.leostera.dev typecheck",
     "test:workers": "bun run --cwd workers/cloudbuild-worker test",
-    "check": "cargo fmt --all --check && cargo gc clippy --workspace --all-targets -- -D warnings && cargo gc test --workspace && bun run typecheck && bun run test:workers"
+    "site:build": "bun run --cwd sites/cloudbuild.leostera.dev build",
+    "check": "cargo fmt --all --check && cargo gc clippy --workspace --all-targets -- -D warnings && cargo gc test --workspace && bun run typecheck && bun run test:workers && bun run site:build"
   }
 }
