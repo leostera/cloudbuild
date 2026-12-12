@@ -1445,6 +1445,8 @@ class WorkerRpcClient {
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
   private readonly artifactStreams = new Map<number, Uint8Array[]>();
+  private readonly pendingBinaryReads: Promise<void>[] = [];
+  private binaryDebugLog: string[] = [];
 
   constructor(
     private readonly ws: WebSocket,
@@ -1481,15 +1483,36 @@ class WorkerRpcClient {
         return;
       }
 
-      if (typeof ev.data === "object" && ev.data !== null && "byteLength" in ev.data) {
-        const bytes = ArrayBuffer.isView(ev.data)
-          ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
-          : new Uint8Array(ev.data as ArrayBuffer);
+      const raw = ev.data as unknown;
+      const handleBytes = (bytes: Uint8Array) => {
         const frame = decodeBinaryFrame(bytes);
+        if (this.binaryDebugLog.length < 8) {
+          this.binaryDebugLog.push(
+            `len=${bytes.byteLength},hdr=${bytes[0]}/${bytes[1]},sid=${frame?.streamId ?? "null"},pay=${frame?.payload.byteLength ?? 0}`,
+          );
+        }
         if (frame && frame.kind === FRAME_KIND_ARTIFACT) {
           const list = this.artifactStreams.get(frame.streamId);
           if (list) list.push(new Uint8Array(frame.payload));
         }
+      };
+
+      if (raw instanceof ArrayBuffer) {
+        handleBytes(new Uint8Array(raw));
+      } else if (ArrayBuffer.isView(raw)) {
+        handleBytes(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+      } else if (typeof raw === "object" && raw !== null && "byteLength" in raw) {
+        handleBytes(new Uint8Array(raw as ArrayBuffer));
+      } else if (
+        typeof raw === "object" &&
+        raw !== null &&
+        "arrayBuffer" in raw &&
+        typeof (raw as Blob).arrayBuffer === "function"
+      ) {
+        const p = (raw as Blob).arrayBuffer().then((buf) => handleBytes(new Uint8Array(buf)));
+        this.pendingBinaryReads.push(p);
+      } else if (this.binaryDebugLog.length < 8) {
+        this.binaryDebugLog.push(`unknown:${typeof raw}:${Object.prototype.toString.call(raw)}`);
       }
     });
 
@@ -1528,14 +1551,22 @@ class WorkerRpcClient {
   async fetchArtifact(workspaceId: string, relPath: string, streamId: number): Promise<Uint8Array> {
     this.artifactStreams.set(streamId, []);
     try {
-      await this.call("artifact.get", {
+      const res = (await this.call("artifact.get", {
         workspace_id: workspaceId,
         path: relPath,
         stream_id: streamId,
-      });
+      })) as { len?: number };
+      if (this.pendingBinaryReads.length > 0) {
+        await Promise.all(this.pendingBinaryReads.splice(0));
+      }
       const chunks = this.artifactStreams.get(streamId) ?? [];
       let total = 0;
       for (const c of chunks) total += c.byteLength;
+      if (typeof res?.len === "number" && res.len !== total) {
+        throw new Error(
+          `artifact "${relPath}" short read: expected ${res.len} bytes, got ${total} bytes (stream=${streamId}, dbg=${this.binaryDebugLog.join(";") || "none"})`,
+        );
+      }
       const merged = new Uint8Array(total);
       let off = 0;
       for (const c of chunks) {
