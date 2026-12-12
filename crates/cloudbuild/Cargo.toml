@@ -24,18 +24,20 @@ clap = { workspace = true }
 cloudbuild-protocol = { path = "../cloudbuild-protocol" }
 cloudbuild-rbe = { path = "../cloudbuild-rbe" }
 cloudbuild-sync = { path = "../cloudbuild-sync" }
+crossterm = "0.28"
 futures-util = { workspace = true }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 native-tls = "0.2"
+ratatui = "0.29"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-native-tls = "0.3"
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { workspace = true }
 toml = { workspace = true }
 tonic = "0.14"

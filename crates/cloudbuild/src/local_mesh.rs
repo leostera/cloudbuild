@@ -4,7 +4,8 @@
 //! `exec`, `-- <cmd>`, `cargo cloud`) skip cold Cloudflare TLS handshakes and WAN hairpins
 //! whenever a matching peer is directly reachable on LAN / Tailscale!
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,17 +14,20 @@ use anyhow::Result;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use cloudbuild_protocol::{NodeSummary, NodesListResponse, RouteConstraints, WorkspaceId};
 use futures_util::future::join_all;
-use http::{Method, Request, Uri};
+use futures_util::stream::StreamExt;
+use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, broadcast};
+use tokio_stream::wrappers::BroadcastStream;
 use tracing::{debug, warn};
 
 use crate::client::fetch_mesh_nodes;
@@ -31,8 +35,37 @@ use crate::config::{Config, HostConfig};
 use crate::relay::{ResolvedCacheTierInfo, build_tiered_cas};
 
 pub const DEFAULT_LOCAL_CONTROL_LISTEN: &str = "127.0.0.1:8981";
-const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const PEER_PROBE_TIMEOUT_MS: u64 = 450;
+const MAX_EVENT_HISTORY: usize = 250;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshEvent {
+    pub ts_epoch_ms: u64,
+    /// Category: `"node"`, `"route"`, `"cache"`, `"rbe"`, `"job"`, `"system"`.
+    pub kind: String,
+    /// Severity: `"ok"`, `"info"`, `"warn"`, `"err"`.
+    pub level: String,
+    /// Originating node or subsystem (e.g. `"linux_01"`, `"rustc"`, `"rbe"`, `"lan"`).
+    pub source: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub status: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub routed_to: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectPeerProbe {
@@ -86,6 +119,8 @@ pub enum LocalRouteResponse {
 struct HotState {
     nodes: Option<LocalNodesSnapshot>,
     cache: Option<LocalCacheSnapshot>,
+    jobs: Vec<JobSummary>,
+    events: VecDeque<MeshEvent>,
 }
 
 #[derive(Clone)]
@@ -93,6 +128,20 @@ struct ControlState {
     self_node_id: Option<String>,
     host: HostConfig,
     hot: Arc<RwLock<HotState>>,
+    events_tx: broadcast::Sender<MeshEvent>,
+}
+
+impl ControlState {
+    async fn push_event(&self, ev: MeshEvent) {
+        {
+            let mut guard = self.hot.write().await;
+            if guard.events.len() >= MAX_EVENT_HISTORY {
+                guard.events.pop_front();
+            }
+            guard.events.push_back(ev.clone());
+        }
+        let _ = self.events_tx.send(ev);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,21 +267,188 @@ async fn refresh_once(state: &ControlState) {
         .ok()
         .map(|(_, tiers)| tiers);
 
+    let recent_jobs = fetch_recent_jobs(&state.host, 15).await.unwrap_or_default();
+
+    // Emit live delta events (node online/offline, job counts, direct LAN transitions).
     let ts = now_epoch_ms();
-    let mut guard = state.hot.write().await;
-    guard.nodes = Some(LocalNodesSnapshot {
-        nodes: resp.nodes,
-        direct_peers,
-        upstream_rtt_ms: Some(upstream_rtt_ms),
-        updated_at_epoch_ms: ts,
-    });
-    if let Some(tiers) = cache_tiers {
-        guard.cache = Some(LocalCacheSnapshot {
-            tiers,
+    let mut delta_events: Vec<MeshEvent> = Vec::new();
+    {
+        let guard = state.hot.read().await;
+        if let Some(prev) = &guard.nodes {
+            let prev_by_id: BTreeMap<&str, &NodeSummary> =
+                prev.nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+            for node in &resp.nodes {
+                let id = node.node_id.as_str();
+                let prev_node = prev_by_id.get(id).copied();
+                let was_online = prev_node.map(|p| p.online).unwrap_or(false);
+                if node.online && !was_online {
+                    delta_events.push(MeshEvent {
+                        ts_epoch_ms: ts,
+                        kind: "node".to_owned(),
+                        level: "ok".to_owned(),
+                        source: id.to_owned(),
+                        message: format!(
+                            "joined mesh ({}/{}, {}c)",
+                            node.capabilities.os,
+                            node.capabilities.arch,
+                            node.capabilities.cpu_cores
+                        ),
+                    });
+                } else if !node.online && was_online {
+                    delta_events.push(MeshEvent {
+                        ts_epoch_ms: ts,
+                        kind: "node".to_owned(),
+                        level: "warn".to_owned(),
+                        source: id.to_owned(),
+                        message: "went offline".to_owned(),
+                    });
+                }
+                if let Some(p) = prev_node {
+                    let prev_active = p.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
+                    let curr_active = node.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
+                    if curr_active > prev_active {
+                        delta_events.push(MeshEvent {
+                            ts_epoch_ms: ts,
+                            kind: "job".to_owned(),
+                            level: "info".to_owned(),
+                            source: id.to_owned(),
+                            message: format!(
+                                "started job ({curr_active}/{} active)",
+                                node.capabilities.max_concurrency
+                            ),
+                        });
+                    } else if node.total_jobs > p.total_jobs {
+                        delta_events.push(MeshEvent {
+                            ts_epoch_ms: ts,
+                            kind: "job".to_owned(),
+                            level: "ok".to_owned(),
+                            source: id.to_owned(),
+                            message: format!("completed job (total {})", node.total_jobs),
+                        });
+                    }
+                }
+                let had_lan = prev.direct_peers.get(id).map(|p| p.direct).unwrap_or(false);
+                let has_lan = direct_peers.get(id).map(|p| p.direct).unwrap_or(false);
+                if has_lan && !had_lan {
+                    let ms = direct_peers.get(id).map(|p| p.latency_ms).unwrap_or(0);
+                    delta_events.push(MeshEvent {
+                        ts_epoch_ms: ts,
+                        kind: "route".to_owned(),
+                        level: "ok".to_owned(),
+                        source: id.to_owned(),
+                        message: format!("direct LAN peer ready ({ms}ms)"),
+                    });
+                }
+            }
+        }
+    }
+
+    {
+        let mut guard = state.hot.write().await;
+        guard.nodes = Some(LocalNodesSnapshot {
+            nodes: resp.nodes,
+            direct_peers,
+            upstream_rtt_ms: Some(upstream_rtt_ms),
             updated_at_epoch_ms: ts,
         });
+        if let Some(tiers) = cache_tiers {
+            guard.cache = Some(LocalCacheSnapshot {
+                tiers,
+                updated_at_epoch_ms: ts,
+            });
+        }
+        guard.jobs = recent_jobs;
+    }
+    for ev in delta_events {
+        state.push_event(ev).await;
     }
     debug!(upstream_rtt_ms, "refreshed local daemon hot peer table");
+}
+
+/// Fetch recent jobs from `GET /jobs?limit=N` on the hub.
+pub async fn fetch_recent_jobs(host: &HostConfig, limit: usize) -> Option<Vec<JobSummary>> {
+    let base = host.http_base_url().ok()?;
+    let full = format!("{base}/jobs?limit={limit}");
+    let uri: Uri = full.parse().ok()?;
+    let scheme = uri.scheme_str().unwrap_or("http");
+    let host_name = uri.host()?.to_owned();
+    let port = uri
+        .port_u16()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .unwrap_or_else(|| format!("{host_name}:{port}"));
+    let pq = uri
+        .path_and_query()
+        .map(|x| x.as_str().to_owned())
+        .unwrap_or_else(|| "/jobs".to_owned());
+
+    let mut req_builder = Request::builder()
+        .method(Method::GET)
+        .uri(&pq)
+        .header(http::header::HOST, &authority);
+    if let Some(tok) = host.resolved_token() {
+        req_builder = req_builder.header(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {tok}")).ok()?,
+        );
+    }
+    if let Some(id) = &host.cf_access_client_id {
+        req_builder = req_builder.header(
+            HeaderName::from_static("cf-access-client-id"),
+            HeaderValue::from_str(id).ok()?,
+        );
+    }
+    if let Some(sec) = &host.cf_access_client_secret {
+        req_builder = req_builder.header(
+            HeaderName::from_static("cf-access-client-secret"),
+            HeaderValue::from_str(sec).ok()?,
+        );
+    }
+    let req = req_builder.body(Full::new(Bytes::new())).ok()?;
+
+    let fut = async {
+        let tcp = TcpStream::connect((host_name.as_str(), port)).await.ok()?;
+        let resp = if scheme == "https" {
+            let connector = native_tls::TlsConnector::new().ok()?;
+            let connector = tokio_native_tls::TlsConnector::from(connector);
+            let tls = connector.connect(&host_name, tcp).await.ok()?;
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .ok()?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender.send_request(req).await.ok()?
+        } else {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .ok()?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender.send_request(req).await.ok()?
+        };
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.into_body().collect().await.ok()?.to_bytes();
+        #[derive(Deserialize)]
+        struct JobsWrap {
+            #[serde(default)]
+            jobs: Vec<JobSummary>,
+        }
+        if let Ok(w) = serde_json::from_slice::<JobsWrap>(&body) {
+            return Some(w.jobs);
+        }
+        serde_json::from_slice::<Vec<JobSummary>>(&body).ok()
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Start the local loopback control & hot peer table server (`127.0.0.1:8981`).
@@ -242,13 +458,25 @@ pub async fn serve_local_control_forever(
     self_node_id: Option<String>,
 ) -> Result<()> {
     let listener = TcpListener::bind(listen).await?;
+    let (events_tx, _) = broadcast::channel(256);
     let state = ControlState {
         self_node_id,
         host,
         hot: Arc::new(RwLock::new(HotState::default())),
+        events_tx,
     };
 
-    // Background refresher keeps the peer table & LAN reachability probes hot every 5s.
+    state
+        .push_event(MeshEvent {
+            ts_epoch_ms: now_epoch_ms(),
+            kind: "system".to_owned(),
+            level: "ok".to_owned(),
+            source: "daemon".to_owned(),
+            message: format!("local mesh control online on {listen}"),
+        })
+        .await;
+
+    // Background refresher keeps the peer table & LAN reachability probes hot every 2s.
     let bg = state.clone();
     tokio::spawn(async move {
         refresh_once(&bg).await;
@@ -263,11 +491,55 @@ pub async fn serve_local_control_forever(
     let router = Router::new()
         .route("/local/nodes", get(handle_local_nodes))
         .route("/local/cache", get(handle_local_cache))
+        .route("/local/jobs", get(handle_local_jobs))
+        .route(
+            "/local/events",
+            get(handle_local_events_get).post(handle_local_events_post),
+        )
+        .route("/local/events/stream", get(handle_local_events_sse))
         .route("/local/route", post(handle_local_route))
         .with_state(state);
 
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+async fn handle_local_jobs(State(state): State<ControlState>) -> impl IntoResponse {
+    let guard = state.hot.read().await;
+    Json(guard.jobs.clone())
+}
+
+async fn handle_local_events_get(State(state): State<ControlState>) -> impl IntoResponse {
+    let guard = state.hot.read().await;
+    let items: Vec<MeshEvent> = guard.events.iter().cloned().collect();
+    Json(items)
+}
+
+async fn handle_local_events_post(
+    State(state): State<ControlState>,
+    Json(mut ev): Json<MeshEvent>,
+) -> impl IntoResponse {
+    if ev.ts_epoch_ms == 0 {
+        ev.ts_epoch_ms = now_epoch_ms();
+    }
+    state.push_event(ev).await;
+    StatusCode::ACCEPTED
+}
+
+async fn handle_local_events_sse(
+    State(state): State<ControlState>,
+) -> Sse<impl futures_util::Stream<Item = std::result::Result<SseEvent, Infallible>>> {
+    let rx = state.events_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|item| async move {
+        match item {
+            Ok(ev) => {
+                let data = serde_json::to_string(&ev).ok()?;
+                Some(Ok(SseEvent::default().data(data)))
+            }
+            Err(_) => None,
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
 }
 
 async fn handle_local_nodes(State(state): State<ControlState>) -> impl IntoResponse {
@@ -469,6 +741,39 @@ pub async fn try_local_nodes() -> Option<LocalNodesSnapshot> {
 pub async fn try_local_cache() -> Option<LocalCacheSnapshot> {
     let bytes = local_http(Method::GET, "/local/cache", Bytes::new()).await?;
     serde_json::from_slice(&bytes).ok()
+}
+
+pub async fn try_local_jobs() -> Option<Vec<JobSummary>> {
+    let bytes = local_http(Method::GET, "/local/jobs", Bytes::new()).await?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub async fn try_local_events() -> Option<Vec<MeshEvent>> {
+    let bytes = local_http(Method::GET, "/local/events", Bytes::new()).await?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Non-blocking fire-and-forget event publisher to the local daemon event bus (feeds `cloudbuild dash`).
+pub fn emit_local_event_bg(
+    kind: impl Into<String>,
+    level: impl Into<String>,
+    source: impl Into<String>,
+    message: impl Into<String>,
+) {
+    let ev = MeshEvent {
+        ts_epoch_ms: now_epoch_ms(),
+        kind: kind.into(),
+        level: level.into(),
+        source: source.into(),
+        message: message.into(),
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if let Ok(payload) = serde_json::to_vec(&ev) {
+                let _ = local_http(Method::POST, "/local/events", Bytes::from(payload)).await;
+            }
+        });
+    }
 }
 
 pub async fn try_local_direct_route(

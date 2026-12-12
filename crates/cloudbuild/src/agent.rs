@@ -33,20 +33,29 @@ pub struct AgentOptions {
     pub max_concurrency: u32,
     pub storage: Option<StorageCapability>,
     pub relay: Option<RelayCapability>,
+    /// Optional shared active-jobs counter (also incremented by direct LAN `/direct/ws` sessions).
+    pub shared_active_jobs: Option<Arc<AtomicU32>>,
+    /// Optional notifier woken when direct LAN or MeshHub jobs start/finish for immediate heartbeats.
+    pub heartbeat_wake: Option<Arc<tokio::sync::Notify>>,
 }
 
-struct ActiveJobGuard(Arc<AtomicU32>);
+struct ActiveJobGuard {
+    counter: Arc<AtomicU32>,
+    wake: Arc<tokio::sync::Notify>,
+}
 
 impl ActiveJobGuard {
-    fn enter(counter: Arc<AtomicU32>) -> Self {
+    fn enter(counter: Arc<AtomicU32>, wake: Arc<tokio::sync::Notify>) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
-        Self(counter)
+        wake.notify_one();
+        Self { counter, wake }
     }
 }
 
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+        self.wake.notify_one();
     }
 }
 
@@ -268,7 +277,14 @@ pub async fn run_agent_forever(opts: AgentOptions) -> Result<()> {
 pub async fn run_agent(opts: AgentOptions, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
     let state = ServerState::open_for_agent(&opts.state_dir, opts.docker_image.clone())?;
     let capabilities = detect_capabilities(&opts);
-    let active_jobs = Arc::new(AtomicU32::new(0));
+    let active_jobs = opts
+        .shared_active_jobs
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicU32::new(0)));
+    let heartbeat_wake = opts
+        .heartbeat_wake
+        .clone()
+        .unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
     let started_at = Instant::now();
     let agent_url = build_mesh_ws_url(&opts.host, "/mesh/agent")?;
 
@@ -302,6 +318,7 @@ pub async fn run_agent(opts: AgentOptions, mut shutdown_rx: watch::Receiver<bool
                     &capabilities,
                     Arc::clone(&state),
                     Arc::clone(&active_jobs),
+                    Arc::clone(&heartbeat_wake),
                     started_at,
                     &mut shutdown_rx,
                 )
@@ -342,6 +359,7 @@ pub async fn run_agent(opts: AgentOptions, mut shutdown_rx: watch::Receiver<bool
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
     ws: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -350,6 +368,7 @@ async fn run_control_loop(
     initial_capabilities: &NodeCapabilities,
     state: Arc<ServerState>,
     active_jobs: Arc<AtomicU32>,
+    heartbeat_wake: Arc<tokio::sync::Notify>,
     started_at: Instant,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
@@ -380,6 +399,18 @@ async fn run_control_loop(
                     let _ = sink.send(Message::Close(None)).await;
                     return Ok(());
                 }
+            }
+            _ = heartbeat_wake.notified() => {
+                let telemetry = collect_telemetry(
+                    &state,
+                    &opts.state_dir,
+                    active_jobs.load(Ordering::SeqCst),
+                    started_at,
+                );
+                let hb = MeshAgentMessage::Heartbeat { telemetry };
+                sink.send(Message::Text(serde_json::to_string(&hb)?.into()))
+                    .await
+                    .context("sending immediate job-change heartbeat")?;
             }
             _ = ticker.tick() => {
                 let telemetry = collect_telemetry(
@@ -453,11 +484,12 @@ async fn run_control_loop(
                                 let host = opts.host.clone();
                                 let state_cloned = Arc::clone(&state);
                                 let jobs_cloned = Arc::clone(&active_jobs);
+                                let wake_cloned = Arc::clone(&heartbeat_wake);
                                 eprintln!(
                                     "cloudbuild agent: accepting session {session_id} for workspace {workspace_id}"
                                 );
                                 tokio::spawn(async move {
-                                    let _guard = ActiveJobGuard::enter(jobs_cloned);
+                                    let _guard = ActiveJobGuard::enter(jobs_cloned, wake_cloned);
                                     if let Err(err) = handle_session_tunnel(&host, &session_id, state_cloned).await {
                                         eprintln!("cloudbuild agent: session {session_id} failed: {err:#}");
                                     }

@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::config::HostConfig;
-use crate::local_mesh::try_local_direct_route;
+use crate::local_mesh::{emit_local_event_bg, try_local_direct_route};
 
 pub struct RpcClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -85,6 +85,12 @@ impl RpcClient {
             )
             .await
             {
+                emit_local_event_bg(
+                    "route",
+                    "ok",
+                    &hit.node_id,
+                    format!("direct LAN session ({}ms)", hit.latency_ms),
+                );
                 return Ok(Self {
                     ws,
                     next_id: 1,
@@ -194,6 +200,10 @@ impl RpcClient {
             .get("x-cloudbuild-routed-to")
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
+
+        if let Some(target) = &routed_to {
+            emit_local_event_bg("route", "info", target, "hub session established");
+        }
 
         Ok(Self {
             ws,

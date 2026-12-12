@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -46,6 +47,10 @@ pub struct RelayServerConfig {
     pub upstream: Option<HostConfig>,
     /// Optional local compute state (enables direct LAN P2P `/direct/ws` fast path!).
     pub compute_state: Option<Arc<ServerState>>,
+    /// Shared active-jobs counter (wired into agent heartbeats so direct LAN jobs appear live).
+    pub active_jobs: Option<Arc<AtomicU32>>,
+    /// Optional notifier to wake the agent heartbeat loop immediately when direct jobs start/end.
+    pub heartbeat_wake: Option<Arc<tokio::sync::Notify>>,
     /// Optional bearer token required from downstream LAN peers (isolated from upstream creds).
     pub inbound_token: Option<String>,
     /// Maximum relay hops before returning HTTP `508 Loop Detected`.
@@ -234,7 +239,53 @@ async fn handle_direct_ws(
             .into_response();
     };
     let routed_val = format!("direct:{}", state.cfg.node_id);
-    let mut resp = ws.on_upgrade(move |socket| server::handle_socket(socket, compute_state));
+    let active_jobs = state.cfg.active_jobs.clone();
+    let heartbeat_wake = state.cfg.heartbeat_wake.clone();
+    let node_id_str = state.cfg.node_id.as_str().to_owned();
+    let mut resp = ws.on_upgrade(move |socket| async move {
+        struct DirectJobGuard {
+            counter: Option<Arc<AtomicU32>>,
+            wake: Option<Arc<tokio::sync::Notify>>,
+            node_id: String,
+        }
+        impl Drop for DirectJobGuard {
+            fn drop(&mut self) {
+                if let Some(c) = &self.counter {
+                    let prev = c.fetch_sub(1, Ordering::SeqCst);
+                    crate::local_mesh::emit_local_event_bg(
+                        "job",
+                        "ok",
+                        &self.node_id,
+                        format!(
+                            "direct LAN job finished ({} active)",
+                            prev.saturating_sub(1)
+                        ),
+                    );
+                }
+                if let Some(w) = &self.wake {
+                    w.notify_one();
+                }
+            }
+        }
+        if let Some(c) = &active_jobs {
+            let now = c.fetch_add(1, Ordering::SeqCst) + 1;
+            crate::local_mesh::emit_local_event_bg(
+                "job",
+                "info",
+                &node_id_str,
+                format!("direct LAN job started ({now} active)"),
+            );
+        }
+        if let Some(w) = &heartbeat_wake {
+            w.notify_one();
+        }
+        let _guard = DirectJobGuard {
+            counter: active_jobs,
+            wake: heartbeat_wake,
+            node_id: node_id_str,
+        };
+        server::handle_socket(socket, compute_state).await;
+    });
     if let Ok(val) = HeaderValue::from_str(&routed_val) {
         resp.headers_mut()
             .insert(HeaderName::from_static("x-cloudbuild-routed-to"), val);
@@ -1397,6 +1448,8 @@ mod tests {
             storage: Some(up_store.clone()),
             upstream: None,
             compute_state: None,
+            active_jobs: None,
+            heartbeat_wake: None,
             inbound_token: Some("up-secret".to_owned()),
             max_hops: 4,
             caching: true,
@@ -1423,6 +1476,8 @@ mod tests {
                 instance: None,
             }),
             compute_state: None,
+            active_jobs: None,
+            heartbeat_wake: None,
             inbound_token: Some("lan-secret".to_owned()),
             max_hops: 4,
             caching: true,

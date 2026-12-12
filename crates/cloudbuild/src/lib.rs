@@ -2,6 +2,7 @@ pub mod agent;
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod dash;
 pub mod local_mesh;
 pub mod rbe;
 pub mod relay;

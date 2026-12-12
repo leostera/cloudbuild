@@ -54,6 +54,8 @@ pub fn is_rustc_wrapper_invocation(raw_args: &[String]) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("");
     stem.eq_ignore_ascii_case("rustc")
+        || stem.eq_ignore_ascii_case("clippy-driver")
+        || stem.eq_ignore_ascii_case("miri")
 }
 
 /// Entrypoint for `rustc-wrapper` mode (`args` starts with the `rustc` path, e.g. `&raw_args[1..]`,
@@ -68,7 +70,12 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
         anyhow::bail!("usage: cloudbuild rustc-wrapper <rustc> [args...]");
     };
 
-    if wrapper_bypassed() {
+    // Only cache plain `rustc`; pass `clippy-driver` / `miri` straight through.
+    let driver_stem = Path::new(rustc_bin)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !driver_stem.eq_ignore_ascii_case("rustc") || wrapper_bypassed() {
         return run_local_rustc_passthrough(rustc_bin, args);
     }
 
@@ -93,6 +100,12 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
             .is_ok()
     {
         debug!(crate_name = %parsed.crate_name, key = %action_digest.hash, "rustc-wrapper R2 HIT");
+        crate::local_mesh::emit_local_event_bg(
+            "cache",
+            "ok",
+            "rustc",
+            format!("HIT {} ({})", parsed.crate_name, &action_digest.hash[..8]),
+        );
         if !cached.stdout_raw.is_empty() {
             let _ = std::io::stdout().write_all(&cached.stdout_raw);
         }
@@ -121,15 +134,23 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
     let exit_code = output.status.code().unwrap_or(1);
     if exit_code == 0 {
         let produced = collect_produced_outputs(&parsed, &before);
-        if !produced.is_empty() {
-            let _ = store_outputs_in_cache(
+        if !produced.is_empty()
+            && store_outputs_in_cache(
                 channel,
                 &action_digest,
                 &produced,
                 &output.stdout,
                 &output.stderr,
             )
-            .await;
+            .await
+            .is_ok()
+        {
+            crate::local_mesh::emit_local_event_bg(
+                "cache",
+                "info",
+                "rustc",
+                format!("STORE {} ({})", parsed.crate_name, &action_digest.hash[..8]),
+            );
         }
     }
 

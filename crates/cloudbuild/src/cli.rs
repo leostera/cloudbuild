@@ -255,6 +255,10 @@ enum Commands {
     /// Show this machine's CloudBuild daemon status, mesh node info, RBE gateway, and tags.
     Status,
 
+    /// Real-time Build Mesh dashboard TUI (streams nodes, LAN latency, cache waterfall, jobs, and live events).
+    #[command(alias = "top")]
+    Dash,
+
     /// Manage tiered cache targets (`status`, `add`, `rm`, `prune`).
     Cache {
         #[command(subcommand)]
@@ -695,6 +699,13 @@ async fn run() -> Result<i32> {
         }
         Commands::Status => {
             handle_agent_action(cli.host.as_deref(), AgentAction::Status, json).await
+        }
+        Commands::Dash => {
+            let cwd = std::env::current_dir()?;
+            let cfg = Config::load()?;
+            let proj = load_project_cloud_config(&cwd);
+            let (host_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
+            crate::dash::run_dash(cfg, host_name.to_string(), host, json).await
         }
         Commands::Cache { action } => {
             handle_cache_action(cli.host.as_deref(), action, cli.fresh, json).await
@@ -1284,6 +1295,9 @@ async fn handle_agent_action(
                 });
             }
 
+            let shared_active_jobs = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let heartbeat_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+
             if peer_http_enabled {
                 let relay_srv_cfg = RelayServerConfig {
                     node_id: node_id.clone(),
@@ -1291,6 +1305,8 @@ async fn handle_agent_action(
                     storage: disk_store.clone(),
                     upstream: relay_upstream.or_else(|| Some(host.clone())),
                     compute_state,
+                    active_jobs: Some(std::sync::Arc::clone(&shared_active_jobs)),
+                    heartbeat_wake: Some(std::sync::Arc::clone(&heartbeat_wake)),
                     inbound_token: relay_cfg
                         .token
                         .clone()
@@ -1358,6 +1374,8 @@ async fn handle_agent_action(
                 max_concurrency: max_conc,
                 storage: advertised_storage,
                 relay: advertised_relay,
+                shared_active_jobs: Some(shared_active_jobs),
+                heartbeat_wake: Some(heartbeat_wake),
             })
             .await?;
             Ok(0)
@@ -2040,6 +2058,8 @@ async fn handle_relay_action(host_flag: Option<&str>, action: RelayAction) -> Re
                 storage,
                 upstream,
                 compute_state: None,
+                active_jobs: None,
+                heartbeat_wake: None,
                 inbound_token: token,
                 max_hops,
                 caching: serve_cache,
@@ -2582,6 +2602,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "install",
     "uninstall",
     "status",
+    "dash",
+    "top",
     "cache",
     "relay",
     "tags",
