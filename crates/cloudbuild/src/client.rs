@@ -176,6 +176,10 @@ impl RpcClient {
         self.routed_to.as_deref()
     }
 
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -534,6 +538,8 @@ pub async fn run_remote_exec(
             fetched_artifacts.push(art.path.clone());
         }
     }
+
+    rpc.close().await;
 
     Ok(RemoteBuildSummary {
         exit_code: exec_result.exit_code,

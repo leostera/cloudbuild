@@ -59,8 +59,9 @@ export interface NodeSummaryJson {
 }
 
 function safeClose(ws: WebSocket, code = 1000, reason = ""): void {
+  const validCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
   try {
-    ws.close(code, reason.slice(0, 120));
+    ws.close(validCode, reason.slice(0, 120));
   } catch {
     // ignore already-closed sockets
   }
