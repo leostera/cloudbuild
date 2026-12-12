@@ -1,0 +1,8 @@
+target/
+node_modules/
+workers/*/node_modules/
+workers/*/.wrangler/
+workers/*/.dev.vars
+workers/*/wrangler.local.jsonc
+.git/
+*.log
