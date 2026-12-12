@@ -1,0 +1,35 @@
+[package]
+name = "cloudbuild-rbe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "REAPI v2.2 Remote Build Execution (RBE) gRPC gateway backed by CloudBuild Mesh + Cloudflare R2 CAS"
+
+[features]
+default = []
+codegen = ["dep:tonic-prost-build"]
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = "0.1"
+bytes = "1"
+cloudbuild-protocol = { path = "../cloudbuild-protocol" }
+futures-util = { workspace = true }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+native-tls = "0.2"
+prost = "0.14"
+prost-types = "0.14"
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-native-tls = "0.3"
+tokio-stream = "0.1"
+tonic = "0.14"
+tonic-prost = "0.14"
+tracing = { workspace = true }
+
+[build-dependencies]
+tonic-prost-build = { version = "0.14", optional = true }

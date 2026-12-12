@@ -1,0 +1,258 @@
+// CloudBuild RFD 0004: REAPI v2.2 Remote Build Execution (RBE) Gateway
+// Formal specification of CAS digest verification, ActionCache commit ordering,
+// platform-constrained routing safety, and cache hit consistency.
+
+type ActionId;
+
+type Node;
+
+type Platform;
+
+const CHECK_EXIT_AND_POLICY: Bool;
+const UPLOAD_OUTPUTS_BEFORE_CACHE: Bool;
+const NODE_PLATFORM: Map<Node, Platform>;
+const ACTION_PLATFORM: Map<ActionId, Platform>;
+
+type ExecStage =
+    | Idle
+    | Queued
+    | Executing(Node)
+    | SucceededPendingUpload
+    | CompletedOk
+    | CompletedFailed
+    | CacheHit
+
+struct State {
+    do_not_cache: Map<ActionId, Bool>,
+    stage: Map<ActionId, ExecStage>,
+    last_exit_ok: Map<ActionId, Bool>,
+
+    // CAS & ActionCache durability state.
+    input_in_cas: Map<ActionId, Bool>,
+    output_in_cas: Map<ActionId, Bool>,
+    output_verified: Map<ActionId, Bool>,
+    ac_cached: Map<ActionId, Bool>,
+    ac_exit_ok: Map<ActionId, Bool>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            do_not_cache: {a -> false for a: ActionId},
+            stage: {a -> Idle for a: ActionId},
+            last_exit_ok: {a -> false for a: ActionId},
+            input_in_cas: {a -> false for a: ActionId},
+            output_in_cas: {a -> false for a: ActionId},
+            output_verified: {a -> false for a: ActionId},
+            ac_cached: {a -> false for a: ActionId},
+            ac_exit_ok: {a -> false for a: ActionId},
+        }
+    }
+
+    // Mark an uncached idle action as do_not_cache.
+    action mark_do_not_cache(self, a: ActionId) -> State {
+        require self.stage[a] == Idle && !self.ac_cached[a] && !self.do_not_cache[a];
+        Self {
+            ..self,
+            do_not_cache: self.do_not_cache.update(a, true),
+        }
+    }
+
+    // Client uploads verified input blobs to R2 CAS (SHA-256 verified on PUT).
+    action upload_inputs(self, a: ActionId) -> State {
+        require !self.input_in_cas[a];
+        Self {
+            ..self,
+            input_in_cas: self.input_in_cas.update(a, true),
+        }
+    }
+
+    // ExecuteRequest arrives and gets an ActionCache hit (requires AC entry + outputs in CAS).
+    action serve_cache_hit(self, a: ActionId) -> State {
+        require self.stage[a] == Idle && self.ac_cached[a] && self.output_in_cas[a];
+        Self {
+            ..self,
+            stage: self.stage.update(a, CacheHit),
+        }
+    }
+
+    // ExecuteRequest misses ActionCache (or skip_cache_lookup) and enters queue.
+    action enqueue(self, a: ActionId) -> State {
+        require self.stage[a] == Idle && self.input_in_cas[a];
+        Self {
+            ..self,
+            stage: self.stage.update(a, Queued),
+        }
+    }
+
+    // MeshHub routes a queued action ONLY to a node whose platform matches.
+    action dispatch(self, a: ActionId, n: Node) -> State {
+        require self.stage[a] == Queued && NODE_PLATFORM[n] == ACTION_PLATFORM[a];
+        Self {
+            ..self,
+            stage: self.stage.update(a, Executing(n)),
+        }
+    }
+
+    // Execution finishes with exit_code == 0; outputs await upload to R2 CAS.
+    action finish_ok(self, a: ActionId, n: Node) -> State {
+        require self.stage[a] == Executing(n);
+        Self {
+            ..self,
+            stage: self.stage.update(a, SucceededPendingUpload),
+            last_exit_ok: self.last_exit_ok.update(a, true),
+        }
+    }
+
+    // Execution finishes with non-zero exit code.
+    action finish_fail(self, a: ActionId, n: Node) -> State {
+        require self.stage[a] == Executing(n);
+        Self {
+            ..self,
+            stage: self.stage.update(a, CompletedFailed),
+            last_exit_ok: self.last_exit_ok.update(a, false),
+        }
+    }
+
+    // Gateway collects output files/trees from node, verifies SHA-256, commits to R2 CAS.
+    action upload_outputs_to_cas(self, a: ActionId) -> State {
+        require self.stage[a] == SucceededPendingUpload;
+        Self {
+            ..self,
+            output_in_cas: self.output_in_cas.update(a, true),
+            output_verified: self.output_verified.update(a, true),
+        }
+    }
+
+    // Gateway commits ActionResult to R2 ActionCache and marks action CompletedOk.
+    action commit_action_cache(self, a: ActionId) -> State {
+        let ready = if CHECK_EXIT_AND_POLICY {
+            self.stage[a] == SucceededPendingUpload && self.last_exit_ok[a] && !self.do_not_cache[a]
+        } else {
+            self.stage[a] == SucceededPendingUpload || self.stage[a] == CompletedFailed
+        };
+        let cas_ready = if UPLOAD_OUTPUTS_BEFORE_CACHE {
+            self.output_in_cas[a] && self.output_verified[a]
+        } else {
+            true
+        };
+        require ready && cas_ready;
+        Self {
+            ..self,
+            ac_cached: self.ac_cached.update(a, true),
+            ac_exit_ok: self.ac_exit_ok.update(a, self.last_exit_ok[a]),
+            stage: self.stage.update(a, CompletedOk),
+        }
+    }
+
+    // Complete a do_not_cache action without writing to ActionCache.
+    action complete_uncached(self, a: ActionId) -> State {
+        require self.stage[a] == SucceededPendingUpload
+        && self.output_in_cas[a]
+        && self.do_not_cache[a];
+        Self {
+            ..self,
+            stage: self.stage.update(a, CompletedOk),
+        }
+    }
+
+    // Reset action to Idle so subsequent builds can hit ActionCache or re-run.
+    action reset_to_idle(self, a: ActionId) -> State {
+        require self.stage[a] == CompletedOk
+        || self.stage[a] == CompletedFailed
+        || self.stage[a] == CacheHit;
+        Self {
+            ..self,
+            stage: self.stage.update(a, Idle),
+        }
+    }
+
+    action step(self) -> State {
+        any a: ActionId,
+        n: Node {
+            self.mark_do_not_cache(a),
+            self.upload_inputs(a),
+            self.serve_cache_hit(a),
+            self.enqueue(a),
+            self.dispatch(a, n),
+            self.finish_ok(a, n),
+            self.finish_fail(a, n),
+            self.upload_outputs_to_cas(a),
+            self.commit_action_cache(a),
+            self.complete_uncached(a),
+            self.reset_to_idle(a),
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // 1. ActionCache never stores a failed execution, a do_not_cache action,
+    //    or an ActionResult whose outputs are missing or unverified in CAS.
+    fn no_poisoned_action_cache(self) -> Bool {
+        all a: ActionId {
+            !self.ac_cached[a]
+            || (
+                self.ac_exit_ok[a] && !self.do_not_cache[a] && self.output_in_cas[a]
+                && self.output_verified[a]
+            )
+        }
+    }
+
+    // 2. Every committed CAS output blob was SHA-256 verified.
+    fn cas_integrity(self) -> Bool {
+        all a: ActionId {
+            !self.output_in_cas[a] || self.output_verified[a]
+        }
+    }
+
+    // 3. Platform-constrained actions only execute on nodes with a matching platform.
+    fn platform_routing_safety(self) -> Bool {
+        all a: ActionId {
+            match self.stage[a] {
+                Executing(n) => NODE_PLATFORM[n] == ACTION_PLATFORM[a],
+                _ => true,
+            }
+        }
+    }
+
+    // 4. Any ActionCache hit returned to a client guarantees all outputs exist in CAS.
+    fn cache_hit_outputs_exist(self) -> Bool {
+        all a: ActionId {
+            self.stage[a] != CacheHit || (self.ac_cached[a] && self.output_in_cas[a])
+        }
+    }
+}
+
+model rbe_safe {
+    type ActionId = {a1, a2};
+    type Node = {mac_01, linux_01};
+    type Platform = {macos, linux};
+    const CHECK_EXIT_AND_POLICY = true;
+    const UPLOAD_OUTPUTS_BEFORE_CACHE = true;
+    const NODE_PLATFORM = {mac_01 -> macos, linux_01 -> linux};
+    const ACTION_PLATFORM = {a1 -> macos, a2 -> linux};
+    init = State::init;
+    next = State::step;
+    invariants = [
+        State::no_poisoned_action_cache,
+        State::cas_integrity,
+        State::platform_routing_safety,
+        State::cache_hit_outputs_exist,
+    ];
+    deadlock = false;
+}
+
+// Counterexample 1: Caching non-zero exit codes / do_not_cache poisons the ActionCache.
+model bug_cache_failed_action {
+    ..rbe_safe;
+    const CHECK_EXIT_AND_POLICY = false;
+    expect = invariant(State::no_poisoned_action_cache);
+}
+
+// Counterexample 2: Updating ActionCache before uploading output blobs to R2 CAS
+// causes dangling digests on subsequent cache hits.
+model bug_cache_before_cas_upload {
+    ..rbe_safe;
+    const UPLOAD_OUTPUTS_BEFORE_CACHE = false;
+    expect = invariant(State::no_poisoned_action_cache);
+}

@@ -16,10 +16,13 @@ path = "src/bin/cargo-cloud.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = "0.1"
 axum = { workspace = true }
 blake3 = { workspace = true }
+bytes = "1"
 clap = { workspace = true }
 cloudbuild-protocol = { path = "../cloudbuild-protocol" }
+cloudbuild-rbe = { path = "../cloudbuild-rbe" }
 cloudbuild-sync = { path = "../cloudbuild-sync" }
 futures-util = { workspace = true }
 http = "1"

@@ -275,12 +275,78 @@ impl RpcClient {
         self.read_response(req_id).await
     }
 
+    /// Upload an in-memory byte slice as a CAS blob over binary WebSocket frames.
+    pub async fn upload_blob_bytes(
+        &mut self,
+        hash: ContentHash,
+        data: &[u8],
+    ) -> Result<BlobPutResult> {
+        let len = data.len() as u64;
+        let stream_id = self.alloc_stream_id();
+        let req_id = self
+            .send_request(
+                methods::BLOB_PUT,
+                &BlobPutParams {
+                    hash,
+                    len,
+                    stream_id,
+                },
+            )
+            .await?;
+
+        for chunk in data.chunks(DEFAULT_CHUNK_SIZE) {
+            let frame = BinaryFrame::new(FrameKind::BlobChunk, stream_id, chunk.to_vec()).encode();
+            self.ws.send(Message::Binary(frame.into())).await?;
+        }
+
+        self.read_response(req_id).await
+    }
+
     pub async fn workspace_apply(
         &mut self,
         params: &WorkspaceApplyParams,
     ) -> Result<WorkspaceApplyResult> {
         let id = self.send_request(methods::WORKSPACE_APPLY, params).await?;
         self.read_response(id).await
+    }
+
+    /// Execute a command without attaching a process-wide Ctrl-C listener (safe for concurrent
+    /// background services such as `cloudbuild rbe`).
+    pub async fn exec_run_no_signal<F>(
+        &mut self,
+        params: &ExecRunParams,
+        mut on_output: F,
+    ) -> Result<ExecRunResult>
+    where
+        F: FnMut(OutputStream, &str),
+    {
+        let req_id = self.send_request(methods::EXEC_RUN, params).await?;
+        loop {
+            let Some(frame) = self.ws.next().await else {
+                bail!("WebSocket closed while build was running");
+            };
+            match frame? {
+                Message::Text(text) => match JsonRpcMessage::parse_str(text.as_str())? {
+                    JsonRpcMessage::Notification(notif) => {
+                        if notif.method == methods::EXEC_OUTPUT
+                            && let Ok(out) =
+                                serde_json::from_value::<ExecOutputParams>(notif.params)
+                        {
+                            on_output(out.stream, &out.text);
+                        }
+                    }
+                    JsonRpcMessage::Response(resp) => {
+                        return decode_response(resp, req_id);
+                    }
+                    JsonRpcMessage::Request(_) => {}
+                },
+                Message::Ping(p) => {
+                    self.ws.send(Message::Pong(p)).await?;
+                }
+                Message::Close(_) => bail!("server closed WebSocket during build"),
+                _ => {}
+            }
+        }
     }
 
     pub async fn exec_run<F>(
@@ -423,6 +489,66 @@ impl RpcClient {
         }
         fs::rename(&tmp_path, dest)?;
         Ok(result)
+    }
+
+    /// Download a remote workspace artifact directly into memory, verifying its BLAKE3 hash.
+    pub async fn download_artifact_bytes(
+        &mut self,
+        workspace_id: &WorkspaceId,
+        rel_path: &RelPath,
+    ) -> Result<(Vec<u8>, ArtifactGetResult)> {
+        let mut out = Vec::new();
+        let mut hasher = blake3::Hasher::new();
+
+        let stream_id = self.alloc_stream_id();
+        let req_id = self
+            .send_request(
+                methods::ARTIFACT_GET,
+                &ArtifactGetParams {
+                    workspace_id: workspace_id.clone(),
+                    path: rel_path.clone(),
+                    stream_id,
+                },
+            )
+            .await?;
+
+        let result: ArtifactGetResult = loop {
+            let Some(frame) = self.ws.next().await else {
+                bail!("WebSocket closed during artifact download");
+            };
+            match frame? {
+                Message::Binary(bytes) => {
+                    let decoded = BinaryFrame::decode(&bytes)?;
+                    if decoded.kind == FrameKind::ArtifactChunk && decoded.stream_id == stream_id {
+                        out.extend_from_slice(&decoded.payload);
+                        hasher.update(&decoded.payload);
+                    }
+                }
+                Message::Text(text) => match JsonRpcMessage::parse_str(text.as_str())? {
+                    JsonRpcMessage::Response(resp) => {
+                        break decode_response::<ArtifactGetResult>(resp, req_id)?;
+                    }
+                    JsonRpcMessage::Notification(_) | JsonRpcMessage::Request(_) => {}
+                },
+                Message::Ping(p) => {
+                    self.ws.send(Message::Pong(p)).await?;
+                }
+                Message::Close(_) => bail!("server closed WebSocket during artifact download"),
+                _ => {}
+            }
+        };
+
+        let actual = ContentHash::from_bytes(*hasher.finalize().as_bytes());
+        if actual != result.hash {
+            bail!(
+                "artifact hash mismatch for {}: expected {}, got {}",
+                rel_path,
+                result.hash,
+                actual
+            );
+        }
+
+        Ok((out, result))
     }
 }
 

@@ -18,6 +18,7 @@ use crate::client::{
     run_remote_exec,
 };
 use crate::config::{AgentConfig, Config, HostConfig, load_project_cloud_config};
+use crate::rbe::{RbeServeOptions, run_rbe_gateway};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
     RouteDecision, ShimmedTool, classify_cargo_args, classify_tool_args, default_shim_dir,
@@ -211,6 +212,13 @@ enum Commands {
         /// Program and arguments to execute remotely.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+
+    /// Start a local REAPI v2.2 gRPC Remote Build Execution gateway for Bazel / Buck2 / Reclient.
+    Rbe {
+        /// Address to listen on for gRPC/HTTP2 traffic (e.g. `127.0.0.1:8980`).
+        #[arg(long, default_value = "127.0.0.1:8980", env = "CLOUDBUILD_RBE_LISTEN")]
+        listen: SocketAddr,
     },
 
     /// Forward any Cargo command (build, check, clippy, test, ...) to the remote host.
@@ -481,6 +489,20 @@ async fn run() -> Result<i32> {
                     extras.join(", ")
                 );
             }
+            Ok(0)
+        }
+        Commands::Rbe { listen } => {
+            let cwd = std::env::current_dir()?;
+            let cfg = Config::load()?;
+            let proj = load_project_cloud_config(&cwd);
+            let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
+            let default_constraints = cli.route_constraints()?;
+            run_rbe_gateway(RbeServeOptions {
+                listen,
+                host,
+                default_constraints,
+            })
+            .await?;
             Ok(0)
         }
         Commands::Install {

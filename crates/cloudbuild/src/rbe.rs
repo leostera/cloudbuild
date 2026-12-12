@@ -1,0 +1,471 @@
+//! `cloudbuild rbe` — REAPI v2.2 gRPC gateway backed by CloudBuild Mesh + Cloudflare R2 CAS.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use bytes::Bytes;
+use cloudbuild_protocol::{
+    ColorMode, ContentHash, ExecRunParams, Manifest, ManifestEntry, ManifestEntryKind,
+    OutputStream, RelPath, RouteConstraints, WorkspaceApplyParams, WorkspaceDiffParams,
+    WorkspaceId,
+};
+use cloudbuild_rbe::{
+    ActionExecRequest, ActionExecResult, ActionExecutor, CollectedOutputDir, CollectedOutputFile,
+    HttpR2Cas, HttpR2CasConfig, RbeGateway, serve_rbe,
+};
+use tracing::{debug, info};
+
+use crate::client::RpcClient;
+use crate::config::HostConfig;
+
+pub struct RbeServeOptions {
+    pub listen: SocketAddr,
+    pub host: HostConfig,
+    pub default_constraints: RouteConstraints,
+}
+
+/// Runs the REAPI v2.2 gRPC gateway (`Capabilities`, `CAS`, `ByteStream`, `ActionCache`, `Execution`).
+pub async fn run_rbe_gateway(opts: RbeServeOptions) -> Result<()> {
+    let base_url = opts.host.http_base_url()?;
+    let cas = Arc::new(HttpR2Cas::new(HttpR2CasConfig {
+        base_url: base_url.clone(),
+        bearer_token: opts.host.resolved_token(),
+        cf_access_client_id: opts.host.cf_access_client_id.clone(),
+        cf_access_client_secret: opts.host.cf_access_client_secret.clone(),
+    }));
+    let executor = Arc::new(MeshActionExecutor::new(opts.host));
+    let gateway = Arc::new(RbeGateway::new(cas, executor, opts.default_constraints));
+
+    info!(
+        listen = %opts.listen,
+        upstream = %base_url,
+        "starting CloudBuild REAPI v2.2 RBE gateway"
+    );
+    eprintln!(
+        "cloudbuild rbe: listening on grpc://{} -> {} (R2 CAS + Mesh)",
+        opts.listen, base_url
+    );
+    eprintln!(
+        "  bazel build --remote_executor=grpc://{} //...",
+        opts.listen
+    );
+
+    serve_rbe(opts.listen, gateway).await
+}
+
+/// Executes REAPI v2.2 actions on CloudBuild mesh nodes or Cloudflare Containers over WebSocket.
+pub struct MeshActionExecutor {
+    host: HostConfig,
+    seq: AtomicU64,
+}
+
+impl MeshActionExecutor {
+    pub fn new(host: HostConfig) -> Self {
+        Self {
+            host,
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    fn next_workspace_id(&self, action_hash: &str) -> Result<WorkspaceId> {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let short = &action_hash[..action_hash.len().min(12)];
+        let pid = std::process::id() % 10_000;
+        WorkspaceId::parse(format!("rbe-{short}-{pid}-{n}"))
+            .map_err(|e| anyhow::anyhow!("invalid workspace id: {e}"))
+    }
+}
+
+fn posix_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn normalize_rel(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn join_workdir(workdir: &str, rel: &str) -> String {
+    let wd = workdir.trim().trim_matches('/');
+    let r = rel.trim().trim_start_matches("./").trim_end_matches('/');
+    if wd.is_empty() {
+        r.to_owned()
+    } else if r.is_empty() {
+        wd.to_owned()
+    } else {
+        format!("{wd}/{r}")
+    }
+}
+
+#[async_trait]
+impl ActionExecutor for MeshActionExecutor {
+    async fn execute(&self, req: ActionExecRequest) -> Result<ActionExecResult> {
+        if req.command_args.is_empty() {
+            bail!("REAPI command arguments cannot be empty");
+        }
+
+        let ws_id = self.next_workspace_id(&req.action_hash)?;
+        let input_fetch_start = SystemTime::now();
+
+        let mut rpc =
+            RpcClient::connect_with_constraints(&self.host, Some(&ws_id), &req.constraints)
+                .await
+                .context("failed to connect to CloudBuild mesh for RBE action")?;
+
+        let routed_to = rpc
+            .routed_to()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.host.url.clone());
+
+        let result = execute_on_rpc(&mut rpc, &ws_id, &routed_to, req, input_fetch_start).await;
+        // Always close cleanly so MeshHub immediately releases the agent job slot back to 0/N.
+        rpc.close().await;
+        result
+    }
+}
+
+async fn execute_on_rpc(
+    rpc: &mut RpcClient,
+    ws_id: &WorkspaceId,
+    routed_to: &str,
+    req: ActionExecRequest,
+    input_fetch_start: SystemTime,
+) -> Result<ActionExecResult> {
+    let host_info = rpc.host_info().await?;
+    let is_windows = host_info.os.eq_ignore_ascii_case("windows");
+
+    // 1. Sync REAPI input_root files and symlinks to remote workspace via BLAKE3 CAS.
+    let mut entries =
+        Vec::with_capacity(req.input_tree.files.len() + req.input_tree.symlinks.len());
+    let mut blobs_by_hash: BTreeMap<ContentHash, Bytes> = BTreeMap::new();
+    for f in &req.input_tree.files {
+        let rel = RelPath::parse(&f.rel_path)
+            .with_context(|| format!("invalid input rel_path {:?}", f.rel_path))?;
+        let hash = ContentHash::from_bytes(*blake3::hash(&f.bytes).as_bytes());
+        blobs_by_hash.entry(hash).or_insert_with(|| f.bytes.clone());
+        entries.push(ManifestEntry {
+            path: rel,
+            kind: ManifestEntryKind::File {
+                hash,
+                len: f.bytes.len() as u64,
+                mode: if f.executable { 0o755 } else { 0o644 },
+            },
+        });
+    }
+    for sym in &req.input_tree.symlinks {
+        let rel = RelPath::parse(&sym.rel_path)
+            .with_context(|| format!("invalid input symlink {:?}", sym.rel_path))?;
+        entries.push(ManifestEntry {
+            path: rel,
+            kind: ManifestEntryKind::Symlink {
+                target: sym.target.clone(),
+            },
+        });
+    }
+
+    let manifest = Manifest { entries };
+
+    let diff = rpc
+        .workspace_diff(&WorkspaceDiffParams {
+            workspace_id: ws_id.clone(),
+            manifest: manifest.clone(),
+        })
+        .await?;
+
+    for missing_hash in &diff.missing_blobs {
+        if let Some(bytes) = blobs_by_hash.get(missing_hash) {
+            rpc.upload_blob_bytes(*missing_hash, bytes).await?;
+        }
+    }
+
+    rpc.workspace_apply(&WorkspaceApplyParams {
+        workspace_id: ws_id.clone(),
+        manifest,
+        preserve_dirs: Vec::new(),
+    })
+    .await?;
+
+    let input_fetch_completed = SystemTime::now();
+
+    // 2. Collect directories that must exist before executing (REAPI requires output parent dirs
+    //    and empty input directories to exist prior to command spawn).
+    let mut mkdirs: BTreeSet<String> = BTreeSet::new();
+    for d in &req.input_tree.directories {
+        if let Some(clean) = normalize_rel(d) {
+            mkdirs.insert(clean);
+        }
+    }
+    if let Some(wd) = normalize_rel(&req.working_dir) {
+        mkdirs.insert(wd);
+    }
+    for out_f in req.output_files.iter().chain(req.output_paths.iter()) {
+        let full = join_workdir(&req.working_dir, out_f);
+        if let Some((parent, _)) = full.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            mkdirs.insert(parent.to_owned());
+        }
+    }
+    for out_d in &req.output_directories {
+        let full = join_workdir(&req.working_dir, out_d);
+        if !full.is_empty() {
+            mkdirs.insert(full);
+        }
+    }
+    for sym in &req.input_tree.symlinks {
+        if let Some((parent, _)) = sym.rel_path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            mkdirs.insert(parent.to_owned());
+        }
+    }
+
+    // Build artifact_dirs for recursive output directory discovery on the remote host.
+    let mut artifact_dir_set: BTreeSet<String> = BTreeSet::new();
+    for d in req.output_directories.iter().chain(req.output_paths.iter()) {
+        let full = join_workdir(&req.working_dir, d);
+        if !full.is_empty() {
+            artifact_dir_set.insert(full);
+        }
+    }
+    let artifact_dirs: Vec<RelPath> = artifact_dir_set
+        .iter()
+        .filter_map(|p| RelPath::parse(p).ok())
+        .collect();
+
+    let cwd_rel = normalize_rel(&req.working_dir)
+        .map(RelPath::parse)
+        .transpose()
+        .context("invalid working_directory")?;
+
+    // 3. Execute command (on POSIX, fold mkdir + symlink setup into one zero-overhead sh -c exec).
+    let exec_start = SystemTime::now();
+    let mut stdout_buf = String::new();
+    let mut stderr_buf = String::new();
+
+    let (program, args) = if !is_windows {
+        let needs_shell = !mkdirs.is_empty()
+            || !req.input_tree.symlinks.is_empty()
+            || (req.command_args[0].contains('/') && !req.command_args[0].starts_with('/'));
+        if needs_shell {
+            let mut setup_parts = Vec::new();
+            if !mkdirs.is_empty() {
+                let quoted_dirs: Vec<String> = mkdirs.iter().map(|d| posix_quote(d)).collect();
+                setup_parts.push(format!("mkdir -p {}", quoted_dirs.join(" ")));
+            }
+            for sym in &req.input_tree.symlinks {
+                setup_parts.push(format!(
+                    "ln -sfn {} {}",
+                    posix_quote(&sym.target),
+                    posix_quote(&sym.rel_path)
+                ));
+            }
+            // If working_dir is set, setup paths are relative to workspace root, then cd before exec.
+            let script = if let Some(wd) = normalize_rel(&req.working_dir) {
+                setup_parts.push(format!("cd {}", posix_quote(&wd)));
+                setup_parts.push("exec \"$@\"".to_owned());
+                setup_parts.join(" && ")
+            } else {
+                setup_parts.push("exec \"$@\"".to_owned());
+                setup_parts.join(" && ")
+            };
+            let mut sh_args = vec!["-c".to_owned(), script, "cloudbuild-rbe".to_owned()];
+            sh_args.extend(req.command_args.clone());
+            ("/bin/sh".to_owned(), sh_args)
+        } else {
+            (req.command_args[0].clone(), req.command_args[1..].to_vec())
+        }
+    } else {
+        // Windows: create missing parent directories first if needed.
+        if !mkdirs.is_empty() {
+            let win_cmds: Vec<String> = mkdirs
+                .iter()
+                .map(|d| {
+                    let win_d = d.replace('/', "\\");
+                    format!("if not exist \"{win_d}\" mkdir \"{win_d}\"")
+                })
+                .collect();
+            let _ = rpc
+                .exec_run_no_signal(
+                    &ExecRunParams {
+                        workspace_id: ws_id.clone(),
+                        program: "cmd".to_owned(),
+                        args: vec!["/C".to_owned(), win_cmds.join(" && ")],
+                        env: BTreeMap::new(),
+                        cwd_rel: None,
+                        color: ColorMode::Never,
+                        fetch_artifacts: false,
+                        artifact_dirs: Vec::new(),
+                    },
+                    |_, _| {},
+                )
+                .await?;
+        }
+        (req.command_args[0].clone(), req.command_args[1..].to_vec())
+    };
+
+    // Note: when POSIX shell wrapper handles `cd working_dir`, spawn from workspace root so
+    // `mkdir -p` / `ln -sfn` operate on workspace-root-relative paths.
+    let spawn_cwd = if !is_windows && program == "/bin/sh" {
+        None
+    } else {
+        cwd_rel
+    };
+
+    let exec_res = rpc
+        .exec_run_no_signal(
+            &ExecRunParams {
+                workspace_id: ws_id.clone(),
+                program,
+                args,
+                env: req.env,
+                cwd_rel: spawn_cwd,
+                color: ColorMode::Never,
+                fetch_artifacts: !artifact_dirs.is_empty(),
+                artifact_dirs,
+            },
+            |stream, text| match stream {
+                OutputStream::Stdout => stdout_buf.push_str(text),
+                OutputStream::Stderr => stderr_buf.push_str(text),
+            },
+        )
+        .await?;
+
+    let exec_completed = SystemTime::now();
+
+    // 4. Collect declared output files & output directories from the remote node.
+    let mut output_files = Vec::new();
+    let mut output_directories = Vec::new();
+
+    // Index discovered directory artifacts by path for fast directory collection.
+    let discovered = exec_res.artifacts;
+
+    // 4a. Explicit output_directories
+    for out_dir in &req.output_directories {
+        let ws_prefix = join_workdir(&req.working_dir, out_dir);
+        let match_prefix = format!("{ws_prefix}/");
+        let mut dir_files = Vec::new();
+        for art in &discovered {
+            let p = art.path.as_str();
+            if p.starts_with(&match_prefix) {
+                let (bytes, meta) = rpc.download_artifact_bytes(ws_id, &art.path).await?;
+                let rel_within_wd = strip_workdir(&req.working_dir, p);
+                dir_files.push(CollectedOutputFile {
+                    path: rel_within_wd,
+                    bytes: Bytes::from(bytes),
+                    executable: meta.mode & 0o111 != 0,
+                });
+            }
+        }
+        if !dir_files.is_empty() || exec_res.exit_code == 0 {
+            output_directories.push(CollectedOutputDir {
+                path: out_dir.clone(),
+                files: dir_files,
+                symlinks: Vec::new(),
+            });
+        }
+    }
+
+    // 4b. Explicit output_files
+    for out_file in &req.output_files {
+        let ws_path = join_workdir(&req.working_dir, out_file);
+        if let Ok(rel) = RelPath::parse(&ws_path) {
+            match rpc.download_artifact_bytes(ws_id, &rel).await {
+                Ok((bytes, meta)) => {
+                    output_files.push(CollectedOutputFile {
+                        path: out_file.clone(),
+                        bytes: Bytes::from(bytes),
+                        executable: meta.mode & 0o111 != 0,
+                    });
+                }
+                Err(e) => {
+                    debug!(path = %out_file, err = %e, "declared output_file not present");
+                }
+            }
+        }
+    }
+
+    // 4c. Unified REAPI v2.1+ output_paths (may be a file OR a directory!)
+    for out_path in &req.output_paths {
+        let ws_path = join_workdir(&req.working_dir, out_path);
+        let dir_prefix = format!("{ws_path}/");
+        let matching_children: Vec<_> = discovered
+            .iter()
+            .filter(|a| a.path.as_str().starts_with(&dir_prefix))
+            .collect();
+
+        if !matching_children.is_empty() {
+            let mut dir_files = Vec::new();
+            for art in matching_children {
+                let (bytes, meta) = rpc.download_artifact_bytes(ws_id, &art.path).await?;
+                dir_files.push(CollectedOutputFile {
+                    path: strip_workdir(&req.working_dir, art.path.as_str()),
+                    bytes: Bytes::from(bytes),
+                    executable: meta.mode & 0o111 != 0,
+                });
+            }
+            output_directories.push(CollectedOutputDir {
+                path: out_path.clone(),
+                files: dir_files,
+                symlinks: Vec::new(),
+            });
+        } else if let Ok(rel) = RelPath::parse(&ws_path) {
+            match rpc.download_artifact_bytes(ws_id, &rel).await {
+                Ok((bytes, meta)) => {
+                    output_files.push(CollectedOutputFile {
+                        path: out_path.clone(),
+                        bytes: Bytes::from(bytes),
+                        executable: meta.mode & 0o111 != 0,
+                    });
+                }
+                Err(e) => {
+                    debug!(path = %out_path, err = %e, "declared output_path not present");
+                }
+            }
+        }
+    }
+
+    Ok(ActionExecResult {
+        exit_code: exec_res.exit_code,
+        stdout: Bytes::from(stdout_buf),
+        stderr: Bytes::from(stderr_buf),
+        output_files,
+        output_directories,
+        worker_id: routed_to.to_owned(),
+        input_fetch_start,
+        input_fetch_completed,
+        exec_start,
+        exec_completed,
+    })
+}
+
+fn strip_workdir(workdir: &str, full_path: &str) -> String {
+    let wd = workdir.trim().trim_matches('/');
+    if wd.is_empty() {
+        return full_path.to_owned();
+    }
+    let prefix = format!("{wd}/");
+    full_path
+        .strip_prefix(&prefix)
+        .unwrap_or(full_path)
+        .to_owned()
+}
