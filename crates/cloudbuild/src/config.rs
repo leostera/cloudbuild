@@ -6,6 +6,16 @@ use anyhow::{Context, Result, bail};
 use cloudbuild_protocol::{CapabilityTag, HostName, NodeId};
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_RBE_LISTEN: &str = "127.0.0.1:8980";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_rbe_listen() -> String {
+    DEFAULT_RBE_LISTEN.to_owned()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -14,10 +24,16 @@ pub struct Config {
     pub hosts: BTreeMap<HostName, HostConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rbe: Option<RbeConfig>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
+    /// Whether this machine joins the mesh hub as a compute node (default `true`; set `false`
+    /// with `cloudbuild install --no-agent` for laptop client-only RBE mode).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,6 +46,39 @@ pub struct AgentConfig {
     pub docker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<u32>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: None,
+            host: None,
+            tags: BTreeSet::new(),
+            state_dir: None,
+            docker: None,
+            max_concurrency: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RbeConfig {
+    /// Whether the daemon automatically serves the local REAPI v2.2 RBE gateway (default `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Loopback gRPC address for Bazel/Buck2/Reclient (default `127.0.0.1:8980`).
+    #[serde(default = "default_rbe_listen")]
+    pub listen: String,
+}
+
+impl Default for RbeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: default_rbe_listen(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

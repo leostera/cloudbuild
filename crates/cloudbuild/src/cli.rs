@@ -17,7 +17,9 @@ use crate::client::{
     RemoteExecRequest, RpcClient, fetch_mesh_nodes, run_remote_cargo_with_constraints,
     run_remote_exec,
 };
-use crate::config::{AgentConfig, Config, HostConfig, load_project_cloud_config};
+use crate::config::{
+    AgentConfig, Config, DEFAULT_RBE_LISTEN, HostConfig, RbeConfig, load_project_cloud_config,
+};
 use crate::rbe::{RbeServeOptions, run_rbe_gateway};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
@@ -152,7 +154,8 @@ enum Commands {
         json: bool,
     },
 
-    /// Install & start this machine as a persistent CloudBuild Mesh node (`launchd` / `systemd`).
+    /// Install & start the persistent CloudBuild daemon (`launchd` / `systemd` / Task Scheduler).
+    /// By default runs both the mesh agent and the local REAPI v2.2 RBE gateway (`127.0.0.1:8980`).
     Install {
         /// Node id advertised to the mesh hub (defaults to sanitized hostname).
         #[arg(long)]
@@ -173,6 +176,18 @@ enum Commands {
         /// Maximum concurrent build jobs accepted by this machine.
         #[arg(long, default_value_t = 4)]
         max_concurrency: u32,
+
+        /// Local gRPC address for the REAPI v2.2 RBE gateway (default `127.0.0.1:8980`).
+        #[arg(long = "rbe-listen", default_value = DEFAULT_RBE_LISTEN)]
+        rbe_listen: SocketAddr,
+
+        /// Disable the automatic local REAPI v2.2 RBE gateway listener.
+        #[arg(long = "no-rbe")]
+        no_rbe: bool,
+
+        /// Client-only mode: run only the local RBE gateway without joining this machine as a mesh worker.
+        #[arg(long = "no-agent")]
+        no_agent: bool,
     },
 
     /// Stop and remove the installed CloudBuild Mesh background service on this machine.
@@ -294,8 +309,12 @@ enum AgentAction {
         /// Maximum concurrent build jobs accepted by this machine.
         #[arg(long, default_value_t = 4, env = "CLOUDBUILD_MAX_CONCURRENCY")]
         max_concurrency: u32,
+
+        /// Disable the automatic local REAPI v2.2 RBE gateway listener in this daemon.
+        #[arg(long = "no-rbe", env = "CLOUDBUILD_NO_RBE")]
+        no_rbe: bool,
     },
-    /// Install & start a persistent OS service (`launchd` on macOS, `systemd --user` on Linux).
+    /// Install & start a persistent OS service (`launchd` / `systemd --user` / Task Scheduler).
     Install {
         /// Node id advertised to the mesh hub (defaults to sanitized hostname).
         #[arg(long)]
@@ -316,6 +335,18 @@ enum AgentAction {
         /// Maximum concurrent build jobs accepted by this machine.
         #[arg(long, default_value_t = 4)]
         max_concurrency: u32,
+
+        /// Local gRPC address for the REAPI v2.2 RBE gateway (default `127.0.0.1:8980`).
+        #[arg(long = "rbe-listen", default_value = DEFAULT_RBE_LISTEN)]
+        rbe_listen: SocketAddr,
+
+        /// Disable the automatic local REAPI v2.2 RBE gateway listener.
+        #[arg(long = "no-rbe")]
+        no_rbe: bool,
+
+        /// Client-only mode: run only the local RBE gateway without joining this machine as a mesh worker.
+        #[arg(long = "no-agent")]
+        no_agent: bool,
     },
     /// Stop and remove the installed OS background service.
     Uninstall,
@@ -511,6 +542,9 @@ async fn run() -> Result<i32> {
             state_dir,
             docker,
             max_concurrency,
+            rbe_listen,
+            no_rbe,
+            no_agent,
         } => {
             handle_agent_action(
                 cli.host.as_deref(),
@@ -520,6 +554,9 @@ async fn run() -> Result<i32> {
                     state_dir,
                     docker,
                     max_concurrency,
+                    rbe_listen,
+                    no_rbe,
+                    no_agent,
                 },
             )
             .await
@@ -598,15 +635,58 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             state_dir,
             docker,
             max_concurrency,
+            no_rbe,
         } => {
             let cwd = std::env::current_dir()?;
             let cfg = Config::load()?;
             let saved = cfg.agent.clone().unwrap_or_default();
+            let rbe_cfg = cfg.rbe.clone().unwrap_or_default();
             let proj = load_project_cloud_config(&cwd);
             let effective_host = host_flag
                 .map(ToOwned::to_owned)
                 .or_else(|| saved.host.as_ref().map(|h| h.as_str().to_owned()));
             let (_host_name, host) = cfg.resolve_host(effective_host.as_deref(), proj.as_ref())?;
+
+            let rbe_enabled = !no_rbe && rbe_cfg.enabled;
+            let rbe_listen: SocketAddr = rbe_cfg
+                .listen
+                .parse()
+                .with_context(|| format!("invalid [rbe].listen address {:?}", rbe_cfg.listen))?;
+
+            if !saved.enabled {
+                if !rbe_enabled {
+                    anyhow::bail!(
+                        "both [agent].enabled and [rbe].enabled are false in config; nothing for daemon to run"
+                    );
+                }
+                run_rbe_gateway(RbeServeOptions {
+                    listen: rbe_listen,
+                    host,
+                    default_constraints: RouteConstraints::default(),
+                })
+                .await?;
+                return Ok(0);
+            }
+
+            if rbe_enabled {
+                let rbe_host = host.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = run_rbe_gateway(RbeServeOptions {
+                        listen: rbe_listen,
+                        host: rbe_host,
+                        default_constraints: RouteConstraints::default(),
+                    })
+                    .await
+                    {
+                        tracing::warn!(
+                            listen = %rbe_listen,
+                            err = %err,
+                            "local RBE gateway listener failed (mesh agent continues running)"
+                        );
+                    }
+                });
+            }
+
             let node_id = match name {
                 Some(n) => NodeId::parse(n)?,
                 None => saved
@@ -640,7 +720,13 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             state_dir,
             docker,
             max_concurrency,
+            rbe_listen,
+            no_rbe,
+            no_agent,
         } => {
+            if no_rbe && no_agent {
+                anyhow::bail!("cannot combine --no-rbe and --no-agent (nothing to run)");
+            }
             let mut cfg = Config::load()?;
             let mut agent_cfg = cfg.agent.clone().unwrap_or_default();
             let node_id = match name {
@@ -650,6 +736,7 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
                     .clone()
                     .unwrap_or_else(|| NodeId::from_hostname(&detect_hostname())),
             };
+            agent_cfg.enabled = !no_agent;
             agent_cfg.name = Some(node_id.clone());
             if let Some(h) = host_flag {
                 agent_cfg.host = Some(HostName::parse(h)?);
@@ -668,6 +755,10 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             }
             agent_cfg.max_concurrency = Some(max_concurrency.max(1));
             cfg.agent = Some(agent_cfg.clone());
+            cfg.rbe = Some(RbeConfig {
+                enabled: !no_rbe,
+                listen: rbe_listen.to_string(),
+            });
             cfg.save()?;
 
             let path = install_agent_service(&AgentServiceInstallOptions {
@@ -682,11 +773,24 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             })?;
             let all_tags: Vec<&str> = agent_cfg.tags.iter().map(|t| t.as_str()).collect();
             println!(
-                "installed and started cloudbuild agent `{}` ({})\ndeclared tags: [{}]",
+                "installed and started cloudbuild daemon `{}` ({})",
                 node_id,
-                path.display(),
-                all_tags.join(", ")
+                path.display()
             );
+            if agent_cfg.enabled {
+                println!(
+                    "  mesh agent: enabled | declared tags: [{}]",
+                    all_tags.join(", ")
+                );
+            } else {
+                println!("  mesh agent: disabled (--no-agent client-only mode)");
+            }
+            if !no_rbe {
+                println!("  rbe gRPC:   grpc://{rbe_listen}");
+                println!("  bazel:      bazel build --remote_executor=grpc://{rbe_listen} //...");
+            } else {
+                println!("  rbe gRPC:   disabled (--no-rbe)");
+            }
             Ok(0)
         }
         AgentAction::Uninstall => {
@@ -696,6 +800,7 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
         AgentAction::Status => {
             let cfg = Config::load()?;
             let agent_cfg = cfg.agent.unwrap_or_default();
+            let rbe_cfg = cfg.rbe.unwrap_or_default();
             let node = agent_cfg
                 .name
                 .map(|n| n.as_str().to_string())
@@ -707,10 +812,32 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             let declared: Vec<&str> = agent_cfg.tags.iter().map(|t| t.as_str()).collect();
             let auto = auto_tags_for_this_host();
             let auto_list: Vec<&str> = auto.iter().map(|t| t.as_str()).collect();
-            println!("node: {node}");
+            println!("node:          {node}");
+            println!(
+                "mesh agent:    {}",
+                if agent_cfg.enabled {
+                    "enabled"
+                } else {
+                    "disabled (--no-agent)"
+                }
+            );
             println!("declared tags: [{}]", declared.join(", "));
             println!("auto tags:     [{}]", auto_list.join(", "));
             println!("service:       {}", agent_service_status()?);
+            if rbe_cfg.enabled {
+                let probe = tokio::time::timeout(
+                    std::time::Duration::from_millis(150),
+                    tokio::net::TcpStream::connect(&rbe_cfg.listen),
+                )
+                .await;
+                let state = match probe {
+                    Ok(Ok(_)) => format!("listening on grpc://{}", rbe_cfg.listen),
+                    _ => format!("not listening on grpc://{}", rbe_cfg.listen),
+                };
+                println!("rbe gateway:   {state}");
+            } else {
+                println!("rbe gateway:   disabled");
+            }
             Ok(0)
         }
     }

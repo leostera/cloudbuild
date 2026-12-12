@@ -91,11 +91,22 @@ Intentional bug counterexample models (`bug_cache_failed_action`, `bug_cache_bef
 
 ## 7. CLI UX
 
+When you install the CloudBuild daemon, the local REAPI v2.2 RBE gateway starts **automatically** on `127.0.0.1:8980` (`[rbe]` in `~/.config/cloudbuild/config.toml`), so Bazel/Buck2 work out of the box without keeping a foreground proxy terminal open:
+
 ```bash
-# Start local REAPI v2.2 gateway backed by your default CloudBuild host (e.g. `cf`)
+# On a compute node (joins mesh + listens locally on grpc://127.0.0.1:8980)
+cloudbuild install
+
+# On a laptop / client-only machine (local RBE gateway only, does not join mesh as a worker)
+cloudbuild install --no-agent
+
+# Verify daemon + local RBE listener status
+cloudbuild status
+
+# Optional: run foreground RBE gateway on a custom port or with default routing flags
 cloudbuild rbe --listen 127.0.0.1:8980
 
-# Point Bazel straight at your mesh + R2 CAS
+# Point Bazel straight at the always-on local daemon (or add to ~/.bazelrc)
 bazel build --remote_executor=grpc://127.0.0.1:8980 //...
 
 # Route Linux actions to linux_01 (GPU) or macOS actions to mac-01
