@@ -836,6 +836,17 @@ pub async fn try_local_transfers() -> Option<Vec<TransferRecord>> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Awaitable loopback transfer publisher (takes <1ms on `127.0.0.1`; ensures `"done"`
+/// records flush before short-lived CLI commands exit).
+pub async fn emit_local_transfer(mut rec: TransferRecord) {
+    if rec.ts_epoch_ms == 0 {
+        rec.ts_epoch_ms = now_epoch_ms();
+    }
+    if let Ok(payload) = serde_json::to_vec(&rec) {
+        let _ = local_http(Method::POST, "/local/transfers", Bytes::from(payload)).await;
+    }
+}
+
 /// Non-blocking fire-and-forget transfer publisher to the local daemon (feeds `cloudbuild dash`).
 pub fn emit_local_transfer_bg(mut rec: TransferRecord) {
     if rec.ts_epoch_ms == 0 {

@@ -27,7 +27,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::config::HostConfig;
 use crate::local_mesh::{
-    TransferRecord, emit_local_event_bg, emit_local_transfer_bg, try_local_direct_route,
+    TransferRecord, emit_local_event_bg, emit_local_transfer, emit_local_transfer_bg,
+    try_local_direct_route,
 };
 
 pub struct RpcClient {
@@ -714,7 +715,7 @@ pub async fn run_remote_exec(
                 });
             }
         }
-        emit_local_transfer_bg(TransferRecord {
+        emit_local_transfer(TransferRecord {
             id: xfer_id,
             ts_epoch_ms: 0,
             from: "local".to_owned(),
@@ -725,7 +726,8 @@ pub async fn run_remote_exec(
             total_bytes: Some(total_sync_bytes),
             duration_ms: xfer_started.elapsed().as_millis() as u64,
             status: "done".to_owned(),
-        });
+        })
+        .await;
     }
 
     let _applied = rpc
@@ -826,7 +828,7 @@ pub async fn run_remote_exec(
             recvd_bytes = recvd_bytes.saturating_add(art.len);
             fetched_artifacts.push(art.path.clone());
         }
-        emit_local_transfer_bg(TransferRecord {
+        emit_local_transfer(TransferRecord {
             id: xfer_id,
             ts_epoch_ms: 0,
             from: target_peer_name,
@@ -837,7 +839,8 @@ pub async fn run_remote_exec(
             total_bytes: Some(total_art_bytes),
             duration_ms: xfer_started.elapsed().as_millis() as u64,
             status: "done".to_owned(),
-        });
+        })
+        .await;
     }
 
     rpc.close().await;

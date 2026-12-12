@@ -111,7 +111,7 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
             "rustc",
             format!("HIT {} ({})", parsed.crate_name, &action_digest.hash[..8]),
         );
-        crate::local_mesh::emit_local_transfer_bg(crate::local_mesh::TransferRecord {
+        crate::local_mesh::emit_local_transfer(crate::local_mesh::TransferRecord {
             id: format!("rc-hit-{}", &action_digest.hash[..12]),
             ts_epoch_ms: 0,
             from: "cache".to_owned(),
@@ -122,7 +122,8 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
             total_bytes: Some(restored_bytes),
             duration_ms: 0,
             status: "done".to_owned(),
-        });
+        })
+        .await;
         if !cached.stdout_raw.is_empty() {
             let _ = std::io::stdout().write_all(&cached.stdout_raw);
         }
@@ -169,7 +170,7 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
                 "rustc",
                 format!("STORE {} ({})", parsed.crate_name, &action_digest.hash[..8]),
             );
-            crate::local_mesh::emit_local_transfer_bg(crate::local_mesh::TransferRecord {
+            crate::local_mesh::emit_local_transfer(crate::local_mesh::TransferRecord {
                 id: format!("rc-put-{}", &action_digest.hash[..12]),
                 ts_epoch_ms: 0,
                 from: "local".to_owned(),
@@ -180,7 +181,8 @@ pub async fn run_rustc_wrapper(raw_args: &[String]) -> Result<i32> {
                 total_bytes: Some(stored_bytes),
                 duration_ms: 0,
                 status: "done".to_owned(),
-            });
+            })
+            .await;
         }
     }
 
