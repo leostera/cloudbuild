@@ -1209,7 +1209,7 @@ pub async fn build_tiered_cas(
                 continue;
             }
             seen_urls.insert(normalized.clone());
-            let latency = probe_http_health(&normalized, None, 200).await;
+            let latency = probe_http_health(&normalized, None, 600).await;
             if let Some(ms) = latency {
                 let store = Arc::new(HttpR2Cas::new(HttpR2CasConfig {
                     base_url: normalized.clone(),
