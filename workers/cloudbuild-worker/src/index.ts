@@ -1,9 +1,16 @@
 import { authorizeRequest } from "./auth.ts";
 import { BuildBox, type WorkerEnv } from "./build-box.ts";
-import { handleMcpRequest } from "./mcp.ts";
+import { JobHub } from "./job-hub.ts";
+import { EXT_FILES, EXT_TASKS, handleMcpRequest } from "./mcp.ts";
 import { MeshHub } from "./mesh-hub.ts";
+import {
+  handleBazelR2Cache,
+  handleSignedDownload,
+  hydrateJobArtifacts,
+  type JobRecord,
+} from "./r2-storage.ts";
 
-export { BuildBox, MeshHub };
+export { BuildBox, JobHub, MeshHub };
 
 const WORKSPACE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -24,13 +31,19 @@ export default {
         service: "cloudbuild-worker",
         protocol_version: 1,
         mcp: true,
+        mcp_extensions: [EXT_FILES, EXT_TASKS],
         mesh: Boolean(env.MESH_HUB),
+        jobs: Boolean(env.JOB_HUB),
+        r2_cas: Boolean(env.ARTIFACTS),
         keystone: Boolean(env.KEYSTONE),
       });
     }
 
     const isWs = url.pathname === "/ws";
     const isMcp = url.pathname === "/mcp";
+    const isMcpUpload = url.pathname.startsWith("/mcp/uploads/");
+    const isMcpDownload = url.pathname.startsWith("/mcp/downloads/");
+    const isJobs = url.pathname === "/jobs" || url.pathname.startsWith("/jobs/");
     const isMesh =
       url.pathname === "/mesh/agent" ||
       url.pathname === "/mesh/nodes" ||
@@ -39,7 +52,15 @@ export default {
     const isBazelCache =
       url.pathname.startsWith("/cas/") || url.pathname.startsWith("/ac/");
 
-    if (!isWs && !isMcp && !isMesh && !isBazelCache) {
+    if (
+      !isWs &&
+      !isMcp &&
+      !isMcpUpload &&
+      !isMcpDownload &&
+      !isJobs &&
+      !isMesh &&
+      !isBazelCache
+    ) {
       return new Response("not found", { status: 404 });
     }
 
@@ -50,6 +71,76 @@ export default {
 
     if (isMcp) {
       return handleMcpRequest(request, env);
+    }
+
+    if (isMcpUpload) {
+      if (!env.JOB_HUB) {
+        return new Response("job hub unavailable", { status: 503 });
+      }
+      const token = url.pathname.slice("/mcp/uploads/".length);
+      const hub = env.JOB_HUB.getByName("global");
+      return hub.fetch(
+        new Request(`http://jobs/internal/uploads/put/${encodeURIComponent(token)}`, {
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+        }),
+      );
+    }
+
+    if (isMcpDownload) {
+      const token = url.pathname.slice("/mcp/downloads/".length);
+      return handleSignedDownload(request, env, token);
+    }
+
+    if (isJobs) {
+      if (!env.JOB_HUB) {
+        return new Response("job hub unavailable", { status: 503 });
+      }
+      const hub = env.JOB_HUB.getByName("global");
+      if (url.pathname === "/jobs" && request.method === "POST") {
+        const res = await hub.fetch("http://jobs/internal/jobs/submit", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: request.body,
+        });
+        if (!res.ok) return res;
+        const job = (await res.json()) as JobRecord;
+        const { artifacts } = await hydrateJobArtifacts(env, url.origin, job.artifacts);
+        return Response.json({ ...job, artifacts }, { status: job.status === "working" ? 202 : 200 });
+      }
+      if (url.pathname === "/jobs" && request.method === "GET") {
+        const limit = url.searchParams.get("limit") ?? "25";
+        return hub.fetch(`http://jobs/internal/jobs?limit=${encodeURIComponent(limit)}`);
+      }
+      if (url.pathname.startsWith("/jobs/")) {
+        const rest = url.pathname.slice("/jobs/".length);
+        if (rest.endsWith("/logs") && request.method === "GET") {
+          const jobId = rest.slice(0, -"/logs".length);
+          const qs = url.searchParams.toString();
+          return hub.fetch(
+            `http://jobs/internal/jobs/${encodeURIComponent(jobId)}/logs${qs ? `?${qs}` : ""}`,
+          );
+        }
+        if (rest.endsWith("/cancel") && request.method === "POST") {
+          const jobId = rest.slice(0, -"/cancel".length);
+          return hub.fetch(`http://jobs/internal/jobs/${encodeURIComponent(jobId)}/cancel`, {
+            method: "POST",
+          });
+        }
+        if (request.method === "GET") {
+          const res = await hub.fetch(`http://jobs/internal/jobs/${encodeURIComponent(rest)}`);
+          if (!res.ok) return res;
+          const job = (await res.json()) as JobRecord;
+          const { artifacts } = await hydrateJobArtifacts(env, url.origin, job.artifacts);
+          return Response.json({ ...job, artifacts });
+        }
+      }
+      return new Response("method not allowed", { status: 405 });
+    }
+
+    if (isBazelCache && env.ARTIFACTS) {
+      return handleBazelR2Cache(request, env);
     }
 
     if (isMesh) {
@@ -65,8 +156,6 @@ export default {
       if (!upgrade || upgrade.toLowerCase() !== "websocket") {
         return new Response("expected Upgrade: websocket", { status: 426 });
       }
-      // Route client build sessions through MeshHub when available; MeshHub picks the best
-      // online agent matching constraints or bursts transparently to BuildBox Containers.
       if (env.MESH_HUB) {
         const hub = env.MESH_HUB.getByName("global");
         return hub.fetch(request);

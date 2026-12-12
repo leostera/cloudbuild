@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 import type { AuthEnv } from "./auth.ts";
+import type { JobHub } from "./job-hub.ts";
 import type { MeshHub } from "./mesh-hub.ts";
 import {
   recordBuildSession,
@@ -63,8 +64,14 @@ export interface ContainerHandle {
 export interface WorkerEnv extends AuthEnv {
   BUILD_BOX: DurableObjectNamespace<BuildBox>;
   MESH_HUB?: DurableObjectNamespace<MeshHub>;
+  JOB_HUB?: DurableObjectNamespace<JobHub>;
+  ARTIFACTS?: R2Bucket;
   KEYSTONE?: KeystoneServiceRpc;
   DEFAULT_INSTANCE_TYPE?: string;
+  R2_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  R2_BUCKET_NAME?: string;
 }
 
 const SNAPSHOT_KEY = "cloudbuild:snapshot";

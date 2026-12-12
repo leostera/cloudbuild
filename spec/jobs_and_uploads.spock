@@ -1,0 +1,350 @@
+// CloudBuild RFD 0003: MCP Files (SEP-3635) + MCP Tasks (SEP-2663)
+// Single-use requestState, staged R2 byte confirmation, task lifecycle,
+// and ephemeral input cleanup.
+
+type Call;
+
+const CONSUME_ATOMICALLY: Bool;
+const REQUIRE_CONFIRMED_BYTES: Bool;
+
+type UploadStatus =
+    | Unissued
+    | AwaitingUpload
+    | StagedValid
+    | StagedCorrupt
+    | Finalized
+    | Cleaned
+
+type TaskStatus =
+    | NotCreated
+    | Working
+    | Completed
+    | Failed
+    | Cancelled
+
+struct State {
+    upload: Map<Call, UploadStatus>,
+    state_consumed: Map<Call, Bool>,
+    task: Map<Call, TaskStatus>,
+    dispatch_count: Map<Call, Nat>,
+    ephemeral: Map<Call, Bool>,
+    blob_present: Map<Call, Bool>,
+}
+
+fn is_terminal_task(t: TaskStatus) -> Bool {
+    match t {
+        Completed => true,
+        Failed => true,
+        Cancelled => true,
+        _ => false,
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            upload: {c -> Unissued for c: Call},
+            state_consumed: {c -> false for c: Call},
+            task: {c -> NotCreated for c: Call},
+            dispatch_count: {c -> 0 for c: Call},
+            ephemeral: {c -> true for c: Call},
+            blob_present: {c -> false for c: Call},
+        }
+    }
+
+    // Step 1: Server validates metadata and issues upload_required + requestState (before creating any task).
+    action issue_upload_required(self, c: Call) -> State {
+        require self.upload[c] == Unissued && self.task[c] == NotCreated;
+        Self {
+            ..self,
+            upload: self.upload.update(c, AwaitingUpload),
+        }
+    }
+
+    // Step 2a: Client PUTs valid bytes matching declared size + sha-256 into R2 staging/.
+    action put_valid_bytes(self, c: Call) -> State {
+        require self.upload[c] == AwaitingUpload;
+        Self {
+            ..self,
+            upload: self.upload.update(c, StagedValid),
+            blob_present: self.blob_present.update(c, true),
+        }
+    }
+
+    // Step 2b: Client PUTs corrupt/mismatched bytes into R2 staging/.
+    action put_corrupt_bytes(self, c: Call) -> State {
+        require self.upload[c] == AwaitingUpload;
+        Self {
+            ..self,
+            upload: self.upload.update(c, StagedCorrupt),
+            blob_present: self.blob_present.update(c, true),
+        }
+    }
+
+    // Step 3: Client retries tools/call with requestState.
+    // Normative 5-step sequence: verify requestState -> check args -> confirm bytes ->
+    // atomically consume requestState -> finalize & create task.
+    action retry_and_dispatch(self, c: Call) -> State {
+        require self.upload[c] != Unissued && self.upload[c] != Cleaned;
+        require !CONSUME_ATOMICALLY || !self.state_consumed[c];
+        require !REQUIRE_CONFIRMED_BYTES
+        || self.upload[c] == StagedValid
+        || (!CONSUME_ATOMICALLY && self.upload[c] == Finalized);
+        require !is_terminal_task(self.task[c]);
+        Self {
+            ..self,
+            state_consumed: self.state_consumed.update(c, true),
+            upload: self.upload.update(c, Finalized),
+            task: self.task.update(c, Working),
+            dispatch_count: self.dispatch_count.update(c, self.dispatch_count[c] + 1),
+        }
+    }
+
+    // Reject corrupt or missing bytes on retry without running the tool (isError: true).
+    action reject_unconfirmed_retry(self, c: Call) -> State {
+        require self.upload[c] == AwaitingUpload || self.upload[c] == StagedCorrupt;
+        require !self.state_consumed[c];
+        Self {
+            ..self,
+            state_consumed: self.state_consumed.update(c, true),
+            upload: self.upload.update(c, Cleaned),
+            blob_present: self.blob_present.update(c, false),
+        }
+    }
+
+    // Lifecycle TTL expires an abandoned staging blob before any retry arrives.
+    action expire_abandoned_staging(self, c: Call) -> State {
+        require self.upload[c] == AwaitingUpload
+        || self.upload[c] == StagedValid
+        || self.upload[c] == StagedCorrupt;
+        require self.task[c] == NotCreated;
+        Self {
+            ..self,
+            state_consumed: self.state_consumed.update(c, true),
+            upload: self.upload.update(c, Cleaned),
+            blob_present: self.blob_present.update(c, false),
+        }
+    }
+
+    // Task finishes normally (includes non-zero exit code with isError: true).
+    action task_complete(self, c: Call) -> State {
+        require self.task[c] == Working;
+        let next_upload = if self.ephemeral[c] {
+            self.upload.update(c, Cleaned)
+        } else {
+            self.upload
+        };
+        let next_blob = if self.ephemeral[c] {
+            self.blob_present.update(c, false)
+        } else {
+            self.blob_present
+        };
+        Self {
+            ..self,
+            task: self.task.update(c, Completed),
+            upload: next_upload,
+            blob_present: next_blob,
+        }
+    }
+
+    // Task fails due to infra/JSON-RPC error.
+    action task_fail(self, c: Call) -> State {
+        require self.task[c] == Working;
+        let next_upload = if self.ephemeral[c] {
+            self.upload.update(c, Cleaned)
+        } else {
+            self.upload
+        };
+        let next_blob = if self.ephemeral[c] {
+            self.blob_present.update(c, false)
+        } else {
+            self.blob_present
+        };
+        Self {
+            ..self,
+            task: self.task.update(c, Failed),
+            upload: next_upload,
+            blob_present: next_blob,
+        }
+    }
+
+    // Client sends tasks/cancel; cooperative cancellation stops execution and cleans ephemeral input.
+    action task_cancel(self, c: Call) -> State {
+        require self.task[c] == Working;
+        let next_upload = if self.ephemeral[c] {
+            self.upload.update(c, Cleaned)
+        } else {
+            self.upload
+        };
+        let next_blob = if self.ephemeral[c] {
+            self.blob_present.update(c, false)
+        } else {
+            self.blob_present
+        };
+        Self {
+            ..self,
+            task: self.task.update(c, Cancelled),
+            upload: next_upload,
+            blob_present: next_blob,
+        }
+    }
+
+    action next(self) -> State {
+        any c: Call {
+            self.issue_upload_required(c),
+            self.put_valid_bytes(c),
+            self.put_corrupt_bytes(c),
+            self.retry_and_dispatch(c),
+            self.reject_unconfirmed_retry(c),
+            self.expire_abandoned_staging(c),
+            self.task_complete(c),
+            self.task_fail(c),
+            self.task_cancel(c),
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    fn maps_total(self) -> Bool {
+        all c: Call {
+            c in self.upload.keys()
+            && c in self.state_consumed.keys()
+            && c in self.task.keys()
+            && c in self.dispatch_count.keys()
+            && c in self.ephemeral.keys()
+            && c in self.blob_present.keys()
+        }
+    }
+
+    // A single logical call's requestState can trigger at most one job execution.
+    fn no_double_execution(self) -> Bool {
+        all c: Call {
+            self.dispatch_count[c] <= 1
+        }
+    }
+
+    // No job is ever dispatched unless staged bytes were confirmed valid first and state consumed.
+    fn no_run_without_confirmed_bytes(self) -> Bool {
+        all c: Call {
+            (self.dispatch_count[c] > 0)
+            ==> (
+                (self.upload[c] == Finalized || self.upload[c] == Cleaned)
+                && self.state_consumed[c]
+            )
+        }
+    }
+
+    // SEP-3635: upload_required MUST precede task creation; no task runs on unconfirmed/corrupt bytes.
+    fn upload_before_task(self) -> Bool {
+        all c: Call {
+            (self.task[c] != NotCreated)
+            ==> (
+                self.upload[c] != Unissued
+                && self.upload[c] != AwaitingUpload
+                && self.upload[c] != StagedCorrupt
+                && self.dispatch_count[c] == 1
+                && self.state_consumed[c]
+            )
+        }
+    }
+
+    // Once a task reaches a terminal state, its ephemeral input blob is gone.
+    fn ephemeral_cleaned_after_terminal(self) -> Bool {
+        all c: Call {
+            (is_terminal_task(self.task[c]) && self.ephemeral[c]) ==> !self.blob_present[c]
+        }
+    }
+
+    // A working task has been dispatched exactly once and holds its finalized input.
+    fn working_task_consistent(self) -> Bool {
+        all c: Call {
+            (self.task[c] == Working)
+            ==> (self.dispatch_count[c] == 1 && self.upload[c] == Finalized && self.blob_present[c])
+        }
+    }
+
+    // Inductive helper: before state is consumed, nothing has been dispatched or finalized.
+    fn unconsumed_consistent(self) -> Bool {
+        all c: Call {
+            (!self.state_consumed[c])
+            ==> (
+                self.dispatch_count[c] == 0 && self.task[c] == NotCreated
+                && self.upload[c] != Finalized
+            )
+        }
+    }
+
+    // Inductive helper: valid/corrupt staged upload always has blob_present == true.
+    fn staged_blob_consistent(self) -> Bool {
+        all c: Call {
+            (self.upload[c] == StagedValid || self.upload[c] == StagedCorrupt)
+            ==> self.blob_present[c]
+        }
+    }
+
+    // Terminal task states are immutable.
+    fn terminal_stays_terminal(self, next: State) -> Bool {
+        all c: Call {
+            is_terminal_task(self.task[c]) ==> next.task[c] == self.task[c]
+        }
+    }
+}
+
+model jobs_safe {
+    type Call = {c1, c2};
+    const CONSUME_ATOMICALLY = true;
+    const REQUIRE_CONFIRMED_BYTES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_double_execution,
+        State::no_run_without_confirmed_bytes,
+        State::upload_before_task,
+        State::ephemeral_cleaned_after_terminal,
+        State::working_task_consistent,
+    ];
+    step_properties = [State::terminal_stays_terminal];
+    symmetry = [Call];
+    deadlock = false;
+}
+
+model jobs_inductive {
+    type Call = {c1, c2};
+    const CONSUME_ATOMICALLY = true;
+    const REQUIRE_CONFIRMED_BYTES = true;
+    init = State::init;
+    next = State::next;
+    inductive = [
+        State::maps_total,
+        State::unconsumed_consistent,
+        State::staged_blob_consistent,
+        State::no_double_execution,
+        State::no_run_without_confirmed_bytes,
+        State::upload_before_task,
+        State::ephemeral_cleaned_after_terminal,
+        State::working_task_consistent,
+    ];
+    invariants = [
+        State::no_double_execution,
+        State::no_run_without_confirmed_bytes,
+        State::upload_before_task,
+        State::ephemeral_cleaned_after_terminal,
+        State::working_task_consistent,
+    ];
+    step_properties = [State::terminal_stays_terminal];
+    deadlock = false;
+}
+
+// Counterexample 1: forgetting atomic requestState consumption allows double execution on retry!
+model bug_replay_double_dispatch {
+    ..jobs_safe;
+    const CONSUME_ATOMICALLY = false;
+    expect = invariant(State::no_double_execution);
+}
+
+// Counterexample 2: skipping R2 byte confirmation allows starting a task on unuploaded/corrupt bytes!
+model bug_run_without_confirm {
+    ..jobs_safe;
+    const REQUIRE_CONFIRMED_BYTES = false;
+    expect = invariant(State::working_task_consistent);
+}

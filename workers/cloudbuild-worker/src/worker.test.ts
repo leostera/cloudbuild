@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import { authorizeRequest, constantTimeEqual } from "./auth.ts";
-import { handleMcpRequest } from "./mcp.ts";
+import { blake3Hex } from "./blake3.ts";
+import type { WorkerEnv } from "./build-box.ts";
+import { EXT_FILES, EXT_TASKS, handleMcpRequest } from "./mcp.ts";
 import {
   parseConstraintsFromHeaders,
   routeBuild,
@@ -15,6 +17,14 @@ import {
   type KeystoneServiceRpc,
   type TupleKey,
 } from "./metadata.ts";
+import {
+  canonicalHashHex,
+  handleBazelR2Cache,
+  presignR2Url,
+  sha256Hex,
+  signToken,
+  verifyToken,
+} from "./r2-storage.ts";
 
 const WORKSPACE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -279,18 +289,30 @@ describe("/mcp + KeystoneDB metadata", () => {
           headers: { "content-type": "application/json" },
           body: JSON.stringify(body),
         }),
-        { KEYSTONE: keystone },
+        { KEYSTONE: keystone } as unknown as WorkerEnv,
       );
 
     const init = (await (await post({ jsonrpc: "2.0", id: 1, method: "initialize" })).json()) as {
-      result: { serverInfo: { name: string } };
+      result: {
+        serverInfo: { name: string };
+        capabilities: { extensions: Record<string, unknown> };
+      };
     };
     expect(init.result.serverInfo.name).toBe("cloudbuild");
+    expect(init.result.capabilities.extensions[EXT_FILES]).toBeDefined();
+    expect(init.result.capabilities.extensions[EXT_TASKS]).toBeDefined();
 
     const listTools = (
       await (await post({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json()
-    ) as { result: { tools: Array<{ name: string }> } };
+    ) as { result: { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }> } };
     expect(listTools.result.tools.map((t) => t.name)).toEqual([
+      "cloudbuild_run",
+      "create_upload",
+      "get_job",
+      "get_job_logs",
+      "get_artifact",
+      "cancel_job",
+      "list_jobs",
       "list_nodes",
       "get_node",
       "route_preview",
@@ -299,6 +321,29 @@ describe("/mcp + KeystoneDB metadata", () => {
       "get_build",
       "build_stats",
     ]);
+    // Without declaring `io.modelcontextprotocol/files`, `archive` (x-mcp-file) is hidden per SEP-3635.
+    const runToolPlain = listTools.result.tools.find((t) => t.name === "cloudbuild_run")!;
+    expect(runToolPlain.inputSchema.properties?.archive).toBeUndefined();
+
+    // When client declares `io.modelcontextprotocol/files`, `archive` with `x-mcp-file` is advertised!
+    const listToolsWithFiles = (
+      await (
+        await post({
+          jsonrpc: "2.0",
+          id: 22,
+          method: "tools/list",
+          params: {
+            _meta: {
+              "io.modelcontextprotocol/clientCapabilities": {
+                extensions: { [EXT_FILES]: { upload: {}, download: {} } },
+              },
+            },
+          },
+        })
+      ).json()
+    ) as { result: { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }> } };
+    const runToolFiles = listToolsWithFiles.result.tools.find((t) => t.name === "cloudbuild_run")!;
+    expect(runToolFiles.inputSchema.properties?.archive).toBeDefined();
 
     const nodesRes = (
       await (
@@ -343,5 +388,363 @@ describe("/mcp + KeystoneDB metadata", () => {
     };
     expect(got.result.structuredContent.found).toBe(true);
     expect(got.result.structuredContent.build.workspaceId).toBe("cloudbuild-main");
+  });
+});
+
+describe("R2 CAS, BLAKE3, and SigV4 presigning", () => {
+  test("blake3Hex matches official BLAKE3-256 test vectors (empty, short, multi-chunk)", () => {
+    expect(blake3Hex(new Uint8Array(0))).toBe(
+      "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    );
+    expect(blake3Hex(new TextEncoder().encode("hello world"))).toBe(
+      "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24",
+    );
+    // Verified directly against Rust `blake3::hash` across block & multi-chunk boundaries:
+    const vectors: Array<[number, string]> = [
+      [64, "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"],
+      [1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"],
+      [1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"],
+      [2049, "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"],
+      [10000, "5f81f9e4ab67627b6b036d5d4e3bc40d9d3daa6fcc2b6dd07ab2bbf0a877da54"],
+    ];
+    for (const [len, expected] of vectors) {
+      const buf = new Uint8Array(len);
+      for (let i = 0; i < len; i++) buf[i] = i % 251;
+      expect(blake3Hex(buf)).toBe(expected);
+    }
+  });
+
+  test("canonicalHashHex preserves JSON Schema instance equality regardless of key order", async () => {
+    const a = await canonicalHashHex({ b: 2, a: { y: true, x: [1, 2] } });
+    const b = await canonicalHashHex({ a: { x: [1, 2], y: true }, b: 2 });
+    const c = await canonicalHashHex({ a: { x: [2, 1], y: true }, b: 2 });
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
+  });
+
+  test("signToken / verifyToken roundtrip and reject tampering", async () => {
+    const env = { CLOUDBUILD_TOKEN: "test-secret-123" } as unknown as WorkerEnv;
+    const tok = await signToken(env, { kind: "upload", upload_id: "upl_1", exp: 9999999999999 });
+    const ok = await verifyToken<{ kind: string; upload_id: string }>(env, tok);
+    expect(ok?.upload_id).toBe("upl_1");
+    const tampered = tok.slice(0, -1) + (tok.endsWith("A") ? "B" : "A");
+    expect(await verifyToken(env, tampered)).toBeNull();
+  });
+
+  test("presignR2Url produces a valid AWS SigV4 URL for R2", async () => {
+    const signed = await presignR2Url(
+      {
+        accountId: "abc123",
+        accessKeyId: "AKIAEXAMPLE",
+        secretAccessKey: "secret-example",
+        bucketName: "cloudbuild-artifacts",
+      },
+      {
+        method: "PUT",
+        key: "staging/upl_test.tar.gz",
+        expiresInSeconds: 300,
+        contentType: "application/gzip",
+      },
+    );
+    const u = new URL(signed.url);
+    expect(u.hostname).toBe("abc123.r2.cloudflarestorage.com");
+    expect(u.pathname).toBe("/cloudbuild-artifacts/staging/upl_test.tar.gz");
+    expect(u.searchParams.get("X-Amz-Algorithm")).toBe("AWS4-HMAC-SHA256");
+    expect(u.searchParams.get("X-Amz-SignedHeaders")).toBe("content-type;host");
+    expect(u.searchParams.get("X-Amz-Signature")?.length).toBe(64);
+  });
+
+  test("Bazel HTTP Remote Cache (/cas & /ac) stores and verifies SHA-256 in R2", async () => {
+    const objects = new Map<string, Uint8Array>();
+    const mockR2 = {
+      async head(key: string) {
+        const b = objects.get(key);
+        return b ? { size: b.byteLength, httpEtag: `"${key}"` } : null;
+      },
+      async get(key: string) {
+        const b = objects.get(key);
+        if (!b) return null;
+        return { size: b.byteLength, httpEtag: `"${key}"`, body: b };
+      },
+      async put(key: string, val: Uint8Array) {
+        objects.set(key, new Uint8Array(val));
+        return null;
+      },
+    } as unknown as R2Bucket;
+
+    const env = { ARTIFACTS: mockR2 } as unknown as WorkerEnv;
+    const payload = new TextEncoder().encode("compiled-object-bytes");
+    const hash = await sha256Hex(payload);
+
+    // Mismatched hash rejected with 400
+    const bad = await handleBazelR2Cache(
+      new Request(`https://build.example.com/cas/${"0".repeat(64)}`, {
+        method: "PUT",
+        body: payload,
+      }),
+      env,
+    );
+    expect(bad.status).toBe(400);
+
+    // Valid hash accepted, HEAD + GET return exact bytes
+    const put = await handleBazelR2Cache(
+      new Request(`https://build.example.com/cas/${hash}`, {
+        method: "PUT",
+        body: payload,
+      }),
+      env,
+    );
+    expect(put.status).toBe(200);
+
+    const head = await handleBazelR2Cache(
+      new Request(`https://build.example.com/cas/${hash}`, { method: "HEAD" }),
+      env,
+    );
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Content-Length")).toBe(String(payload.byteLength));
+
+    const get = await handleBazelR2Cache(
+      new Request(`https://build.example.com/cas/${hash}`, { method: "GET" }),
+      env,
+    );
+    expect(get.status).toBe(200);
+    expect(await get.text()).toBe("compiled-object-bytes");
+  });
+});
+
+describe("MCP io.modelcontextprotocol/files + io.modelcontextprotocol/tasks", () => {
+  test("enforces -32021 when out-of-band file omits data without upload capability, issues upload_required when declared, and supports tasks/get + tasks/cancel", async () => {
+    let fakeJobStatus: "working" | "completed" | "cancelled" = "working";
+    const mockJobHub = {
+      getByName() {
+        return {
+          async fetch(input: RequestInfo | URL, init?: RequestInit) {
+            const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+            if (url.pathname === "/internal/request-state/create") {
+              return Response.json({
+                resultType: "upload_required",
+                uploads: [
+                  {
+                    fileId: "repo-1",
+                    path: "/uploads/tok_123",
+                    method: "PUT",
+                    headers: { "Content-Type": "application/gzip" },
+                    credentials: "include",
+                    expiresAt: "2026-12-13T00:00:00Z",
+                  },
+                ],
+                requestState: "rst_signed_abc",
+              });
+            }
+            if (url.pathname === "/internal/jobs/submit") {
+              return Response.json({
+                job_id: "job_test_1",
+                status: fakeJobStatus,
+                status_message: "Running on linux_01...",
+                workspace_id: "job-test",
+                routed_to: "node:linux_01",
+                command: ["cargo", "test"],
+                exit_code: fakeJobStatus === "completed" ? 0 : null,
+                duration_ms: fakeJobStatus === "completed" ? 1200 : null,
+                error: null,
+                artifacts:
+                  fakeJobStatus === "completed"
+                    ? [
+                        {
+                          path: "dist/app.wasm",
+                          name: "app.wasm",
+                          r2_key: "cas/" + "a".repeat(64),
+                          sha256: "a".repeat(64),
+                          sha256_b64url: "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo",
+                          size: 42,
+                          mime_type: "application/wasm",
+                        },
+                      ]
+                    : [],
+                input_upload_id: null,
+                delete_after_job: true,
+                log_r2_key: null,
+                log_tail: "test result: ok",
+                log_bytes: 15,
+                created_at: "2026-12-12T18:00:00.000Z",
+                updated_at: "2026-12-12T18:00:01.000Z",
+                ttl_ms: 3600000,
+                poll_interval_ms: 1500,
+              });
+            }
+            if (url.pathname === "/internal/jobs/job_test_1" && (!init?.method || init.method === "GET")) {
+              return Response.json({
+                job_id: "job_test_1",
+                status: fakeJobStatus,
+                status_message: fakeJobStatus === "completed" ? "Completed" : "Working",
+                workspace_id: "job-test",
+                routed_to: "node:linux_01",
+                command: ["cargo", "test"],
+                exit_code: fakeJobStatus === "completed" ? 0 : null,
+                duration_ms: fakeJobStatus === "completed" ? 1200 : null,
+                error: null,
+                artifacts:
+                  fakeJobStatus === "completed"
+                    ? [
+                        {
+                          path: "dist/app.wasm",
+                          name: "app.wasm",
+                          r2_key: "cas/" + "a".repeat(64),
+                          sha256: "a".repeat(64),
+                          sha256_b64url: "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo",
+                          size: 42,
+                          mime_type: "application/wasm",
+                        },
+                      ]
+                    : [],
+                input_upload_id: null,
+                delete_after_job: true,
+                log_r2_key: null,
+                log_tail: "test result: ok",
+                log_bytes: 15,
+                created_at: "2026-12-12T18:00:00.000Z",
+                updated_at: "2026-12-12T18:00:01.000Z",
+                ttl_ms: 3600000,
+                poll_interval_ms: 1500,
+              });
+            }
+            if (url.pathname === "/internal/jobs/job_test_1/cancel") {
+              fakeJobStatus = "cancelled";
+              return Response.json({ ok: true, job_id: "job_test_1" });
+            }
+            return new Response("not found", { status: 404 });
+          },
+        };
+      },
+    };
+
+    const env = {
+      CLOUDBUILD_TOKEN: "tok",
+      JOB_HUB: mockJobHub,
+    } as unknown as WorkerEnv;
+
+    const post = (body: unknown) =>
+      handleMcpRequest(
+        new Request("https://build.example.com/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        env,
+      );
+
+    // 1. Out-of-band file without declaring upload -> JSON-RPC -32021
+    const noCap = (
+      await (
+        await post({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "cloudbuild_run",
+            arguments: {
+              command: ["cargo", "test"],
+              archive: { id: "repo-1", mimeType: "application/gzip", size: 2_000_000 },
+            },
+          },
+        })
+      ).json()
+    ) as { error?: { code: number } };
+    expect(noCap.error?.code).toBe(-32021);
+
+    // 2. Out-of-band file WITH upload + tasks capabilities -> upload_required FIRST (before any task!)
+    const uploadReq = (
+      await (
+        await post({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "cloudbuild_run",
+            arguments: {
+              command: ["cargo", "test"],
+              archive: { id: "repo-1", mimeType: "application/gzip", size: 2_000_000 },
+            },
+            _meta: {
+              "io.modelcontextprotocol/clientCapabilities": {
+                extensions: {
+                  [EXT_FILES]: { upload: {}, download: {} },
+                  [EXT_TASKS]: {},
+                },
+              },
+            },
+          },
+        })
+      ).json()
+    ) as { result: { resultType: string; uploads: Array<{ fileId: string }>; requestState: string } };
+    expect(uploadReq.result.resultType).toBe("upload_required");
+    expect(uploadReq.result.uploads[0]?.fileId).toBe("repo-1");
+    expect(uploadReq.result.requestState).toBe("rst_signed_abc");
+
+    // 3. Running job with tasks capability -> resultType: "task"
+    const taskResp = (
+      await (
+        await post({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "cloudbuild_run",
+            arguments: { command: ["cargo", "test"] },
+            _meta: {
+              "io.modelcontextprotocol/clientCapabilities": {
+                extensions: { [EXT_TASKS]: {}, [EXT_FILES]: { download: {} } },
+              },
+            },
+          },
+        })
+      ).json()
+    ) as { result: { resultType: string; taskId: string; status: string } };
+    expect(taskResp.result.resultType).toBe("task");
+    expect(taskResp.result.taskId).toBe("job_test_1");
+    expect(taskResp.result.status).toBe("working");
+
+    // 4. tasks/get when completed -> inlines CallToolResult + _meta["io.modelcontextprotocol/files"].downloads
+    fakeJobStatus = "completed";
+    const doneTask = (
+      await (
+        await post({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tasks/get",
+          params: {
+            taskId: "job_test_1",
+            _meta: {
+              "io.modelcontextprotocol/clientCapabilities": {
+                extensions: { [EXT_TASKS]: {}, [EXT_FILES]: { download: {} } },
+              },
+            },
+          },
+        })
+      ).json()
+    ) as {
+      result: {
+        resultType: string;
+        status: string;
+        result: { _meta?: Record<string, { downloads: Array<{ name: string; path?: string }> }> };
+      };
+    };
+    expect(doneTask.result.resultType).toBe("complete");
+    expect(doneTask.result.status).toBe("completed");
+    expect(doneTask.result.result._meta?.[EXT_FILES]?.downloads[0]?.name).toBe("app.wasm");
+    expect(doneTask.result.result._meta?.[EXT_FILES]?.downloads[0]?.path).toMatch(/^\/downloads\//);
+
+    // 5. tasks/cancel -> empty complete ack
+    const cancelled = (
+      await (
+        await post({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tasks/cancel",
+          params: { taskId: "job_test_1" },
+        })
+      ).json()
+    ) as { result: { resultType: string } };
+    expect(cancelled.result.resultType).toBe("complete");
   });
 });

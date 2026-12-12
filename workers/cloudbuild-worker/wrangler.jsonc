@@ -35,6 +35,10 @@
       {
         "name": "MESH_HUB",
         "class_name": "MeshHub"
+      },
+      {
+        "name": "JOB_HUB",
+        "class_name": "JobHub"
       }
     ]
   },
@@ -44,6 +48,10 @@
       "storage": "sqlite"
     },
     "MeshHub": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "JobHub": {
       "type": "durable-object",
       "storage": "sqlite"
     }
