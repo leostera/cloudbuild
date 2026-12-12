@@ -23,7 +23,11 @@ pub fn classify_cargo_args(args: &[String]) -> RouteDecision {
             return RouteDecision::LocalPassthrough;
         }
     }
+    classify_cargo_args_pure(args)
+}
 
+/// Pure command router (ignoring process environment overrides).
+pub fn classify_cargo_args_pure(args: &[String]) -> RouteDecision {
     let Some(subcmd) = extract_cargo_subcommand(args) else {
         return RouteDecision::LocalPassthrough;
     };
@@ -176,37 +180,37 @@ mod tests {
     #[test]
     fn classifies_remote_and_local_commands() {
         assert_eq!(
-            classify_cargo_args(&s(&["build", "--release"])),
+            classify_cargo_args_pure(&s(&["build", "--release"])),
             RouteDecision::Remote {
                 fetch_artifacts: true
             }
         );
         assert_eq!(
-            classify_cargo_args(&s(&["+nightly", "check", "--all-targets"])),
+            classify_cargo_args_pure(&s(&["+nightly", "check", "--all-targets"])),
             RouteDecision::Remote {
                 fetch_artifacts: false
             }
         );
         assert_eq!(
-            classify_cargo_args(&s(&["test", "-p", "foo"])),
+            classify_cargo_args_pure(&s(&["test", "-p", "foo"])),
             RouteDecision::Remote {
                 fetch_artifacts: false
             }
         );
         assert_eq!(
-            classify_cargo_args(&s(&["metadata", "--format-version=1"])),
+            classify_cargo_args_pure(&s(&["metadata", "--format-version=1"])),
             RouteDecision::LocalPassthrough
         );
         assert_eq!(
-            classify_cargo_args(&s(&["fmt", "--check"])),
+            classify_cargo_args_pure(&s(&["fmt", "--check"])),
             RouteDecision::LocalPassthrough
         );
         assert_eq!(
-            classify_cargo_args(&s(&["cloud", "ping"])),
+            classify_cargo_args_pure(&s(&["cloud", "ping"])),
             RouteDecision::LocalPassthrough
         );
         assert_eq!(
-            classify_cargo_args(&s(&["--version"])),
+            classify_cargo_args_pure(&s(&["--version"])),
             RouteDecision::LocalPassthrough
         );
     }
