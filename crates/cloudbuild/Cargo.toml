@@ -22,7 +22,6 @@ clap = { workspace = true }
 cloudbuild-protocol = { path = "../cloudbuild-protocol" }
 cloudbuild-sync = { path = "../cloudbuild-sync" }
 futures-util = { workspace = true }
-rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
