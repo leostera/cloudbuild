@@ -33,6 +33,7 @@ export function parseInstanceSize(raw: string | null): InstanceSize {
 export interface StoredSnapshot {
   snapshot: unknown;
   imageName: string;
+  imageRef?: string | undefined;
   savedAtMs: number;
 }
 
@@ -47,6 +48,10 @@ export interface ContainerHandle {
     enableInternet: boolean;
     env?: Record<string, string>;
   }): void;
+  monitor?(): Promise<void>;
+  inspect?(): Promise<{ image?: string; labels?: Record<string, string> } | null>;
+  destroy?(): Promise<void>;
+  signal?(signo: number): void;
   setInactivityTimeout(ms: number): Promise<void>;
   getTcpPort(port: number): {
     fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -62,6 +67,7 @@ export interface WorkerEnv extends AuthEnv {
 
 const SNAPSHOT_KEY = "cloudbuild:snapshot";
 const IMAGE_KEY = "cloudbuild:image";
+const IMAGE_REF_KEY = "cloudbuild:image_ref";
 const WORKSPACE_KEY = "cloudbuild:workspace";
 
 /**
@@ -145,12 +151,15 @@ export class BuildBox extends DurableObject<WorkerEnv> {
       return;
     }
     const imageName = (await this.ctx.storage.get<string>(IMAGE_KEY)) ?? DEFAULT_IMAGE_NAME;
+    const imageRef =
+      (await this.ctx.storage.get<string>(IMAGE_REF_KEY)) ?? container.images?.[imageName];
     const workspaceId = (await this.ctx.storage.get<string>(WORKSPACE_KEY)) ?? "default";
     const snapshot = await container.snapshotContainer({});
     const savedAtMs = Date.now();
     const record: StoredSnapshot = {
       snapshot,
       imageName,
+      imageRef,
       savedAtMs,
     };
     await this.ctx.storage.put(SNAPSHOT_KEY, record);
@@ -174,9 +183,38 @@ export class BuildBox extends DurableObject<WorkerEnv> {
       throw new Error("container binding is not attached to BuildBox Durable Object");
     }
 
+    const imageRef = container.images?.[imageName];
+    if (!imageRef) {
+      const available = Object.keys(container.images ?? {}).join(", ") || "none";
+      throw new Error(`unknown container image "${imageName}" (available: ${available})`);
+    }
+
+    // If a new container image digest was deployed while an older container was still running,
+    // stop the old container and wait for exit so builds pick up the updated toolchain / binary.
+    if (container.running) {
+      const info =
+        typeof container.inspect === "function"
+          ? await container.inspect().catch(() => null)
+          : null;
+      const runningRef = info?.image ?? (await this.ctx.storage.get<string>(IMAGE_REF_KEY));
+      if (runningRef !== imageRef) {
+        if (typeof container.destroy === "function") {
+          await container.destroy().catch(() => {});
+        } else if (typeof container.signal === "function") {
+          container.signal(9);
+        }
+        if (typeof container.monitor === "function") {
+          await Promise.race([
+            container.monitor().catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 5000)),
+          ]);
+        }
+      }
+    }
+
     if (!container.running) {
       const saved = await this.ctx.storage.get<StoredSnapshot>(SNAPSHOT_KEY);
-      if (saved && saved.imageName === imageName) {
+      if (saved && saved.imageName === imageName && saved.imageRef === imageRef) {
         onStartMode?.(true);
         container.start({
           containerSnapshot: saved.snapshot,
@@ -185,17 +223,13 @@ export class BuildBox extends DurableObject<WorkerEnv> {
         });
       } else {
         onStartMode?.(false);
-        const imageRef = container.images?.[imageName];
-        if (!imageRef) {
-          const available = Object.keys(container.images ?? {}).join(", ") || "none";
-          throw new Error(`unknown container image "${imageName}" (available: ${available})`);
-        }
         container.start({
           image: imageRef,
           instance,
           enableInternet: true,
         });
       }
+      await this.ctx.storage.put(IMAGE_REF_KEY, imageRef);
     }
 
     await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
