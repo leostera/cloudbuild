@@ -1,0 +1,10 @@
+/target
+/dist
+/node_modules
+/workers/*/node_modules
+/workers/*/dist
+/workers/*/.wrangler
+/workers/*/.cloudflare
+/.wrangler
+/.cloudflare
+*.log

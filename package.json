@@ -1,0 +1,13 @@
+{
+  "name": "cargo-cloud-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "workers/*"
+  ],
+  "scripts": {
+    "typecheck": "bun run --cwd workers/cargo-cloud-worker typecheck",
+    "test:workers": "bun run --cwd workers/cargo-cloud-worker test",
+    "check": "cargo fmt --all --check && cargo gc clippy --workspace --all-targets -- -D warnings && cargo gc test --workspace && bun run typecheck && bun run test:workers"
+  }
+}

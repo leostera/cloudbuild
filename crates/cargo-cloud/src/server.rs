@@ -1,0 +1,1244 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Json};
+use axum::routing::get;
+use cargo_cloud_protocol::{
+    ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BinaryFrame, BlobPutParams, BlobPutResult,
+    ColorMode, ContentHash, DEFAULT_CHUNK_SIZE, DigestFunction, ExecCancelParams, ExecOutputParams,
+    ExecPhase, ExecRunParams, ExecRunResult, ExecStateParams, FrameKind, HostInfoResult,
+    JsonRpcError, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    ManifestEntryKind, OutputStream, PROTOCOL_VERSION, RelPath, RequestId, RunnerKind,
+    WorkspaceApplyParams, WorkspaceApplyResult, WorkspaceDiffParams, WorkspaceDiffResult,
+    WorkspaceId, error_codes, methods,
+};
+use cargo_cloud_sync::{BlobWriter, CasError, CasStore, apply_manifest, hash_file};
+use futures_util::{SinkExt, StreamExt};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::{Mutex, mpsc, watch};
+use tracing::{debug, info, warn};
+
+static BUILD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct ServeOptions {
+    pub listen: SocketAddr,
+    pub state_dir: PathBuf,
+    pub token: Option<String>,
+    pub allow_unauthenticated: bool,
+    pub docker_image: Option<String>,
+    pub cloudflare_mode: bool,
+}
+
+struct ServerState {
+    cas: CasStore,
+    sha256_cas_dir: PathBuf,
+    ac_dir: PathBuf,
+    workspaces_dir: PathBuf,
+    token: Option<String>,
+    allow_unauthenticated: bool,
+    docker_image: Option<String>,
+    workspace_locks: Mutex<HashMap<WorkspaceId, Arc<Mutex<()>>>>,
+    host_info: HostInfoResult,
+}
+
+impl ServerState {
+    fn workspace_dir(&self, id: &WorkspaceId) -> PathBuf {
+        self.workspaces_dir.join(id.as_str())
+    }
+
+    fn workspace_src_dir(&self, id: &WorkspaceId) -> PathBuf {
+        self.workspace_dir(id).join("src")
+    }
+
+    fn workspace_target_dir(&self, id: &WorkspaceId) -> PathBuf {
+        self.workspace_dir(id).join("target")
+    }
+
+    async fn workspace_lock(&self, id: &WorkspaceId) -> Arc<Mutex<()>> {
+        let mut guard = self.workspace_locks.lock().await;
+        guard
+            .entry(id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}
+
+pub struct RunningServer {
+    pub addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl RunningServer {
+    pub async fn shutdown(self) -> Result<()> {
+        let _ = self.shutdown.send(true);
+        self.handle.await?
+    }
+}
+
+pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
+    if opts.token.is_none() && !opts.allow_unauthenticated {
+        anyhow::bail!(
+            "refusing to start without --token (pass --allow-unauthenticated only on trusted loopback/container networks)"
+        );
+    }
+
+    fs::create_dir_all(&opts.state_dir)
+        .with_context(|| format!("creating state dir {}", opts.state_dir.display()))?;
+    let cas = CasStore::open(&opts.state_dir)?;
+    let sha256_cas_dir = opts.state_dir.join("sha256-cas");
+    let ac_dir = opts.state_dir.join("ac");
+    let workspaces_dir = opts.state_dir.join("workspaces");
+    fs::create_dir_all(&sha256_cas_dir)?;
+    fs::create_dir_all(&ac_dir)?;
+    fs::create_dir_all(&workspaces_dir)?;
+
+    let host_info = detect_host_info(&opts);
+    let state = Arc::new(ServerState {
+        cas,
+        sha256_cas_dir,
+        ac_dir,
+        workspaces_dir,
+        token: opts.token,
+        allow_unauthenticated: opts.allow_unauthenticated,
+        docker_image: opts.docker_image,
+        workspace_locks: Mutex::new(HashMap::new()),
+        host_info,
+    });
+
+    // Supports both:
+    // - WebSocket + JSON-RPC 2.0 streaming builds at `/ws`
+    // - Standard Bazel HTTP Remote Cache API at `/cas/{hash}` and `/ac/{hash}`
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .route("/ws", get(ws_handler))
+        .route("/cas/{hash}", get(bazel_cas_get).put(bazel_cas_put))
+        .route("/ac/{hash}", get(bazel_ac_get).put(bazel_ac_put))
+        .with_state(state);
+
+    let listener = TcpListener::bind(opts.listen)
+        .await
+        .with_context(|| format!("binding to {}", opts.listen))?;
+    let addr = listener.local_addr()?;
+    info!(%addr, "cargo-cloud server listening");
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await?;
+        Ok(())
+    });
+
+    Ok(RunningServer {
+        addr,
+        shutdown: shutdown_tx,
+        handle,
+    })
+}
+
+pub async fn serve_forever(opts: ServeOptions) -> Result<()> {
+    let running = start_server(opts).await?;
+    eprintln!("cargo-cloud server listening on ws://{}/ws", running.addr);
+    tokio::signal::ctrl_c().await?;
+    eprintln!("shutting down cargo-cloud server...");
+    running.shutdown().await
+}
+
+async fn health_handler(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "protocol_version": PROTOCOL_VERSION,
+        "target_triple": state.host_info.target_triple,
+        "runner": state.host_info.runner,
+        "digest_functions": state.host_info.digest_functions,
+    }))
+}
+
+async fn ws_handler(
+    State(state): State<Arc<ServerState>>,
+    ws: WebSocketUpgrade,
+    req: Request,
+) -> impl IntoResponse {
+    if !authorize_headers(&state, req.headers()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+        .into_response()
+}
+
+// --- Bazel HTTP Remote Cache endpoints (`/cas/{sha256}` & `/ac/{sha256}`) ---
+
+async fn bazel_cas_get(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+) -> impl IntoResponse {
+    if !authorize_headers(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(parsed) = ContentHash::from_hex(&hash) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let path = state
+        .sha256_cas_dir
+        .join(parsed.prefix_hex())
+        .join(parsed.to_hex());
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn bazel_cas_put(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !authorize_headers(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(expected) = ContentHash::from_hex(&hash) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let digest: [u8; 32] = Sha256::digest(&body).into();
+    let actual = ContentHash::from_bytes(digest);
+    if actual != expected {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("sha256 mismatch: expected {expected}, got {actual}"),
+        )
+            .into_response();
+    }
+    let dir = state.sha256_cas_dir.join(expected.prefix_hex());
+    if tokio::fs::create_dir_all(&dir).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let final_path = dir.join(expected.to_hex());
+    let tmp_path = dir.join(format!("{}.tmp", expected.to_hex()));
+    if tokio::fs::write(&tmp_path, &body).await.is_err()
+        || tokio::fs::rename(&tmp_path, &final_path).await.is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    StatusCode::OK.into_response()
+}
+
+async fn bazel_ac_get(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+) -> impl IntoResponse {
+    if !authorize_headers(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(parsed) = ContentHash::from_hex(&hash) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let path = state.ac_dir.join(parsed.prefix_hex()).join(parsed.to_hex());
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn bazel_ac_put(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(hash): AxumPath<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !authorize_headers(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(parsed) = ContentHash::from_hex(&hash) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let dir = state.ac_dir.join(parsed.prefix_hex());
+    if tokio::fs::create_dir_all(&dir).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let final_path = dir.join(parsed.to_hex());
+    let tmp_path = dir.join(format!("{}.tmp", parsed.to_hex()));
+    if tokio::fs::write(&tmp_path, &body).await.is_err()
+        || tokio::fs::rename(&tmp_path, &final_path).await.is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    StatusCode::OK.into_response()
+}
+
+fn authorize_headers(state: &ServerState, headers: &HeaderMap) -> bool {
+    if state.allow_unauthenticated {
+        return true;
+    }
+    let Some(expected) = state.token.as_deref() else {
+        return false;
+    };
+    let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(provided) = auth.strip_prefix("Bearer ") else {
+        return false;
+    };
+    constant_time_eq(expected.as_bytes(), provided.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+struct ActiveBlob {
+    req_id: RequestId,
+    hash: ContentHash,
+    writer: BlobWriter,
+}
+
+struct ConnectionContext {
+    state: Arc<ServerState>,
+    out_tx: mpsc::Sender<Message>,
+    active_blobs: HashMap<u32, ActiveBlob>,
+    active_builds: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+}
+
+async fn send_json<T: serde::Serialize>(tx: &mpsc::Sender<Message>, value: &T) {
+    if let Ok(text) = serde_json::to_string(value) {
+        let _ = tx.send(Message::Text(text.into())).await;
+    }
+}
+
+async fn send_err(tx: &mpsc::Sender<Message>, id: RequestId, code: i32, msg: impl Into<String>) {
+    let resp = JsonRpcResponse::err(id, JsonRpcError::new(code, msg));
+    send_json(tx, &resp).await;
+}
+
+async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ws_sink.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut ctx = ConnectionContext {
+        state,
+        out_tx,
+        active_blobs: HashMap::new(),
+        active_builds: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    while let Some(frame_res) = ws_stream.next().await {
+        match frame_res {
+            Ok(Message::Text(text)) => {
+                handle_text_message(&mut ctx, text.as_str()).await;
+            }
+            Ok(Message::Binary(bytes)) => {
+                handle_binary_message(&mut ctx, &bytes).await;
+            }
+            Ok(Message::Ping(payload)) => {
+                let _ = ctx.out_tx.send(Message::Pong(payload)).await;
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(Message::Pong(_)) => {}
+            Err(err) => {
+                debug!(?err, "websocket read error");
+                break;
+            }
+        }
+    }
+
+    // Cancel any running builds owned by this dropped WebSocket connection.
+    let builds = ctx.active_builds.lock().await;
+    for cancel_tx in builds.values() {
+        let _ = cancel_tx.send(true);
+    }
+    drop(builds);
+    drop(ctx.out_tx);
+    let _ = writer_task.await;
+}
+
+async fn handle_text_message(ctx: &mut ConnectionContext, text: &str) {
+    let msg = match JsonRpcMessage::parse_str(text) {
+        Ok(m) => m,
+        Err(err) => {
+            warn!(?err, "invalid JSON-RPC frame");
+            return;
+        }
+    };
+
+    match msg {
+        JsonRpcMessage::Request(req) => handle_request(ctx, req).await,
+        JsonRpcMessage::Notification(notif) => handle_notification(ctx, notif).await,
+        JsonRpcMessage::Response(_) => {}
+    }
+}
+
+async fn handle_notification(ctx: &mut ConnectionContext, notif: JsonRpcNotification) {
+    if notif.method == methods::EXEC_CANCEL
+        && let Ok(params) = serde_json::from_value::<ExecCancelParams>(notif.params)
+    {
+        let guard = ctx.active_builds.lock().await;
+        if let Some(tx) = guard.get(&params.build_id) {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+async fn handle_request(ctx: &mut ConnectionContext, req: JsonRpcRequest) {
+    match req.method.as_str() {
+        methods::HOST_INFO => {
+            if let Ok(resp) = JsonRpcResponse::ok(req.id, &ctx.state.host_info) {
+                send_json(&ctx.out_tx, &resp).await;
+            }
+        }
+        methods::WORKSPACE_DIFF => {
+            let params: WorkspaceDiffParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INVALID_PARAMS,
+                        e.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let mut missing = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in &params.manifest.entries {
+                if let ManifestEntryKind::File { hash, .. } = entry.kind
+                    && seen.insert(hash)
+                    && !ctx.state.cas.contains(hash)
+                {
+                    missing.push(hash);
+                }
+            }
+            if let Ok(resp) = JsonRpcResponse::ok(
+                req.id,
+                WorkspaceDiffResult {
+                    missing_blobs: missing,
+                },
+            ) {
+                send_json(&ctx.out_tx, &resp).await;
+            }
+        }
+        methods::BLOB_PUT => {
+            let params: BlobPutParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INVALID_PARAMS,
+                        e.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            if params.len == 0 {
+                match ctx.state.cas.put_bytes(params.hash, &[]) {
+                    Ok(()) => {
+                        if let Ok(resp) = JsonRpcResponse::ok(
+                            req.id,
+                            BlobPutResult {
+                                hash: params.hash,
+                                stored: true,
+                            },
+                        ) {
+                            send_json(&ctx.out_tx, &resp).await;
+                        }
+                    }
+                    Err(e) => {
+                        let code = cas_error_code(&e);
+                        send_err(&ctx.out_tx, req.id, code, e.to_string()).await;
+                    }
+                }
+                return;
+            }
+            if ctx.active_blobs.contains_key(&params.stream_id) {
+                send_err(
+                    &ctx.out_tx,
+                    req.id,
+                    error_codes::STREAM_ERROR,
+                    format!("stream_id {} already active", params.stream_id),
+                )
+                .await;
+                return;
+            }
+            match ctx.state.cas.begin_write(params.hash, params.len) {
+                Ok(writer) => {
+                    ctx.active_blobs.insert(
+                        params.stream_id,
+                        ActiveBlob {
+                            req_id: req.id,
+                            hash: params.hash,
+                            writer,
+                        },
+                    );
+                }
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INTERNAL_ERROR,
+                        e.to_string(),
+                    )
+                    .await;
+                }
+            }
+        }
+        methods::WORKSPACE_APPLY => {
+            let params: WorkspaceApplyParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INVALID_PARAMS,
+                        e.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let lock = ctx.state.workspace_lock(&params.workspace_id).await;
+            let _guard = lock.lock().await;
+            let src_dir = ctx.state.workspace_src_dir(&params.workspace_id);
+            let cas = ctx.state.cas.clone();
+            let manifest = params.manifest;
+            let preserve_dirs = params.preserve_dirs;
+            let res = tokio::task::spawn_blocking(move || {
+                apply_manifest(&src_dir, &cas, &manifest, &preserve_dirs)
+            })
+            .await;
+            match res {
+                Ok(Ok(stats)) => {
+                    if let Ok(resp) = JsonRpcResponse::ok(
+                        req.id,
+                        WorkspaceApplyResult {
+                            written: stats.written,
+                            deleted: stats.deleted,
+                            unchanged: stats.unchanged,
+                        },
+                    ) {
+                        send_json(&ctx.out_tx, &resp).await;
+                    }
+                }
+                Ok(Err(e)) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::BLOB_MISSING,
+                        e.to_string(),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INTERNAL_ERROR,
+                        e.to_string(),
+                    )
+                    .await;
+                }
+            }
+        }
+        methods::EXEC_RUN => {
+            let params: ExecRunParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INVALID_PARAMS,
+                        e.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let build_id = format!("b-{}", BUILD_SEQ.fetch_add(1, Ordering::Relaxed));
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            ctx.active_builds
+                .lock()
+                .await
+                .insert(build_id.clone(), cancel_tx);
+
+            let state = ctx.state.clone();
+            let out_tx = ctx.out_tx.clone();
+            let active_builds = ctx.active_builds.clone();
+            let req_id = req.id;
+
+            tokio::spawn(async move {
+                run_exec(state, out_tx, req_id, build_id.clone(), params, cancel_rx).await;
+                active_builds.lock().await.remove(&build_id);
+            });
+        }
+        methods::ARTIFACT_GET => {
+            let params: ArtifactGetParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INVALID_PARAMS,
+                        e.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let state = ctx.state.clone();
+            let out_tx = ctx.out_tx.clone();
+            let req_id = req.id;
+            tokio::spawn(async move {
+                stream_artifact(state, out_tx, req_id, params).await;
+            });
+        }
+        other => {
+            send_err(
+                &ctx.out_tx,
+                req.id,
+                error_codes::METHOD_NOT_FOUND,
+                format!("unknown method {other:?}"),
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_binary_message(ctx: &mut ConnectionContext, bytes: &[u8]) {
+    let frame = match BinaryFrame::decode(bytes) {
+        Ok(f) => f,
+        Err(e) => {
+            warn!(?e, "invalid binary frame");
+            return;
+        }
+    };
+    if frame.kind != FrameKind::BlobChunk {
+        return;
+    }
+    let Some(mut active) = ctx.active_blobs.remove(&frame.stream_id) else {
+        warn!(stream_id = frame.stream_id, "chunk for unknown blob stream");
+        return;
+    };
+
+    if let Err(e) = active.writer.write_chunk(&frame.payload) {
+        let code = cas_error_code(&e);
+        send_err(&ctx.out_tx, active.req_id, code, e.to_string()).await;
+        return;
+    }
+
+    if active.writer.written() < active.writer.expected_len() {
+        ctx.active_blobs.insert(frame.stream_id, active);
+        return;
+    }
+
+    match active.writer.finish() {
+        Ok(()) => {
+            if let Ok(resp) = JsonRpcResponse::ok(
+                active.req_id,
+                BlobPutResult {
+                    hash: active.hash,
+                    stored: true,
+                },
+            ) {
+                send_json(&ctx.out_tx, &resp).await;
+            }
+        }
+        Err(e) => {
+            let code = cas_error_code(&e);
+            send_err(&ctx.out_tx, active.req_id, code, e.to_string()).await;
+        }
+    }
+}
+
+fn cas_error_code(err: &CasError) -> i32 {
+    match err {
+        CasError::HashMismatch { .. } | CasError::LengthMismatch { .. } => {
+            error_codes::HASH_MISMATCH
+        }
+        CasError::MissingBlob(_) => error_codes::BLOB_MISSING,
+        CasError::Io(_) => error_codes::INTERNAL_ERROR,
+    }
+}
+
+async fn send_phase(tx: &mpsc::Sender<Message>, build_id: &str, phase: ExecPhase) {
+    if let Ok(notif) = JsonRpcNotification::new(
+        methods::EXEC_STATE,
+        ExecStateParams {
+            build_id: build_id.to_owned(),
+            phase,
+        },
+    ) {
+        send_json(tx, &notif).await;
+    }
+}
+
+async fn run_exec(
+    state: Arc<ServerState>,
+    out_tx: mpsc::Sender<Message>,
+    req_id: RequestId,
+    build_id: String,
+    params: ExecRunParams,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    send_phase(&out_tx, &build_id, ExecPhase::Queued).await;
+
+    let lock = state.workspace_lock(&params.workspace_id).await;
+    let _ws_guard = lock.lock().await;
+
+    let src_dir = state.workspace_src_dir(&params.workspace_id);
+    let target_dir = state.workspace_target_dir(&params.workspace_id);
+    if let Err(e) = fs::create_dir_all(&src_dir).and_then(|()| fs::create_dir_all(&target_dir)) {
+        send_err(&out_tx, req_id, error_codes::INTERNAL_ERROR, e.to_string()).await;
+        return;
+    }
+
+    let cwd = match &params.cwd_rel {
+        Some(rel) => rel.join_under(&src_dir),
+        None => src_dir.clone(),
+    };
+
+    let build_started_wall = SystemTime::now();
+    let started = Instant::now();
+    send_phase(&out_tx, &build_id, ExecPhase::Running).await;
+
+    let mut cmd = build_exec_command(&state, &src_dir, &target_dir, &cwd, &params);
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            send_err(
+                &out_tx,
+                req_id,
+                error_codes::BUILD_FAILED_TO_SPAWN,
+                format!("failed to spawn {:?}: {e}", params.program),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let out_task = stdout.map(|mut reader| {
+        let tx = out_tx.clone();
+        let bid = build_id.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if let Ok(notif) = JsonRpcNotification::new(
+                    methods::EXEC_OUTPUT,
+                    ExecOutputParams {
+                        build_id: bid.clone(),
+                        stream: OutputStream::Stdout,
+                        text,
+                    },
+                ) {
+                    send_json(&tx, &notif).await;
+                }
+            }
+        })
+    });
+
+    let err_task = stderr.map(|mut reader| {
+        let tx = out_tx.clone();
+        let bid = build_id.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if let Ok(notif) = JsonRpcNotification::new(
+                    methods::EXEC_OUTPUT,
+                    ExecOutputParams {
+                        build_id: bid.clone(),
+                        stream: OutputStream::Stderr,
+                        text,
+                    },
+                ) {
+                    send_json(&tx, &notif).await;
+                }
+            }
+        })
+    });
+
+    let exit_code = tokio::select! {
+        status = child.wait() => {
+            match status {
+                Ok(s) => s.code().unwrap_or(1),
+                Err(_) => 1,
+            }
+        }
+        _ = wait_cancelled(&mut cancel_rx) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            130
+        }
+    };
+
+    if let Some(t) = out_task {
+        let _ = t.await;
+    }
+    if let Some(t) = err_task {
+        let _ = t.await;
+    }
+
+    let artifacts = if exit_code == 0 && params.fetch_artifacts {
+        send_phase(&out_tx, &build_id, ExecPhase::Collecting).await;
+        let sdir = src_dir.clone();
+        let tdir = target_dir.clone();
+        let artifact_dirs = params.artifact_dirs.clone();
+        let is_cargo = params.program == "cargo";
+        tokio::task::spawn_blocking(move || {
+            if !artifact_dirs.is_empty() {
+                collect_workspace_artifact_dirs(&sdir, &artifact_dirs, build_started_wall)
+            } else if is_cargo {
+                collect_cargo_artifacts(&tdir, build_started_wall)
+            } else {
+                Vec::new()
+            }
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    send_phase(&out_tx, &build_id, ExecPhase::Done).await;
+
+    let workspace_root = if state.docker_image.is_some() {
+        "/workspace/src".to_owned()
+    } else {
+        src_dir.to_string_lossy().into_owned()
+    };
+
+    if let Ok(resp) = JsonRpcResponse::ok(
+        req_id,
+        ExecRunResult {
+            build_id,
+            exit_code,
+            duration_ms: started.elapsed().as_millis() as u64,
+            workspace_root,
+            artifacts,
+        },
+    ) {
+        send_json(&out_tx, &resp).await;
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn build_exec_command(
+    state: &ServerState,
+    src_dir: &Path,
+    target_dir: &Path,
+    cwd: &Path,
+    params: &ExecRunParams,
+) -> Command {
+    let color_val = match params.color {
+        ColorMode::Always => "always",
+        ColorMode::Never => "never",
+        ColorMode::Auto => "auto",
+    };
+
+    if let Some(image) = &state.docker_image {
+        let mut cmd = Command::new("docker");
+        cmd.arg("run").arg("--rm");
+        cmd.arg("-v")
+            .arg(format!("{}:/workspace/src", src_dir.display()));
+        cmd.arg("-v")
+            .arg(format!("{}:/workspace/target", target_dir.display()));
+        let rel_workdir = match &params.cwd_rel {
+            Some(r) => format!("/workspace/src/{}", r.as_str()),
+            None => "/workspace/src".to_owned(),
+        };
+        cmd.arg("-w").arg(rel_workdir);
+        cmd.arg("-e").arg("CARGO_TARGET_DIR=/workspace/target");
+        cmd.arg("-e").arg(format!("CARGO_TERM_COLOR={color_val}"));
+        for (k, v) in &params.env {
+            cmd.arg("-e").arg(format!("{k}={v}"));
+        }
+        cmd.arg(image).arg(&params.program).args(&params.args);
+        return cmd;
+    }
+
+    let mut cmd = Command::new(&params.program);
+    cmd.current_dir(cwd)
+        .args(&params.args)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_TERM_COLOR", color_val)
+        .env("CARGO_CLOUD", "local");
+    for (k, v) in &params.env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Collect files inside generic output directories (e.g. `dist/` for Vite builds).
+fn collect_workspace_artifact_dirs(
+    src_dir: &Path,
+    dirs: &[RelPath],
+    since: SystemTime,
+) -> Vec<ArtifactMeta> {
+    let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
+    let mut out = Vec::new();
+    for rel_dir in dirs {
+        let full_dir = rel_dir.join_under(src_dir);
+        collect_tree_rec(src_dir, &full_dir, cutoff, &mut out);
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+fn collect_tree_rec(root: &Path, dir: &Path, cutoff: SystemTime, out: &mut Vec<ArtifactMeta>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_tree_rec(root, &path, cutoff, out);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(mtime) = meta.modified()
+            && mtime < cutoff
+        {
+            continue;
+        }
+        let Ok(rel_os) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Ok(rel_path) = RelPath::from_os_relative(rel_os) else {
+            continue;
+        };
+        let Ok((hash, len)) = hash_file(&path) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let (mode, executable) = artifact_mode(&meta, name);
+        out.push(ArtifactMeta {
+            path: rel_path,
+            hash,
+            len,
+            mode,
+            executable,
+        });
+    }
+}
+
+/// Discover top-level executable/library artifacts inside `<target_dir>/<profile>/`.
+fn collect_cargo_artifacts(target_dir: &Path, since: SystemTime) -> Vec<ArtifactMeta> {
+    let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
+    let mut artifacts = Vec::new();
+    let Ok(entries) = fs::read_dir(target_dir) else {
+        return artifacts;
+    };
+
+    for entry in entries.flatten() {
+        let profile_dir = entry.path();
+        if !profile_dir.is_dir() {
+            continue;
+        }
+        let Some(profile_name) = profile_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if matches!(profile_name, "tmp" | "doc" | "package") {
+            continue;
+        }
+        collect_profile_dir(target_dir, &profile_dir, cutoff, &mut artifacts);
+    }
+
+    artifacts.sort_by(|a, b| a.path.cmp(&b.path));
+    artifacts
+}
+
+fn collect_profile_dir(
+    target_dir: &Path,
+    profile_dir: &Path,
+    cutoff: SystemTime,
+    out: &mut Vec<ArtifactMeta>,
+) {
+    let Ok(entries) = fs::read_dir(profile_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.')
+            || name.ends_with(".d")
+            || name.ends_with(".rmeta")
+            || name == "CACHEDIR.TAG"
+        {
+            continue;
+        }
+        if let Ok(mtime) = meta.modified()
+            && mtime < cutoff
+        {
+            continue;
+        }
+
+        let Ok(rel_under_target) = path.strip_prefix(target_dir) else {
+            continue;
+        };
+        let rel_with_target = Path::new("target").join(rel_under_target);
+        let Ok(rel_path) = RelPath::from_os_relative(&rel_with_target) else {
+            continue;
+        };
+        let Ok((hash, len)) = hash_file(&path) else {
+            continue;
+        };
+        let (mode, executable) = artifact_mode(&meta, name);
+        out.push(ArtifactMeta {
+            path: rel_path,
+            hash,
+            len,
+            mode,
+            executable,
+        });
+    }
+}
+
+#[cfg(unix)]
+fn artifact_mode(meta: &fs::Metadata, _name: &str) -> (u32, bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let exec = meta.permissions().mode() & 0o111 != 0;
+    (if exec { 0o755 } else { 0o644 }, exec)
+}
+
+#[cfg(not(unix))]
+fn artifact_mode(_meta: &fs::Metadata, name: &str) -> (u32, bool) {
+    let exec = name.ends_with(".exe");
+    (if exec { 0o755 } else { 0o644 }, exec)
+}
+
+async fn stream_artifact(
+    state: Arc<ServerState>,
+    out_tx: mpsc::Sender<Message>,
+    req_id: RequestId,
+    params: ArtifactGetParams,
+) {
+    // Cargo artifacts live under `<ws>/target/...`, whereas generic tool outputs (e.g. `dist/...`)
+    // live under `<ws>/src/...`.
+    let full_path = if params.path.as_str().starts_with("target/") {
+        params
+            .path
+            .join_under(&state.workspace_dir(&params.workspace_id))
+    } else {
+        params
+            .path
+            .join_under(&state.workspace_src_dir(&params.workspace_id))
+    };
+
+    let meta = match fs::metadata(&full_path) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            send_err(
+                &out_tx,
+                req_id,
+                error_codes::ARTIFACT_NOT_FOUND,
+                format!("artifact not found: {}", params.path),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let name = full_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let (mode, _) = artifact_mode(&meta, name);
+
+    let mut file = match File::open(&full_path) {
+        Ok(f) => f,
+        Err(e) => {
+            send_err(&out_tx, req_id, error_codes::INTERNAL_ERROR, e.to_string()).await;
+            return;
+        }
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total += n as u64;
+                let frame = BinaryFrame::new(
+                    FrameKind::ArtifactChunk,
+                    params.stream_id,
+                    buf[..n].to_vec(),
+                );
+                if out_tx
+                    .send(Message::Binary(frame.encode().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                send_err(&out_tx, req_id, error_codes::INTERNAL_ERROR, e.to_string()).await;
+                return;
+            }
+        }
+    }
+
+    let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
+    if let Ok(resp) = JsonRpcResponse::ok(
+        req_id,
+        ArtifactGetResult {
+            hash,
+            len: total,
+            mode,
+        },
+    ) {
+        send_json(&out_tx, &resp).await;
+    }
+}
+
+fn probe_tool(program: &str, args: &[&str]) -> Option<String> {
+    std::process::Command::new(program)
+        .args(args)
+        .env("CARGO_CLOUD", "local")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|l| l.trim().to_owned())
+        })
+}
+
+fn detect_host_info(opts: &ServeOptions) -> HostInfoResult {
+    let rustc_v = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+
+    let target_triple = rustc_v
+        .as_deref()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|line| line.strip_prefix("host: ").map(str::trim))
+        })
+        .unwrap_or("unknown")
+        .to_owned();
+
+    let mut tools = BTreeMap::new();
+    if let Some(v) = rustc_v.as_deref().and_then(|s| s.lines().next()) {
+        tools.insert("rustc".to_owned(), v.trim().to_owned());
+    }
+    for (name, args) in [
+        ("cargo", &["--version"][..]),
+        ("bun", &["--version"][..]),
+        ("node", &["--version"][..]),
+    ] {
+        if let Some(ver) = probe_tool(name, args) {
+            tools.insert(name.to_owned(), ver);
+        }
+    }
+
+    let runner = if opts.cloudflare_mode {
+        RunnerKind::Cloudflare
+    } else if opts.docker_image.is_some() {
+        RunnerKind::Docker
+    } else {
+        RunnerKind::Native
+    };
+
+    HostInfoResult {
+        protocol_version: PROTOCOL_VERSION,
+        target_triple,
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        cpus: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+        runner,
+        digest_functions: vec![DigestFunction::Blake3, DigestFunction::Sha256],
+        tools,
+        images: opts.docker_image.iter().cloned().collect(),
+    }
+}

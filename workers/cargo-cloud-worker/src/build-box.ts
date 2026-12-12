@@ -1,0 +1,179 @@
+import { DurableObject } from "cloudflare:workers";
+
+import type { AuthEnv } from "./auth.ts";
+
+export const CONTAINER_PORT = 8080;
+export const INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
+export const SNAPSHOT_DELAY_MS = 30 * 1000;
+export const DEFAULT_IMAGE_NAME = "rust-stable";
+export const DEFAULT_INSTANCE_TYPE = "standard-4";
+
+export type InstanceSize = "lite" | "standard-1" | "standard-2" | "standard-3" | "standard-4";
+
+const ALLOWED_INSTANCES = new Set<string>([
+  "lite",
+  "standard-1",
+  "standard-2",
+  "standard-3",
+  "standard-4",
+]);
+
+export function parseInstanceSize(raw: string | null): InstanceSize {
+  if (raw && ALLOWED_INSTANCES.has(raw)) {
+    return raw as InstanceSize;
+  }
+  return DEFAULT_INSTANCE_TYPE;
+}
+
+export interface StoredSnapshot {
+  snapshot: unknown;
+  imageName: string;
+  savedAtMs: number;
+}
+
+/** Minimal typed surface for Cloudflare's `durable_object` Container API (`ctx.container`). */
+export interface ContainerHandle {
+  readonly running: boolean;
+  readonly images?: Record<string, string>;
+  start(options: {
+    image?: string;
+    containerSnapshot?: unknown;
+    instance?: InstanceSize;
+    enableInternet: boolean;
+    env?: Record<string, string>;
+  }): void;
+  setInactivityTimeout(ms: number): Promise<void>;
+  getTcpPort(port: number): {
+    fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+  };
+  snapshotContainer?(options: Record<string, never>): Promise<unknown>;
+}
+
+export interface WorkerEnv extends AuthEnv {
+  BUILD_BOX: DurableObjectNamespace<BuildBox>;
+  DEFAULT_INSTANCE_TYPE?: string;
+}
+
+const SNAPSHOT_KEY = "cargo-cloud:snapshot";
+const IMAGE_KEY = "cargo-cloud:image";
+
+/**
+ * Per-workspace Durable Object managing a Cloudflare Container running `cargo-cloud serve`.
+ *
+ * Lifecycle:
+ * - On first build, boots the requested named image (`ctx.container.images[imageName]`).
+ * - On subsequent cold starts, restores the saved `ContainerSnapshot` so `target/` and
+ *   `$CARGO_HOME` remain warm across container sleeps.
+ * - Forwards `/ws` WebSocket upgrades directly into port 8080 inside the container.
+ * - Uses a DO alarm to persist a fresh filesystem snapshot after builds settle.
+ */
+export class BuildBox extends DurableObject<WorkerEnv> {
+  private starting: Promise<void> | undefined;
+
+  constructor(ctx: DurableObjectState, env: WorkerEnv) {
+    super(ctx, env);
+    const container = this.container();
+    if (container?.running) {
+      void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
+    }
+  }
+
+  private container(): ContainerHandle | undefined {
+    return (this.ctx as unknown as { container?: ContainerHandle }).container;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const imageName = request.headers.get("X-Cargo-Cloud-Image") || DEFAULT_IMAGE_NAME;
+    const instance = parseInstanceSize(
+      request.headers.get("X-Cargo-Cloud-Instance") ?? this.env.DEFAULT_INSTANCE_TYPE ?? null,
+    );
+
+    this.starting ??= this.startAndWaitForPort(imageName, instance).finally(() => {
+      this.starting = undefined;
+    });
+    await this.starting;
+
+    // Schedule a snapshot alarm so warm caches survive container sleep.
+    await this.ctx.storage.put(IMAGE_KEY, imageName);
+    await this.ctx.storage.setAlarm(Date.now() + SNAPSHOT_DELAY_MS);
+
+    const url = new URL(request.url);
+    url.protocol = "http:";
+    url.host = "container";
+    const forwarded = new Request(url, request);
+    forwarded.headers.delete("host");
+
+    const container = this.container();
+    if (!container) {
+      return new Response("container binding unavailable", { status: 500 });
+    }
+    return container.getTcpPort(CONTAINER_PORT).fetch(forwarded);
+  }
+
+  async alarm(): Promise<void> {
+    const container = this.container();
+    if (!container?.running || typeof container.snapshotContainer !== "function") {
+      return;
+    }
+    const imageName = (await this.ctx.storage.get<string>(IMAGE_KEY)) ?? DEFAULT_IMAGE_NAME;
+    const snapshot = await container.snapshotContainer({});
+    const record: StoredSnapshot = {
+      snapshot,
+      imageName,
+      savedAtMs: Date.now(),
+    };
+    await this.ctx.storage.put(SNAPSHOT_KEY, record);
+  }
+
+  private async startAndWaitForPort(imageName: string, instance: InstanceSize): Promise<void> {
+    const container = this.container();
+    if (!container) {
+      throw new Error("container binding is not attached to BuildBox Durable Object");
+    }
+
+    if (!container.running) {
+      const saved = await this.ctx.storage.get<StoredSnapshot>(SNAPSHOT_KEY);
+      if (saved && saved.imageName === imageName) {
+        container.start({
+          containerSnapshot: saved.snapshot,
+          instance,
+          enableInternet: true,
+        });
+      } else {
+        const imageRef = container.images?.[imageName];
+        if (!imageRef) {
+          const available = Object.keys(container.images ?? {}).join(", ") || "none";
+          throw new Error(`unknown container image "${imageName}" (available: ${available})`);
+        }
+        container.start({
+          image: imageRef,
+          instance,
+          enableInternet: true,
+        });
+      }
+    }
+
+    await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+
+    const port = container.getTcpPort(CONTAINER_PORT);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        const res = await port.fetch("http://container/health", {
+          signal: AbortSignal.timeout(1000),
+        });
+        await res.body?.cancel();
+        if (res.ok) {
+          return;
+        }
+        lastError = new Error(`health check returned HTTP ${res.status}`);
+      } catch (err) {
+        lastError = err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    throw new Error(`container did not become ready on port ${CONTAINER_PORT}`, {
+      cause: lastError,
+    });
+  }
+}

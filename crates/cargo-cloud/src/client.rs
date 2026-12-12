@@ -1,0 +1,475 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use cargo_cloud_protocol::{
+    ArtifactGetParams, ArtifactGetResult, BinaryFrame, BlobPutParams, BlobPutResult, ColorMode,
+    ContentHash, DEFAULT_CHUNK_SIZE, ExecCancelParams, ExecOutputParams, ExecRunParams,
+    ExecRunResult, FrameKind, HostInfoResult, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, OutputStream, RelPath, RequestId, WorkspaceApplyParams, WorkspaceApplyResult,
+    WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceId, methods,
+};
+use cargo_cloud_sync::{find_workspace_root, scan_workspace};
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+use crate::config::HostConfig;
+
+pub struct RpcClient {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    next_id: u64,
+    next_stream_id: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteBuildSummary {
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub uploaded_blobs: usize,
+    pub fetched_artifacts: Vec<RelPath>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteExecRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub fetch_artifacts: bool,
+    pub preserve_dirs: Vec<RelPath>,
+    pub artifact_dirs: Vec<RelPath>,
+}
+
+impl RpcClient {
+    pub async fn connect(host: &HostConfig, workspace_id: Option<&WorkspaceId>) -> Result<Self> {
+        let ws_url = host.ws_url()?;
+        let mut req = ws_url
+            .as_str()
+            .into_client_request()
+            .with_context(|| format!("invalid WebSocket URL {ws_url:?}"))?;
+
+        if let Some(token) = host.resolved_token() {
+            let val = HeaderValue::from_str(&format!("Bearer {token}"))
+                .context("invalid bearer token header")?;
+            req.headers_mut().insert("Authorization", val);
+        }
+        if let Some(id) = &host.cf_access_client_id {
+            let val = HeaderValue::from_str(id).context("invalid CF-Access-Client-Id header")?;
+            req.headers_mut().insert("CF-Access-Client-Id", val);
+        }
+        if let Some(secret) = &host.cf_access_client_secret {
+            let val =
+                HeaderValue::from_str(secret).context("invalid CF-Access-Client-Secret header")?;
+            req.headers_mut().insert("CF-Access-Client-Secret", val);
+        }
+        if let Some(ws_id) = workspace_id {
+            let val = HeaderValue::from_str(ws_id.as_str())?;
+            req.headers_mut().insert("X-Cargo-Cloud-Workspace", val);
+        }
+        if let Some(image) = &host.image {
+            let val = HeaderValue::from_str(image)?;
+            req.headers_mut().insert("X-Cargo-Cloud-Image", val);
+        }
+        if let Some(instance) = &host.instance {
+            let val = HeaderValue::from_str(instance)?;
+            req.headers_mut().insert("X-Cargo-Cloud-Instance", val);
+        }
+
+        let (ws, _) = connect_async(req)
+            .await
+            .with_context(|| format!("connecting to cargo-cloud host at {ws_url}"))?;
+
+        Ok(Self {
+            ws,
+            next_id: 1,
+            next_stream_id: 1,
+        })
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn alloc_stream_id(&mut self) -> u32 {
+        let id = self.next_stream_id;
+        self.next_stream_id += 1;
+        id
+    }
+
+    async fn send_request<P: Serialize>(&mut self, method: &str, params: &P) -> Result<u64> {
+        let id = self.alloc_id();
+        let req = JsonRpcRequest::new(id, method, params)?;
+        let text = serde_json::to_string(&req)?;
+        self.ws.send(Message::Text(text.into())).await?;
+        Ok(id)
+    }
+
+    async fn send_notification<P: Serialize>(&mut self, method: &str, params: &P) -> Result<()> {
+        let notif = JsonRpcNotification::new(method, params)?;
+        let text = serde_json::to_string(&notif)?;
+        self.ws.send(Message::Text(text.into())).await?;
+        Ok(())
+    }
+
+    async fn read_response<R: DeserializeOwned>(&mut self, expected_id: u64) -> Result<R> {
+        while let Some(frame) = self.ws.next().await {
+            let msg = frame?;
+            match msg {
+                Message::Text(text) => match JsonRpcMessage::parse_str(text.as_str())? {
+                    JsonRpcMessage::Response(resp) => {
+                        return decode_response(resp, expected_id);
+                    }
+                    JsonRpcMessage::Notification(_) | JsonRpcMessage::Request(_) => {}
+                },
+                Message::Ping(p) => {
+                    self.ws.send(Message::Pong(p)).await?;
+                }
+                Message::Close(_) => bail!("server closed WebSocket before responding"),
+                _ => {}
+            }
+        }
+        bail!("WebSocket ended before response for request {expected_id}")
+    }
+
+    pub async fn host_info(&mut self) -> Result<HostInfoResult> {
+        let id = self
+            .send_request(methods::HOST_INFO, &serde_json::json!({}))
+            .await?;
+        self.read_response(id).await
+    }
+
+    pub async fn workspace_diff(
+        &mut self,
+        params: &WorkspaceDiffParams,
+    ) -> Result<WorkspaceDiffResult> {
+        let id = self.send_request(methods::WORKSPACE_DIFF, params).await?;
+        self.read_response(id).await
+    }
+
+    pub async fn put_blob(&mut self, hash: ContentHash, path: &Path) -> Result<BlobPutResult> {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("reading metadata for {}", path.display()))?;
+        let len = meta.len();
+        let stream_id = self.alloc_stream_id();
+        let req_id = self
+            .send_request(
+                methods::BLOB_PUT,
+                &BlobPutParams {
+                    hash,
+                    len,
+                    stream_id,
+                },
+            )
+            .await?;
+
+        if len > 0 {
+            let mut file = File::open(path)?;
+            let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let frame =
+                    BinaryFrame::new(FrameKind::BlobChunk, stream_id, buf[..n].to_vec()).encode();
+                self.ws.send(Message::Binary(frame.into())).await?;
+            }
+        }
+
+        self.read_response(req_id).await
+    }
+
+    pub async fn workspace_apply(
+        &mut self,
+        params: &WorkspaceApplyParams,
+    ) -> Result<WorkspaceApplyResult> {
+        let id = self.send_request(methods::WORKSPACE_APPLY, params).await?;
+        self.read_response(id).await
+    }
+
+    pub async fn exec_run<F>(
+        &mut self,
+        params: &ExecRunParams,
+        mut on_output: F,
+    ) -> Result<ExecRunResult>
+    where
+        F: FnMut(OutputStream, &str),
+    {
+        let req_id = self.send_request(methods::EXEC_RUN, params).await?;
+        let mut active_build_id: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    if let Some(build_id) = active_build_id.clone() {
+                        let _ = self
+                            .send_notification(methods::EXEC_CANCEL, &ExecCancelParams { build_id })
+                            .await;
+                    }
+                    let _ = self.ws.close(None).await;
+                    bail!("build cancelled by Ctrl-C");
+                }
+                frame = self.ws.next() => {
+                    let Some(frame) = frame else {
+                        bail!("WebSocket closed while build was running");
+                    };
+                    match frame? {
+                        Message::Text(text) => match JsonRpcMessage::parse_str(text.as_str())? {
+                            JsonRpcMessage::Notification(notif) => {
+                                if notif.method == methods::EXEC_OUTPUT
+                                    && let Ok(out) =
+                                        serde_json::from_value::<ExecOutputParams>(notif.params)
+                                {
+                                    active_build_id = Some(out.build_id);
+                                    on_output(out.stream, &out.text);
+                                }
+                            }
+                            JsonRpcMessage::Response(resp) => {
+                                return decode_response(resp, req_id);
+                            }
+                            JsonRpcMessage::Request(_) => {}
+                        },
+                        Message::Ping(p) => {
+                            self.ws.send(Message::Pong(p)).await?;
+                        }
+                        Message::Close(_) => bail!("server closed WebSocket during build"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn download_artifact(
+        &mut self,
+        workspace_id: &WorkspaceId,
+        rel_path: &RelPath,
+        dest: &Path,
+    ) -> Result<ArtifactGetResult> {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = dest.with_extension("cargo-cloud.tmp");
+        let mut file = File::create(&tmp_path)?;
+        let mut hasher = blake3::Hasher::new();
+
+        let stream_id = self.alloc_stream_id();
+        let req_id = self
+            .send_request(
+                methods::ARTIFACT_GET,
+                &ArtifactGetParams {
+                    workspace_id: workspace_id.clone(),
+                    path: rel_path.clone(),
+                    stream_id,
+                },
+            )
+            .await?;
+
+        let result: ArtifactGetResult = loop {
+            let Some(frame) = self.ws.next().await else {
+                let _ = fs::remove_file(&tmp_path);
+                bail!("WebSocket closed during artifact download");
+            };
+            match frame? {
+                Message::Binary(bytes) => {
+                    let decoded = BinaryFrame::decode(&bytes)?;
+                    if decoded.kind == FrameKind::ArtifactChunk && decoded.stream_id == stream_id {
+                        file.write_all(&decoded.payload)?;
+                        hasher.update(&decoded.payload);
+                    }
+                }
+                Message::Text(text) => match JsonRpcMessage::parse_str(text.as_str())? {
+                    JsonRpcMessage::Response(resp) => {
+                        match decode_response::<ArtifactGetResult>(resp, req_id) {
+                            Ok(r) => break r,
+                            Err(e) => {
+                                let _ = fs::remove_file(&tmp_path);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    JsonRpcMessage::Notification(_) | JsonRpcMessage::Request(_) => {}
+                },
+                Message::Ping(p) => {
+                    self.ws.send(Message::Pong(p)).await?;
+                }
+                Message::Close(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    bail!("server closed WebSocket during artifact download");
+                }
+                _ => {}
+            }
+        };
+
+        file.flush()?;
+        drop(file);
+
+        let actual = ContentHash::from_bytes(*hasher.finalize().as_bytes());
+        if actual != result.hash {
+            let _ = fs::remove_file(&tmp_path);
+            bail!(
+                "artifact hash mismatch for {}: expected {}, got {}",
+                rel_path,
+                result.hash,
+                actual
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if result.mode & 0o111 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+        }
+        fs::rename(&tmp_path, dest)?;
+        Ok(result)
+    }
+}
+
+fn decode_response<R: DeserializeOwned>(resp: JsonRpcResponse, expected_id: u64) -> Result<R> {
+    if resp.id != RequestId::Number(expected_id) {
+        bail!(
+            "unexpected JSON-RPC response id {:?} (expected {expected_id})",
+            resp.id
+        );
+    }
+    if let Some(err) = resp.error {
+        bail!("remote error ({}): {}", err.code, err.message);
+    }
+    let val = resp
+        .result
+        .ok_or_else(|| anyhow!("JSON-RPC response missing result"))?;
+    Ok(serde_json::from_value(val)?)
+}
+
+/// Execute any workspace build command remotely (Cargo, Vite, Go, etc.):
+/// scan → diff → upload missing blobs → apply → exec.run → fetch artifacts.
+pub async fn run_remote_exec(
+    host: &HostConfig,
+    cwd: &Path,
+    req: RemoteExecRequest,
+) -> Result<RemoteBuildSummary> {
+    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let ws_root = find_workspace_root(&cwd_canon);
+    let cwd_rel = cwd_canon
+        .strip_prefix(&ws_root)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(RelPath::from_os_relative)
+        .transpose()?;
+
+    let scanned = scan_workspace(&ws_root)?;
+    let mut rpc = RpcClient::connect(host, Some(&scanned.workspace_id)).await?;
+
+    let diff = rpc
+        .workspace_diff(&WorkspaceDiffParams {
+            workspace_id: scanned.workspace_id.clone(),
+            manifest: scanned.manifest.clone(),
+        })
+        .await?;
+
+    let uploaded_blobs = diff.missing_blobs.len();
+    for hash in &diff.missing_blobs {
+        let local_path = scanned
+            .hash_to_path
+            .get(hash)
+            .with_context(|| format!("missing local file for hash {hash}"))?;
+        rpc.put_blob(*hash, local_path).await?;
+    }
+
+    let _applied = rpc
+        .workspace_apply(&WorkspaceApplyParams {
+            workspace_id: scanned.workspace_id.clone(),
+            manifest: scanned.manifest,
+            preserve_dirs: req.preserve_dirs,
+        })
+        .await?;
+
+    let color = if std::io::stderr().is_terminal() {
+        ColorMode::Always
+    } else {
+        ColorMode::Auto
+    };
+
+    let mut env = BTreeMap::new();
+    for key in ["RUSTFLAGS", "CARGO_PROFILE_RELEASE_DEBUG", "RUST_LOG"] {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(key.to_owned(), val);
+        }
+    }
+
+    let exec_result = rpc
+        .exec_run(
+            &ExecRunParams {
+                workspace_id: scanned.workspace_id.clone(),
+                program: req.program,
+                args: req.args,
+                env,
+                color,
+                cwd_rel,
+                fetch_artifacts: req.fetch_artifacts,
+                artifact_dirs: req.artifact_dirs,
+            },
+            |stream, text| match stream {
+                OutputStream::Stdout => {
+                    let _ = std::io::stdout().write_all(text.as_bytes());
+                    let _ = std::io::stdout().flush();
+                }
+                OutputStream::Stderr => {
+                    let _ = std::io::stderr().write_all(text.as_bytes());
+                    let _ = std::io::stderr().flush();
+                }
+            },
+        )
+        .await?;
+
+    let mut fetched_artifacts = Vec::new();
+    if exec_result.exit_code == 0 && req.fetch_artifacts {
+        for art in &exec_result.artifacts {
+            let dest = art.path.join_under(&ws_root);
+            rpc.download_artifact(&scanned.workspace_id, &art.path, &dest)
+                .await?;
+            fetched_artifacts.push(art.path.clone());
+        }
+    }
+
+    Ok(RemoteBuildSummary {
+        exit_code: exec_result.exit_code,
+        duration_ms: exec_result.duration_ms,
+        uploaded_blobs,
+        fetched_artifacts,
+    })
+}
+
+/// Convenience wrapper for Cargo builds using `run_remote_exec`.
+pub async fn run_remote_cargo(
+    host: &HostConfig,
+    cwd: &Path,
+    args: Vec<String>,
+    fetch_artifacts: bool,
+) -> Result<RemoteBuildSummary> {
+    run_remote_exec(
+        host,
+        cwd,
+        RemoteExecRequest {
+            program: "cargo".to_owned(),
+            args,
+            fetch_artifacts,
+            preserve_dirs: Vec::new(),
+            artifact_dirs: Vec::new(),
+        },
+    )
+    .await
+}
