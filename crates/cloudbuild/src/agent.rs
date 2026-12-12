@@ -610,12 +610,15 @@ fn install_launchd_service(exe: &Path, args: &[String]) -> Result<PathBuf> {
     let log_dir = home.join("Library").join("Logs");
     fs::create_dir_all(&log_dir)?;
 
-    let path_env = std::env::var("PATH").unwrap_or_else(|_| {
+    let mut path_env = std::env::var("PATH").unwrap_or_else(|_| {
         format!(
-            "{}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "{}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             home.display()
         )
     });
+    if !path_env.split(':').any(|p| p == "/usr/sbin") {
+        path_env.push_str(":/usr/sbin:/sbin");
+    }
 
     let mut program_args = String::new();
     program_args.push_str(&format!(
@@ -788,7 +791,7 @@ fn detect_memory_mb() -> (u64, u64) {
     }
 
     if cfg!(target_os = "macos") {
-        let total_bytes = StdCommand::new("sysctl")
+        let total_bytes = StdCommand::new("/usr/sbin/sysctl")
             .args(["-n", "hw.memsize"])
             .output()
             .ok()
@@ -801,7 +804,7 @@ fn detect_memory_mb() -> (u64, u64) {
             .unwrap_or(0);
         let total_mb = total_bytes / (1024 * 1024);
 
-        let free_mb = StdCommand::new("vm_stat")
+        let free_mb = StdCommand::new("/usr/bin/vm_stat")
             .output()
             .ok()
             .map(|o| parse_macos_vm_stat_free_mb(&String::from_utf8_lossy(&o.stdout)))
@@ -843,7 +846,7 @@ fn detect_load_avg_1m() -> f32 {
     }
 
     if cfg!(target_os = "macos")
-        && let Ok(out) = StdCommand::new("sysctl")
+        && let Ok(out) = StdCommand::new("/usr/sbin/sysctl")
             .args(["-n", "vm.loadavg"])
             .output()
     {
@@ -905,7 +908,7 @@ fn detect_gpus(os: OsKind, arch: ArchKind) -> Vec<GpuInfo> {
     if gpus.is_empty()
         && os == OsKind::Macos
         && arch == ArchKind::Aarch64
-        && let Ok(out) = StdCommand::new("sysctl")
+        && let Ok(out) = StdCommand::new("/usr/sbin/sysctl")
             .args(["-n", "machdep.cpu.brand_string"])
             .output()
         && out.status.success()
