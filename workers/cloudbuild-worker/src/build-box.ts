@@ -157,7 +157,7 @@ export class BuildBox extends DurableObject<WorkerEnv> {
 
     const port = container.getTcpPort(CONTAINER_PORT);
     let lastError: unknown;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 200; attempt++) {
       try {
         const res = await port.fetch("http://container/health", {
           signal: AbortSignal.timeout(1000),
@@ -170,9 +170,10 @@ export class BuildBox extends DurableObject<WorkerEnv> {
       } catch (err) {
         lastError = err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
-    throw new Error(`container did not become ready on port ${CONTAINER_PORT}`, {
+    console.error("container readiness failed", { imageName, instance, lastError: String(lastError) });
+    throw new Error(`container did not become ready on port ${CONTAINER_PORT}: ${String(lastError)}`, {
       cause: lastError,
     });
   }

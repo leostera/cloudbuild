@@ -27,8 +27,8 @@ COPY --from=builder /build/target/release/cloudbuild /usr/local/bin/cloudbuild
 ENV CARGO_HOME=/var/lib/cloudbuild/cargo-home \
     CLOUDBUILD_STATE_DIR=/var/lib/cloudbuild/state \
     CLOUDBUILD_LISTEN=0.0.0.0:8080 \
-    CLOUDBUILD_CLOUDFLARE=1 \
-    CLOUDBUILD_ALLOW_UNAUTHENTICATED=1
+    CLOUDBUILD_CLOUDFLARE=true \
+    CLOUDBUILD_ALLOW_UNAUTHENTICATED=true
 
 RUN mkdir -p /var/lib/cloudbuild/cargo-home /var/lib/cloudbuild/state
 
