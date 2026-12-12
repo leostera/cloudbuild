@@ -134,42 +134,9 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start a cloudbuild WebSocket + JSON-RPC (+ Bazel HTTP cache) build server.
-    Serve {
-        /// Address to listen on.
-        #[arg(long, default_value = "127.0.0.1:7420", env = "CLOUDBUILD_LISTEN")]
-        listen: SocketAddr,
-
-        /// Directory for CAS blobs and remote workspaces.
-        #[arg(long, env = "CLOUDBUILD_STATE_DIR")]
-        state_dir: Option<PathBuf>,
-
-        /// Bearer authentication token required for /ws, /cas, and /ac requests.
-        #[arg(long, env = "CLOUDBUILD_TOKEN")]
-        token: Option<String>,
-
-        /// Allow unauthenticated connections (only for loopback or trusted container networks).
-        #[arg(long, env = "CLOUDBUILD_ALLOW_UNAUTHENTICATED")]
-        allow_unauthenticated: bool,
-
-        /// Run builds inside the specified Docker image instead of natively on this host.
-        #[arg(long, env = "CLOUDBUILD_DOCKER_IMAGE")]
-        docker: Option<String>,
-
-        /// Advertise runner kind as `cloudflare` (set inside Cloudflare Containers).
-        #[arg(long, env = "CLOUDBUILD_CLOUDFLARE")]
-        cloudflare: bool,
-    },
-
-    /// Manage remote build hosts (`ls`, `add`, `rm`, `default`). Defaults to `ls`.
-    #[command(alias = "hosts")]
-    Host {
-        #[command(subcommand)]
-        action: Option<HostAction>,
-    },
-
-    /// Check connectivity and inspect remote host capabilities.
-    Ping,
+    /// Real-time Build Mesh dashboard TUI (streams nodes, LAN latency, cache waterfall, jobs, and live events).
+    #[command(alias = "top")]
+    Dash,
 
     /// List or inspect registered machines in the CloudBuild Mesh Hub.
     Nodes {
@@ -181,83 +148,28 @@ enum Commands {
         action: Option<NodesAction>,
     },
 
-    /// Install & start the persistent CloudBuild daemon (`launchd` / `systemd` / Task Scheduler).
-    /// By default runs both the mesh agent and the local REAPI v2.2 RBE gateway (`127.0.0.1:8980`).
-    Install {
-        /// Node id advertised to the mesh hub (defaults to sanitized hostname).
-        #[arg(long)]
-        name: Option<String>,
-
-        /// Declared capability tags (repeatable or comma-separated, e.g. `--tag ios-signing,xcode`).
-        #[arg(long = "tag", value_delimiter = ',')]
-        tags: Vec<String>,
-
-        /// Directory for CAS blobs and remote workspaces on this machine.
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-
-        /// Optional Docker image to isolate builds inside.
-        #[arg(long)]
-        docker: Option<String>,
-
-        /// Maximum concurrent build jobs accepted by this machine.
-        #[arg(long, default_value_t = 4)]
-        max_concurrency: u32,
-
-        /// Local gRPC address for the REAPI v2.2 RBE gateway (default `127.0.0.1:8980`).
-        #[arg(long = "rbe-listen", default_value = DEFAULT_RBE_LISTEN)]
-        rbe_listen: SocketAddr,
-
-        /// Disable the automatic local REAPI v2.2 RBE gateway listener.
-        #[arg(long = "no-rbe")]
-        no_rbe: bool,
-
-        /// Client-only mode: run only the local RBE gateway without joining this machine as a mesh worker.
-        #[arg(long = "no-agent")]
-        no_agent: bool,
-
-        /// Automatically add `build:cloud --remote_executor=...` to ~/.bazelrc without prompting.
-        #[arg(long = "configure-bazelrc")]
-        configure_bazelrc: bool,
-
-        /// Serve verified `/cas` & `/ac` blobs to mesh peers and advertise the `storage` role.
-        #[arg(long = "serve-cache")]
-        serve_cache: bool,
-
-        /// Local disk CAS/AC LRU quota in GiB (default `20`; e.g. `250` on a storage node).
-        #[arg(long = "cache-max-gb")]
-        cache_max_gb: Option<u64>,
-
-        /// Directory for local disk CAS/AC blobs (default `~/.cloudbuild/cas`).
-        #[arg(long = "cache-dir")]
-        cache_dir: Option<PathBuf>,
-
-        /// Enable mesh relay mode: forward `/ws`, `/mesh/*`, `/cas/*`, `/ac/*` upstream using this node's network/auth.
-        #[arg(long)]
-        relay: bool,
-
-        /// Listen address for `[storage]` / `[relay]` HTTP+WS server (default `0.0.0.0:9876`).
-        #[arg(long = "relay-listen", default_value = DEFAULT_RELAY_LISTEN)]
-        relay_listen: SocketAddr,
-
-        /// Advertised LAN/Tailscale URL sent to MeshHub (e.g. `http://192.168.1.50:9876`).
-        #[arg(long = "advertise-url")]
-        advertise_url: Option<String>,
-
-        /// Optional bearer token required from downstream LAN peers connecting to this relay/storage server.
-        #[arg(long = "relay-token")]
-        relay_token: Option<String>,
-    },
-
-    /// Stop and remove the installed CloudBuild background service on this machine.
-    Uninstall,
-
     /// Show this machine's CloudBuild daemon status, mesh node info, RBE gateway, and tags.
     Status,
 
-    /// Real-time Build Mesh dashboard TUI (streams nodes, LAN latency, cache waterfall, jobs, and live events).
-    #[command(alias = "top")]
-    Dash,
+    /// Manage the local CloudBuild daemon (`install`, `uninstall`, `run`, `status`).
+    #[command(alias = "agent")]
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+
+    /// View or edit configuration (`ls`, `get`, `set`, `unset`, `path`). Defaults to `ls`.
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
+
+    /// Manage remote build hosts (`ls`, `add`, `rm`, `default`). Defaults to `ls`.
+    #[command(alias = "hosts")]
+    Host {
+        #[command(subcommand)]
+        action: Option<HostAction>,
+    },
 
     /// Manage tiered cache targets (`status`, `add`, `rm`, `prune`).
     Cache {
@@ -265,32 +177,7 @@ enum Commands {
         action: CacheAction,
     },
 
-    /// Run a foreground caching mesh relay / peer storage server (`cloudbuild relay run`).
-    Relay {
-        #[command(subcommand)]
-        action: RelayAction,
-    },
-
-    /// Manage capability tags advertised by this machine (e.g. `cloudbuild tags add ios-signing xcode`).
-    Tags {
-        #[command(subcommand)]
-        action: TagsAction,
-    },
-
-    /// Run or manage the local CloudBuild daemon directly (`cloudbuild daemon run` for foreground mode).
-    #[command(alias = "agent")]
-    Daemon {
-        #[command(subcommand)]
-        action: DaemonAction,
-    },
-
-    /// Manage transparent PATH shims (~/.cloudbuild/shims/{cargo,bun,vite}).
-    Shim {
-        #[command(subcommand)]
-        action: ShimAction,
-    },
-
-    /// Run any tool/build command remotely (e.g. `cloudbuild exec --artifact-dir dist -- bun run build`).
+    /// Run any command remotely (e.g. `cloudbuild -- cargo test` or `cloudbuild exec --artifact-dir dist -- bun run build`).
     Exec {
         /// Directories preserved on the remote host across syncs (e.g. `node_modules`).
         #[arg(long = "preserve-dir")]
@@ -305,19 +192,94 @@ enum Commands {
         command: Vec<String>,
     },
 
-    /// Start a foreground REAPI v2.2 gRPC Remote Build Execution gateway for Bazel / Buck2 / Reclient.
-    Rbe {
-        /// Address to listen on for gRPC/HTTP2 traffic (e.g. `127.0.0.1:8980`).
-        #[arg(long, default_value = "127.0.0.1:8980", env = "CLOUDBUILD_RBE_LISTEN")]
-        listen: SocketAddr,
+    /// Manage transparent PATH shims (~/.cloudbuild/shims/{cargo,bun,vite,vp}).
+    Shim {
+        #[command(subcommand)]
+        action: ShimAction,
     },
 
-    /// Forward a Cargo command (build, check, clippy, test, ...) to the remote host.
-    /// Also invoked automatically via `cargo cloud <cmd>` or `cargo-cloud <cmd>`.
-    Cargo {
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+    /// Start a standalone build server (used inside containers; hidden from main help).
+    #[command(hide = true)]
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7420", env = "CLOUDBUILD_LISTEN")]
+        listen: SocketAddr,
+        #[arg(long, env = "CLOUDBUILD_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        #[arg(long, env = "CLOUDBUILD_TOKEN")]
+        token: Option<String>,
+        #[arg(long, env = "CLOUDBUILD_ALLOW_UNAUTHENTICATED")]
+        allow_unauthenticated: bool,
+        #[arg(long, env = "CLOUDBUILD_DOCKER_IMAGE")]
+        docker: Option<String>,
+        #[arg(long, env = "CLOUDBUILD_CLOUDFLARE")]
+        cloudflare: bool,
     },
+
+    /// Shorthand for `cloudbuild daemon install`.
+    #[command(hide = true)]
+    Install {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long = "tag", value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        docker: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        max_concurrency: u32,
+        #[arg(long = "rbe-listen", default_value = DEFAULT_RBE_LISTEN)]
+        rbe_listen: SocketAddr,
+        #[arg(long = "no-rbe")]
+        no_rbe: bool,
+        #[arg(long = "no-agent")]
+        no_agent: bool,
+        #[arg(long = "configure-bazelrc")]
+        configure_bazelrc: bool,
+        #[arg(long = "serve-cache")]
+        serve_cache: bool,
+        #[arg(long = "cache-max-gb")]
+        cache_max_gb: Option<u64>,
+        #[arg(long = "cache-dir")]
+        cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        relay: bool,
+        #[arg(long = "relay-listen", default_value = DEFAULT_RELAY_LISTEN)]
+        relay_listen: SocketAddr,
+        #[arg(long = "advertise-url")]
+        advertise_url: Option<String>,
+        #[arg(long = "relay-token")]
+        relay_token: Option<String>,
+    },
+
+    /// Shorthand for `cloudbuild daemon uninstall`.
+    #[command(hide = true)]
+    Uninstall,
+
+    /// Check connectivity and inspect remote host capabilities.
+    #[command(hide = true)]
+    Ping,
+
+    /// Manage capability tags (prefer `cloudbuild config set daemon.tags ...`).
+    #[command(hide = true)]
+    Tags {
+        #[command(subcommand)]
+        action: TagsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// List all configuration keys and current values (default).
+    Ls,
+    /// Print the value of a single configuration key (e.g. `rbe.enabled`, `storage.max_gb`).
+    Get { key: String },
+    /// Set a configuration key to a new value (e.g. `cloudbuild config set rbe.enabled true`).
+    Set { key: String, value: String },
+    /// Reset a configuration key back to its default.
+    Unset { key: String },
+    /// Print the config file path (`~/.config/cloudbuild/config.toml`).
+    Path,
 }
 
 #[derive(Debug, Subcommand)]
@@ -347,34 +309,6 @@ enum CacheAction {
     Rm { name: String },
     /// Enforce local disk CAS/AC LRU quota immediately and report reclaimed bytes.
     Prune,
-}
-
-#[derive(Debug, Subcommand)]
-enum RelayAction {
-    /// Start a foreground peer storage & caching mesh relay server.
-    Run {
-        /// Listen address for HTTP + WebSocket relay/storage traffic (default `0.0.0.0:9876`).
-        #[arg(long, default_value = DEFAULT_RELAY_LISTEN, env = "CLOUDBUILD_RELAY_LISTEN")]
-        listen: SocketAddr,
-        /// Enable local verified disk CAS/AC storage & read/write-through caching.
-        #[arg(long = "serve-cache")]
-        serve_cache: bool,
-        /// Disk CAS/AC LRU quota in GiB (default `20`).
-        #[arg(long = "cache-max-gb", default_value_t = DEFAULT_LOCAL_CACHE_GB)]
-        cache_max_gb: u64,
-        /// Disk CAS/AC directory (default `~/.cloudbuild/cas`).
-        #[arg(long = "cache-dir")]
-        cache_dir: Option<PathBuf>,
-        /// Storage-only mode (do not proxy misses or `/ws` upstream).
-        #[arg(long = "no-upstream")]
-        no_upstream: bool,
-        /// Optional bearer token required from downstream LAN peers.
-        #[arg(long)]
-        token: Option<String>,
-        /// Max relay hops allowed before returning HTTP 508 Loop Detected.
-        #[arg(long = "max-hops", default_value_t = 4)]
-        max_hops: u8,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -640,18 +574,8 @@ async fn run() -> Result<i32> {
                 handle_node_info(cli.host.as_deref(), &node_id, cli.fresh, json).await
             }
         },
-        Commands::Rbe { listen } => {
-            let cwd = std::env::current_dir()?;
-            let cfg = Config::load()?;
-            let proj = load_project_cloud_config(&cwd);
-            let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
-            run_rbe_gateway(RbeServeOptions {
-                listen,
-                host,
-                default_constraints: constraints,
-            })
-            .await?;
-            Ok(0)
+        Commands::Config { action } => {
+            handle_config_action(action.unwrap_or(ConfigAction::Ls), json)
         }
         Commands::Install {
             name,
@@ -711,7 +635,6 @@ async fn run() -> Result<i32> {
         Commands::Cache { action } => {
             handle_cache_action(cli.host.as_deref(), action, cli.fresh, json).await
         }
-        Commands::Relay { action } => handle_relay_action(cli.host.as_deref(), action).await,
         Commands::Tags { action } => handle_tags_action(action, json),
         Commands::Daemon { action } => {
             handle_daemon_action(cli.host.as_deref(), action, json).await
@@ -722,13 +645,58 @@ async fn run() -> Result<i32> {
             artifact_dirs,
             command,
         } => {
+            let (program, rest) = command
+                .split_first()
+                .context("missing program name for `exec`")?;
+
+            // `cloudbuild -- cargo ...` (and `cargo cloud ...`) automatically gets smart
+            // target/ caching, `--local`, and `--fetch` artifact retrieval when no manual
+            // preserve/artifact overrides were passed.
+            if program == "cargo" && preserve_dirs.is_empty() && artifact_dirs.is_empty() {
+                let cargo_args: Vec<String> = rest.to_vec();
+                if cli.local {
+                    return run_local_cargo(&cargo_args);
+                }
+                let cwd = std::env::current_dir()?;
+                let cfg = Config::load()?;
+                let proj = load_project_cloud_config(&cwd);
+                let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
+                let fetch = cli.fetch
+                    || matches!(
+                        classify_cargo_args(&cargo_args),
+                        RouteDecision::Remote {
+                            fetch_artifacts: true,
+                            ..
+                        }
+                    );
+                let summary = run_remote_cargo_with_options(
+                    &host,
+                    &cwd,
+                    cargo_args,
+                    fetch,
+                    constraints,
+                    json,
+                )
+                .await?;
+                if json {
+                    #[derive(Serialize)]
+                    struct ExecJson<'a> {
+                        ok: bool,
+                        #[serde(flatten)]
+                        summary: &'a crate::client::RemoteBuildSummary,
+                    }
+                    print_json(&ExecJson {
+                        ok: summary.exit_code == 0,
+                        summary: &summary,
+                    })?;
+                }
+                return Ok(summary.exit_code);
+            }
+
             let cwd = std::env::current_dir()?;
             let cfg = Config::load()?;
             let proj = load_project_cloud_config(&cwd);
             let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
-            let (program, args) = command
-                .split_first()
-                .context("missing program name for `exec`")?;
             let preserve_dirs: Vec<RelPath> = preserve_dirs
                 .iter()
                 .map(RelPath::parse)
@@ -743,7 +711,7 @@ async fn run() -> Result<i32> {
                 &cwd,
                 RemoteExecRequest {
                     program: program.clone(),
-                    args: args.to_vec(),
+                    args: rest.to_vec(),
                     fetch_artifacts,
                     preserve_dirs,
                     artifact_dirs,
@@ -760,38 +728,6 @@ async fn run() -> Result<i32> {
                     summary: &'a crate::client::RemoteBuildSummary,
                 }
                 print_json(&ExecJson {
-                    ok: summary.exit_code == 0,
-                    summary: &summary,
-                })?;
-            }
-            Ok(summary.exit_code)
-        }
-        Commands::Cargo { args } => {
-            if cli.local {
-                return run_local_cargo(&args);
-            }
-            let cwd = std::env::current_dir()?;
-            let cfg = Config::load()?;
-            let proj = load_project_cloud_config(&cwd);
-            let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
-            let fetch = cli.fetch
-                || matches!(
-                    classify_cargo_args(&args),
-                    RouteDecision::Remote {
-                        fetch_artifacts: true,
-                        ..
-                    }
-                );
-            let summary =
-                run_remote_cargo_with_options(&host, &cwd, args, fetch, constraints, json).await?;
-            if json {
-                #[derive(Serialize)]
-                struct CargoJson<'a> {
-                    ok: bool,
-                    #[serde(flatten)]
-                    summary: &'a crate::client::RemoteBuildSummary,
-                }
-                print_json(&CargoJson {
                     ok: summary.exit_code == 0,
                     summary: &summary,
                 })?;
@@ -2013,61 +1949,644 @@ async fn handle_cache_action(
     }
 }
 
-async fn handle_relay_action(host_flag: Option<&str>, action: RelayAction) -> Result<i32> {
-    match action {
-        RelayAction::Run {
-            listen,
-            serve_cache,
-            cache_max_gb,
-            cache_dir,
-            no_upstream,
-            token,
-            max_hops,
-        } => {
-            let cwd = std::env::current_dir()?;
-            let cfg = Config::load()?;
-            let proj = load_project_cloud_config(&cwd);
-            let node_id = cfg
-                .agent
+fn parse_bool_value(v: &str) -> Result<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => anyhow::bail!("expected boolean (true|false), got `{v}`"),
+    }
+}
+
+fn config_list_entries(cfg: &Config) -> Vec<(&'static str, String)> {
+    let agent = cfg.agent.clone().unwrap_or_default();
+    let rbe = cfg.rbe.clone().unwrap_or_default();
+    let storage = cfg.storage.clone().unwrap_or_default();
+    let relay = cfg.relay.clone().unwrap_or_default();
+    let cache = cfg.cache.clone().unwrap_or_default();
+
+    let tags = agent
+        .tags
+        .iter()
+        .map(|t| t.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let write_policy = match cache.write_policy {
+        crate::config::CacheWritePolicyConfig::All => "all",
+        crate::config::CacheWritePolicyConfig::PrimaryPlusAsync => "primary_plus_async",
+        crate::config::CacheWritePolicyConfig::LocalOnly => "local_only",
+    };
+
+    vec![
+        (
+            "default_host",
+            cfg.default_host
                 .as_ref()
-                .and_then(|a| a.name.clone())
-                .unwrap_or_else(|| NodeId::from_hostname(&detect_hostname()));
-
-            let storage = if serve_cache {
-                let dir = cache_dir.unwrap_or_else(|| {
-                    cfg.storage
-                        .as_ref()
-                        .map(|s| s.resolved_dir())
-                        .unwrap_or_else(crate::config::default_cas_dir)
-                });
-                Some(Arc::new(DiskCasStore::open(
-                    dir,
-                    cache_max_gb.saturating_mul(1024 * 1024 * 1024),
-                )?))
+                .map(|h| h.as_str().to_owned())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        ("daemon.enabled", agent.enabled.to_string()),
+        (
+            "daemon.name",
+            agent
+                .name
+                .as_ref()
+                .map(|n| n.as_str().to_owned())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "daemon.host",
+            agent
+                .host
+                .as_ref()
+                .map(|h| h.as_str().to_owned())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "daemon.tags",
+            if tags.is_empty() {
+                "-".to_owned()
             } else {
-                None
-            };
-
-            let upstream = if no_upstream {
-                None
+                tags
+            },
+        ),
+        (
+            "daemon.max_concurrency",
+            agent.max_concurrency.unwrap_or(4).to_string(),
+        ),
+        (
+            "daemon.docker",
+            agent.docker.unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "daemon.state_dir",
+            agent
+                .state_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        ("rbe.enabled", rbe.enabled.to_string()),
+        ("rbe.listen", rbe.listen),
+        ("storage.enabled", storage.enabled.to_string()),
+        ("storage.max_gb", storage.max_gb.to_string()),
+        ("storage.listen", storage.listen),
+        (
+            "storage.dir",
+            storage
+                .dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| crate::config::default_cas_dir().display().to_string()),
+        ),
+        (
+            "storage.advertise_url",
+            storage.advertise_url.unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "storage.token",
+            if storage.token.is_some() {
+                "(set)".to_owned()
             } else {
-                let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
-                Some(host)
-            };
+                "-".to_owned()
+            },
+        ),
+        ("relay.enabled", relay.enabled.to_string()),
+        ("relay.listen", relay.listen),
+        (
+            "relay.advertise_url",
+            relay.advertise_url.unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "relay.upstream",
+            relay
+                .upstream
+                .as_ref()
+                .map(|h| h.as_str().to_owned())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "relay.token",
+            if relay.token.is_some() {
+                "(set)".to_owned()
+            } else {
+                "-".to_owned()
+            },
+        ),
+        ("relay.max_hops", relay.max_hops.to_string()),
+        ("relay.caching", relay.caching.to_string()),
+        ("cache.auto_discover", cache.auto_discover.to_string()),
+        ("cache.local_disk", cache.local_disk.to_string()),
+        ("cache.local_max_gb", cache.local_max_gb.to_string()),
+        ("cache.write_policy", write_policy.to_owned()),
+    ]
+}
 
-            serve_relay_forever(RelayServerConfig {
-                node_id,
-                listen,
-                storage,
-                upstream,
-                compute_state: None,
-                active_jobs: None,
-                heartbeat_wake: None,
-                inbound_token: token,
-                max_hops,
-                caching: serve_cache,
-            })
-            .await?;
+fn config_get_key(cfg: &Config, key: &str) -> Result<Option<String>> {
+    let agent = cfg.agent.as_ref();
+    let rbe = cfg.rbe.as_ref();
+    let storage = cfg.storage.as_ref();
+    let relay = cfg.relay.as_ref();
+    let cache = cfg.cache.as_ref();
+
+    let val = match key {
+        "default_host" => cfg.default_host.as_ref().map(|h| h.as_str().to_owned()),
+        "daemon.enabled" | "agent.enabled" => {
+            Some(agent.map(|a| a.enabled).unwrap_or(true).to_string())
+        }
+        "daemon.name" | "agent.name" => agent
+            .and_then(|a| a.name.as_ref())
+            .map(|n| n.as_str().to_owned()),
+        "daemon.host" | "agent.host" => agent
+            .and_then(|a| a.host.as_ref())
+            .map(|h| h.as_str().to_owned()),
+        "daemon.tags" | "agent.tags" => Some(
+            agent
+                .map(|a| {
+                    a.tags
+                        .iter()
+                        .map(|t| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default(),
+        ),
+        "daemon.max_concurrency" | "agent.max_concurrency" => Some(
+            agent
+                .and_then(|a| a.max_concurrency)
+                .unwrap_or(4)
+                .to_string(),
+        ),
+        "daemon.docker" | "agent.docker" => agent.and_then(|a| a.docker.clone()),
+        "daemon.state_dir" | "agent.state_dir" => agent
+            .and_then(|a| a.state_dir.as_ref())
+            .map(|p| p.display().to_string()),
+        "rbe.enabled" => Some(rbe.map(|r| r.enabled).unwrap_or(true).to_string()),
+        "rbe.listen" => Some(
+            rbe.map(|r| r.listen.clone())
+                .unwrap_or_else(|| DEFAULT_RBE_LISTEN.to_owned()),
+        ),
+        "storage.enabled" => Some(storage.map(|s| s.enabled).unwrap_or(false).to_string()),
+        "storage.max_gb" => Some(
+            storage
+                .map(|s| s.max_gb)
+                .unwrap_or(DEFAULT_LOCAL_CACHE_GB)
+                .to_string(),
+        ),
+        "storage.listen" => Some(
+            storage
+                .map(|s| s.listen.clone())
+                .unwrap_or_else(|| DEFAULT_RELAY_LISTEN.to_owned()),
+        ),
+        "storage.dir" => Some(
+            storage
+                .map(|s| s.resolved_dir())
+                .unwrap_or_else(crate::config::default_cas_dir)
+                .display()
+                .to_string(),
+        ),
+        "storage.advertise_url" => storage.and_then(|s| s.advertise_url.clone()),
+        "storage.token" => storage.and_then(|s| s.token.clone()),
+        "relay.enabled" => Some(relay.map(|r| r.enabled).unwrap_or(false).to_string()),
+        "relay.listen" => Some(
+            relay
+                .map(|r| r.listen.clone())
+                .unwrap_or_else(|| DEFAULT_RELAY_LISTEN.to_owned()),
+        ),
+        "relay.advertise_url" => relay.and_then(|r| r.advertise_url.clone()),
+        "relay.upstream" => relay
+            .and_then(|r| r.upstream.as_ref())
+            .map(|h| h.as_str().to_owned()),
+        "relay.token" => relay.and_then(|r| r.token.clone()),
+        "relay.max_hops" => Some(relay.map(|r| r.max_hops).unwrap_or(4).to_string()),
+        "relay.caching" => Some(relay.map(|r| r.caching).unwrap_or(true).to_string()),
+        "cache.auto_discover" => Some(cache.map(|c| c.auto_discover).unwrap_or(true).to_string()),
+        "cache.local_disk" => Some(cache.map(|c| c.local_disk).unwrap_or(true).to_string()),
+        "cache.local_max_gb" => Some(
+            cache
+                .map(|c| c.local_max_gb)
+                .unwrap_or(DEFAULT_LOCAL_CACHE_GB)
+                .to_string(),
+        ),
+        "cache.write_policy" => Some(
+            match cache.map(|c| c.write_policy).unwrap_or_default() {
+                crate::config::CacheWritePolicyConfig::All => "all",
+                crate::config::CacheWritePolicyConfig::PrimaryPlusAsync => "primary_plus_async",
+                crate::config::CacheWritePolicyConfig::LocalOnly => "local_only",
+            }
+            .to_owned(),
+        ),
+        _ => anyhow::bail!("unknown config key `{key}` (run `cloudbuild config ls` to list keys)"),
+    };
+    Ok(val)
+}
+
+fn config_set_key(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
+    match key {
+        "default_host" => {
+            cfg.default_host = Some(HostName::parse(value)?);
+        }
+        "daemon.enabled" | "agent.enabled" => {
+            cfg.agent.get_or_insert_with(AgentConfig::default).enabled = parse_bool_value(value)?;
+        }
+        "daemon.name" | "agent.name" => {
+            cfg.agent.get_or_insert_with(AgentConfig::default).name = Some(NodeId::parse(value)?);
+        }
+        "daemon.host" | "agent.host" => {
+            cfg.agent.get_or_insert_with(AgentConfig::default).host = Some(HostName::parse(value)?);
+        }
+        "daemon.tags" | "agent.tags" => {
+            let mut set = std::collections::BTreeSet::new();
+            for raw in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                set.insert(CapabilityTag::parse(raw)?);
+            }
+            cfg.agent.get_or_insert_with(AgentConfig::default).tags = set;
+        }
+        "daemon.max_concurrency" | "agent.max_concurrency" => {
+            let n: u32 = value
+                .parse()
+                .with_context(|| format!("expected positive integer, got `{value}`"))?;
+            anyhow::ensure!(n >= 1, "max_concurrency must be >= 1");
+            cfg.agent
+                .get_or_insert_with(AgentConfig::default)
+                .max_concurrency = Some(n);
+        }
+        "daemon.docker" | "agent.docker" => {
+            cfg.agent.get_or_insert_with(AgentConfig::default).docker = Some(value.to_owned());
+        }
+        "daemon.state_dir" | "agent.state_dir" => {
+            cfg.agent.get_or_insert_with(AgentConfig::default).state_dir =
+                Some(PathBuf::from(value));
+        }
+        "rbe.enabled" => {
+            cfg.rbe.get_or_insert_with(RbeConfig::default).enabled = parse_bool_value(value)?;
+        }
+        "rbe.listen" => {
+            let _: SocketAddr = value
+                .parse()
+                .with_context(|| format!("expected host:port socket address, got `{value}`"))?;
+            cfg.rbe.get_or_insert_with(RbeConfig::default).listen = value.to_owned();
+        }
+        "storage.enabled" => {
+            cfg.storage
+                .get_or_insert_with(crate::config::StorageConfig::default)
+                .enabled = parse_bool_value(value)?;
+        }
+        "storage.max_gb" => {
+            let gb: u64 = value
+                .parse()
+                .with_context(|| format!("expected integer GiB, got `{value}`"))?;
+            cfg.storage
+                .get_or_insert_with(crate::config::StorageConfig::default)
+                .max_gb = gb;
+        }
+        "storage.listen" => {
+            let _: SocketAddr = value
+                .parse()
+                .with_context(|| format!("expected host:port socket address, got `{value}`"))?;
+            cfg.storage
+                .get_or_insert_with(crate::config::StorageConfig::default)
+                .listen = value.to_owned();
+        }
+        "storage.dir" => {
+            cfg.storage
+                .get_or_insert_with(crate::config::StorageConfig::default)
+                .dir = Some(PathBuf::from(value));
+        }
+        "storage.advertise_url" => {
+            cfg.storage
+                .get_or_insert_with(crate::config::StorageConfig::default)
+                .advertise_url = Some(value.to_owned());
+        }
+        "storage.token" => {
+            cfg.storage
+                .get_or_insert_with(crate::config::StorageConfig::default)
+                .token = Some(value.to_owned());
+        }
+        "relay.enabled" => {
+            cfg.relay
+                .get_or_insert_with(crate::config::RelayConfig::default)
+                .enabled = parse_bool_value(value)?;
+        }
+        "relay.listen" => {
+            let _: SocketAddr = value
+                .parse()
+                .with_context(|| format!("expected host:port socket address, got `{value}`"))?;
+            cfg.relay
+                .get_or_insert_with(crate::config::RelayConfig::default)
+                .listen = value.to_owned();
+        }
+        "relay.advertise_url" => {
+            cfg.relay
+                .get_or_insert_with(crate::config::RelayConfig::default)
+                .advertise_url = Some(value.to_owned());
+        }
+        "relay.upstream" => {
+            cfg.relay
+                .get_or_insert_with(crate::config::RelayConfig::default)
+                .upstream = Some(HostName::parse(value)?);
+        }
+        "relay.token" => {
+            cfg.relay
+                .get_or_insert_with(crate::config::RelayConfig::default)
+                .token = Some(value.to_owned());
+        }
+        "relay.max_hops" => {
+            let hops: u8 = value
+                .parse()
+                .with_context(|| format!("expected u8 hop count, got `{value}`"))?;
+            anyhow::ensure!(hops >= 1, "max_hops must be >= 1");
+            cfg.relay
+                .get_or_insert_with(crate::config::RelayConfig::default)
+                .max_hops = hops;
+        }
+        "relay.caching" => {
+            cfg.relay
+                .get_or_insert_with(crate::config::RelayConfig::default)
+                .caching = parse_bool_value(value)?;
+        }
+        "cache.auto_discover" => {
+            cfg.cache
+                .get_or_insert_with(CacheConfig::default)
+                .auto_discover = parse_bool_value(value)?;
+        }
+        "cache.local_disk" => {
+            cfg.cache
+                .get_or_insert_with(CacheConfig::default)
+                .local_disk = parse_bool_value(value)?;
+        }
+        "cache.local_max_gb" => {
+            let gb: u64 = value
+                .parse()
+                .with_context(|| format!("expected integer GiB, got `{value}`"))?;
+            cfg.cache
+                .get_or_insert_with(CacheConfig::default)
+                .local_max_gb = gb;
+        }
+        "cache.write_policy" => {
+            let wp = match value.trim().to_ascii_lowercase().as_str() {
+                "all" => crate::config::CacheWritePolicyConfig::All,
+                "primary_plus_async" | "primary-plus-async" => {
+                    crate::config::CacheWritePolicyConfig::PrimaryPlusAsync
+                }
+                "local_only" | "local-only" => crate::config::CacheWritePolicyConfig::LocalOnly,
+                _ => anyhow::bail!(
+                    "expected `all`, `primary_plus_async`, or `local_only`, got `{value}`"
+                ),
+            };
+            cfg.cache
+                .get_or_insert_with(CacheConfig::default)
+                .write_policy = wp;
+        }
+        _ => anyhow::bail!("unknown config key `{key}` (run `cloudbuild config ls` to list keys)"),
+    }
+    Ok(())
+}
+
+fn config_unset_key(cfg: &mut Config, key: &str) -> Result<()> {
+    match key {
+        "default_host" => cfg.default_host = None,
+        "daemon.enabled" | "agent.enabled" => {
+            cfg.agent.get_or_insert_with(AgentConfig::default).enabled = true;
+        }
+        "daemon.name" | "agent.name" => {
+            if let Some(a) = &mut cfg.agent {
+                a.name = None;
+            }
+        }
+        "daemon.host" | "agent.host" => {
+            if let Some(a) = &mut cfg.agent {
+                a.host = None;
+            }
+        }
+        "daemon.tags" | "agent.tags" => {
+            if let Some(a) = &mut cfg.agent {
+                a.tags.clear();
+            }
+        }
+        "daemon.max_concurrency" | "agent.max_concurrency" => {
+            if let Some(a) = &mut cfg.agent {
+                a.max_concurrency = None;
+            }
+        }
+        "daemon.docker" | "agent.docker" => {
+            if let Some(a) = &mut cfg.agent {
+                a.docker = None;
+            }
+        }
+        "daemon.state_dir" | "agent.state_dir" => {
+            if let Some(a) = &mut cfg.agent {
+                a.state_dir = None;
+            }
+        }
+        "rbe.enabled" => {
+            cfg.rbe.get_or_insert_with(RbeConfig::default).enabled = true;
+        }
+        "rbe.listen" => {
+            cfg.rbe.get_or_insert_with(RbeConfig::default).listen = DEFAULT_RBE_LISTEN.to_owned();
+        }
+        "storage.enabled" => {
+            if let Some(s) = &mut cfg.storage {
+                s.enabled = false;
+            }
+        }
+        "storage.max_gb" => {
+            if let Some(s) = &mut cfg.storage {
+                s.max_gb = DEFAULT_LOCAL_CACHE_GB;
+            }
+        }
+        "storage.listen" => {
+            if let Some(s) = &mut cfg.storage {
+                s.listen = DEFAULT_RELAY_LISTEN.to_owned();
+            }
+        }
+        "storage.dir" => {
+            if let Some(s) = &mut cfg.storage {
+                s.dir = None;
+            }
+        }
+        "storage.advertise_url" => {
+            if let Some(s) = &mut cfg.storage {
+                s.advertise_url = None;
+            }
+        }
+        "storage.token" => {
+            if let Some(s) = &mut cfg.storage {
+                s.token = None;
+            }
+        }
+        "relay.enabled" => {
+            if let Some(r) = &mut cfg.relay {
+                r.enabled = false;
+            }
+        }
+        "relay.listen" => {
+            if let Some(r) = &mut cfg.relay {
+                r.listen = DEFAULT_RELAY_LISTEN.to_owned();
+            }
+        }
+        "relay.advertise_url" => {
+            if let Some(r) = &mut cfg.relay {
+                r.advertise_url = None;
+            }
+        }
+        "relay.upstream" => {
+            if let Some(r) = &mut cfg.relay {
+                r.upstream = None;
+            }
+        }
+        "relay.token" => {
+            if let Some(r) = &mut cfg.relay {
+                r.token = None;
+            }
+        }
+        "relay.max_hops" => {
+            if let Some(r) = &mut cfg.relay {
+                r.max_hops = 4;
+            }
+        }
+        "relay.caching" => {
+            if let Some(r) = &mut cfg.relay {
+                r.caching = true;
+            }
+        }
+        "cache.auto_discover" => {
+            if let Some(c) = &mut cfg.cache {
+                c.auto_discover = true;
+            }
+        }
+        "cache.local_disk" => {
+            if let Some(c) = &mut cfg.cache {
+                c.local_disk = true;
+            }
+        }
+        "cache.local_max_gb" => {
+            if let Some(c) = &mut cfg.cache {
+                c.local_max_gb = DEFAULT_LOCAL_CACHE_GB;
+            }
+        }
+        "cache.write_policy" => {
+            if let Some(c) = &mut cfg.cache {
+                c.write_policy = crate::config::CacheWritePolicyConfig::PrimaryPlusAsync;
+            }
+        }
+        _ => anyhow::bail!("unknown config key `{key}` (run `cloudbuild config ls` to list keys)"),
+    }
+    Ok(())
+}
+
+fn handle_config_action(action: ConfigAction, json: bool) -> Result<i32> {
+    let term = Term::stdout();
+    match action {
+        ConfigAction::Path => {
+            let path = crate::config::config_path()?;
+            if json {
+                #[derive(Serialize)]
+                struct PathOut {
+                    ok: bool,
+                    path: String,
+                }
+                print_json(&PathOut {
+                    ok: true,
+                    path: path.display().to_string(),
+                })?;
+            } else {
+                println!("{}", path.display());
+            }
+            Ok(0)
+        }
+        ConfigAction::Ls => {
+            let cfg = Config::load()?;
+            let entries = config_list_entries(&cfg);
+            let cfg_path = crate::config::config_path()?;
+            if json {
+                let map: std::collections::BTreeMap<&str, String> = entries.into_iter().collect();
+                #[derive(Serialize)]
+                struct LsOut<'a> {
+                    ok: bool,
+                    path: String,
+                    config: std::collections::BTreeMap<&'a str, String>,
+                }
+                print_json(&LsOut {
+                    ok: true,
+                    path: cfg_path.display().to_string(),
+                    config: map,
+                })?;
+            } else {
+                let rows: Vec<Vec<String>> = entries
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let styled_v = if v == "-" { term.dim(&v) } else { v };
+                        vec![term.cyan(k), styled_v]
+                    })
+                    .collect();
+                term.table(&["KEY", "VALUE"], &rows);
+                println!();
+                println!("{}", term.dim(&format!("file: {}", cfg_path.display())));
+            }
+            Ok(0)
+        }
+        ConfigAction::Get { key } => {
+            let cfg = Config::load()?;
+            let value = config_get_key(&cfg, &key)?;
+            if json {
+                #[derive(Serialize)]
+                struct GetOut {
+                    ok: bool,
+                    key: String,
+                    value: Option<String>,
+                }
+                print_json(&GetOut {
+                    ok: true,
+                    key,
+                    value,
+                })?;
+            } else if let Some(v) = value {
+                println!("{v}");
+            }
+            Ok(0)
+        }
+        ConfigAction::Set { key, value } => {
+            let mut cfg = Config::load()?;
+            config_set_key(&mut cfg, &key, &value)?;
+            cfg.save()?;
+            let path = crate::config::config_path()?;
+            if json {
+                #[derive(Serialize)]
+                struct SetOut {
+                    ok: bool,
+                    key: String,
+                    value: String,
+                    path: String,
+                }
+                print_json(&SetOut {
+                    ok: true,
+                    key,
+                    value,
+                    path: path.display().to_string(),
+                })?;
+            } else {
+                term.check_line(&format!("Set {} = {}", term.bold(&key), value));
+            }
+            Ok(0)
+        }
+        ConfigAction::Unset { key } => {
+            let mut cfg = Config::load()?;
+            config_unset_key(&mut cfg, &key)?;
+            cfg.save()?;
+            let path = crate::config::config_path()?;
+            if json {
+                #[derive(Serialize)]
+                struct UnsetOut {
+                    ok: bool,
+                    key: String,
+                    path: String,
+                }
+                print_json(&UnsetOut {
+                    ok: true,
+                    key,
+                    path: path.display().to_string(),
+                })?;
+            } else {
+                term.check_line(&format!("Reset {} to default", term.bold(&key)));
+            }
             Ok(0)
         }
     }
@@ -2597,25 +3116,23 @@ fn default_state_dir() -> Result<PathBuf> {
 }
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "serve",
-    "host",
-    "hosts",
-    "ping",
-    "nodes",
-    "install",
-    "uninstall",
-    "status",
     "dash",
     "top",
-    "cache",
-    "relay",
-    "tags",
+    "nodes",
+    "status",
     "daemon",
     "agent",
-    "shim",
+    "config",
+    "host",
+    "hosts",
+    "cache",
     "exec",
-    "rbe",
-    "cargo",
+    "shim",
+    "serve",
+    "install",
+    "uninstall",
+    "ping",
+    "tags",
     "help",
 ];
 
@@ -2670,8 +3187,9 @@ fn normalize_cli_args(raw_args: Vec<String>) -> Vec<String> {
         }
         // First positional argument found at `idx`.
         if cargo_mode && !KNOWN_SUBCOMMANDS.contains(&tok) {
-            args.insert(idx, "--".to_owned());
             args.insert(idx, "cargo".to_owned());
+            args.insert(idx, "--".to_owned());
+            args.insert(idx, "exec".to_owned());
         }
         return args;
     }
@@ -2721,7 +3239,13 @@ mod tests {
         let hosts = normalize_cli_args(v(&["cloudbuild", "hosts"]));
         assert!(Cli::try_parse_from(hosts).is_ok());
 
-        // `cargo cloud test --release` still forwards to remote Cargo cleanly!
+        // `cloudbuild rbe` and `cloudbuild cargo` were removed; both are strictly rejected!
+        assert!(Cli::try_parse_from(normalize_cli_args(v(&["cloudbuild", "rbe"]))).is_err());
+        assert!(
+            Cli::try_parse_from(normalize_cli_args(v(&["cloudbuild", "cargo", "build"]))).is_err()
+        );
+
+        // `cargo cloud test --release` routes cleanly through `exec -- cargo test --release`!
         assert_eq!(
             normalize_cli_args(v(&[
                 "cargo-cloud",
@@ -2735,11 +3259,42 @@ mod tests {
                 "cargo-cloud",
                 "--os",
                 "linux",
-                "cargo",
+                "exec",
                 "--",
+                "cargo",
                 "test",
                 "--release"
             ])
         );
+    }
+
+    #[test]
+    fn config_get_set_unset_roundtrips_typed_keys() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            config_get_key(&cfg, "rbe.enabled").unwrap().as_deref(),
+            Some("true")
+        );
+        config_set_key(&mut cfg, "rbe.enabled", "false").unwrap();
+        assert_eq!(
+            config_get_key(&cfg, "rbe.enabled").unwrap().as_deref(),
+            Some("false")
+        );
+        config_set_key(&mut cfg, "rbe.listen", "127.0.0.1:9999").unwrap();
+        assert_eq!(
+            config_get_key(&cfg, "rbe.listen").unwrap().as_deref(),
+            Some("127.0.0.1:9999")
+        );
+        config_set_key(&mut cfg, "daemon.tags", "ios-signing, xcode").unwrap();
+        assert_eq!(
+            config_get_key(&cfg, "daemon.tags").unwrap().as_deref(),
+            Some("ios-signing,xcode")
+        );
+        config_unset_key(&mut cfg, "rbe.enabled").unwrap();
+        assert_eq!(
+            config_get_key(&cfg, "rbe.enabled").unwrap().as_deref(),
+            Some("true")
+        );
+        assert!(config_set_key(&mut cfg, "nonexistent.key", "1").is_err());
     }
 }
