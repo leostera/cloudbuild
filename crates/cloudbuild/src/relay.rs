@@ -860,27 +860,15 @@ pub struct ResolvedCacheTierInfo {
     pub max_bytes: Option<u64>,
 }
 
-/// Fast HTTP health probe (`/healthz`, falling back to `/health` on 404).
+/// Fast HTTP health probe (`/healthz`, falling back to `/health` on the SAME connection if 404).
 /// Returns `Some(latency_ms)` if reachable within `timeout_ms`.
 pub async fn probe_http_health(
     base_url: &str,
     auth_host: Option<&HostConfig>,
     timeout_ms: u64,
 ) -> Option<u64> {
-    if let Some(ms) = probe_http_path(base_url, "/healthz", auth_host, timeout_ms).await {
-        return Some(ms);
-    }
-    probe_http_path(base_url, "/health", auth_host, timeout_ms).await
-}
-
-async fn probe_http_path(
-    base_url: &str,
-    path: &str,
-    auth_host: Option<&HostConfig>,
-    timeout_ms: u64,
-) -> Option<u64> {
     let start = Instant::now();
-    let full = format!("{}{}", base_url.trim_end_matches('/'), path);
+    let full = format!("{}/healthz", base_url.trim_end_matches('/'));
     let uri: Uri = full.parse().ok()?;
     let scheme = uri.scheme_str().unwrap_or("http");
     let host = uri.host()?.to_owned();
@@ -892,8 +880,7 @@ async fn probe_http_path(
         .map(|a| a.as_str().to_owned())
         .unwrap_or_else(|| format!("{host}:{port}"));
 
-    let fut = async {
-        let tcp = TcpStream::connect((host.as_str(), port)).await.ok()?;
+    let build_req = |path: &str| -> Option<Request<Full<Bytes>>> {
         let mut req_builder = Request::builder()
             .method(Method::GET)
             .uri(path)
@@ -912,32 +899,45 @@ async fn probe_http_path(
                     req_builder.header(HeaderName::from_static("cf-access-client-secret"), sec);
             }
         }
-        let req = req_builder.body(Full::new(Bytes::new())).ok()?;
-        let resp = if scheme == "https" {
+        req_builder.body(Full::new(Bytes::new())).ok()
+    };
+
+    let fut = async {
+        let tcp = TcpStream::connect((host.as_str(), port)).await.ok()?;
+        let mut sender = if scheme == "https" {
             let connector = native_tls::TlsConnector::new().ok()?;
             let connector = tokio_native_tls::TlsConnector::from(connector);
             let tls = connector.connect(&host, tcp).await.ok()?;
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
                 .await
                 .ok()?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            sender.send_request(req).await.ok()?
+            sender
         } else {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
                 .await
                 .ok()?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            sender.send_request(req).await.ok()?
+            sender
         };
-        if resp.status().is_success() || resp.status() == StatusCode::UNAUTHORIZED {
-            Some(start.elapsed().as_millis() as u64)
-        } else {
-            None
+
+        let resp = sender.send_request(build_req("/healthz")?).await.ok()?;
+        let status = resp.status();
+        if status.is_success() || status == StatusCode::UNAUTHORIZED {
+            return Some(start.elapsed().as_millis() as u64);
         }
+        if status == StatusCode::NOT_FOUND {
+            let _ = resp.into_body().collect().await;
+            let resp2 = sender.send_request(build_req("/health")?).await.ok()?;
+            if resp2.status().is_success() || resp2.status() == StatusCode::UNAUTHORIZED {
+                return Some(start.elapsed().as_millis() as u64);
+            }
+        }
+        None
     };
     tokio::time::timeout(Duration::from_millis(timeout_ms), fut)
         .await
@@ -966,18 +966,20 @@ pub async fn build_tiered_cas(
     let mut seen_urls: HashSet<String> = HashSet::new();
 
     // Fetch mesh nodes once if needed for `kind = "node"` targets or `auto_discover = true`.
+    // Also capture primary host RTT so we skip a redundant second TLS probe!
     let need_mesh_nodes = cache_cfg.auto_discover
         || cache_cfg
             .targets
             .iter()
             .any(|t| t.kind == CacheTargetKind::Node);
-    let mesh_nodes = if need_mesh_nodes {
-        fetch_mesh_nodes(primary_host)
-            .await
-            .map(|r| r.nodes)
-            .unwrap_or_default()
+    let (mesh_nodes, primary_known_rtt_ms) = if need_mesh_nodes {
+        let t0 = Instant::now();
+        match fetch_mesh_nodes(primary_host).await {
+            Ok(r) => (r.nodes, Some(t0.elapsed().as_millis() as u64)),
+            Err(_) => (Vec::new(), None),
+        }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     // 1. Default L1 local disk cache if enabled and not explicitly overridden by a `disk` target.
@@ -1190,8 +1192,9 @@ pub async fn build_tiered_cas(
         }
     }
 
-    // 3. Auto-discovered online `storage` peers from MeshHub (inserted BEFORE R2 if LAN-reachable!).
+    // 3. Auto-discovered online `storage` peers from MeshHub (probed concurrently, inserted BEFORE R2!).
     if cache_cfg.auto_discover {
+        let mut candidates = Vec::new();
         for node in &mesh_nodes {
             if !node.online {
                 continue;
@@ -1209,7 +1212,23 @@ pub async fn build_tiered_cas(
                 continue;
             }
             seen_urls.insert(normalized.clone());
-            let latency = probe_http_health(&normalized, None, 600).await;
+            candidates.push((
+                node.node_id.clone(),
+                normalized,
+                sc.used_bytes,
+                sc.max_bytes,
+            ));
+        }
+
+        let probed = futures_util::future::join_all(candidates.into_iter().map(
+            |(node_id, normalized, used_bytes, max_bytes)| async move {
+                let latency = probe_http_health(&normalized, None, 600).await;
+                (node_id, normalized, used_bytes, max_bytes, latency)
+            },
+        ))
+        .await;
+
+        for (node_id, normalized, used_bytes, max_bytes, latency) in probed {
             if let Some(ms) = latency {
                 let store = Arc::new(HttpR2Cas::new(HttpR2CasConfig {
                     base_url: normalized.clone(),
@@ -1220,14 +1239,14 @@ pub async fn build_tiered_cas(
                     relay_hops: None,
                 }));
                 tiers.push(Arc::new(CacheTier::new(
-                    format!("peer:{}", node.node_id),
+                    format!("peer:{node_id}"),
                     store,
                     true,
                     true,
                     false,
                 )));
                 infos.push(ResolvedCacheTierInfo {
-                    name: format!("peer:{}", node.node_id),
+                    name: format!("peer:{node_id}"),
                     kind: "node".to_owned(),
                     location: normalized,
                     read: true,
@@ -1235,12 +1254,12 @@ pub async fn build_tiered_cas(
                     auto_discovered: true,
                     reachable: true,
                     latency_ms: Some(ms),
-                    used_bytes: Some(sc.used_bytes),
-                    max_bytes: Some(sc.max_bytes),
+                    used_bytes: Some(used_bytes),
+                    max_bytes: Some(max_bytes),
                 });
             } else {
                 infos.push(ResolvedCacheTierInfo {
-                    name: format!("peer:{}", node.node_id),
+                    name: format!("peer:{node_id}"),
                     kind: "node".to_owned(),
                     location: normalized,
                     read: true,
@@ -1248,8 +1267,8 @@ pub async fn build_tiered_cas(
                     auto_discovered: true,
                     reachable: false,
                     latency_ms: None,
-                    used_bytes: Some(sc.used_bytes),
-                    max_bytes: Some(sc.max_bytes),
+                    used_bytes: Some(used_bytes),
+                    max_bytes: Some(max_bytes),
                 });
             }
         }
@@ -1257,7 +1276,10 @@ pub async fn build_tiered_cas(
 
     // 4. Primary upstream host (e.g. Cloudflare R2) as L3 global fallback unless explicitly configured.
     if !has_explicit_remote_primary && !seen_urls.contains(&primary_base) {
-        let latency = probe_http_health(&primary_base, Some(primary_host), 1500).await;
+        let latency = match primary_known_rtt_ms {
+            Some(ms) => Some(ms),
+            None => probe_http_health(&primary_base, Some(primary_host), 1500).await,
+        };
         let store = Arc::new(HttpR2Cas::new(HttpR2CasConfig {
             base_url: primary_base.clone(),
             bearer_token: primary_host.resolved_token(),

@@ -25,7 +25,7 @@ export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
 
-    if (url.pathname === "/health" && request.method === "GET") {
+    if ((url.pathname === "/health" || url.pathname === "/healthz") && request.method === "GET") {
       return Response.json({
         ok: true,
         service: "cloudbuild-worker",

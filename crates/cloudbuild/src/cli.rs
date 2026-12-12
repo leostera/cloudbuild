@@ -153,10 +153,11 @@ enum Commands {
         cloudflare: bool,
     },
 
-    /// Manage remote build hosts (`ls`, `add`, `rm`, `default`).
+    /// Manage remote build hosts (`ls`, `add`, `rm`, `default`). Defaults to `ls`.
+    #[command(alias = "hosts")]
     Host {
         #[command(subcommand)]
-        action: HostAction,
+        action: Option<HostAction>,
     },
 
     /// Check connectivity and inspect remote host capabilities.
@@ -298,9 +299,12 @@ enum Commands {
         listen: SocketAddr,
     },
 
-    /// Forward any Cargo command (build, check, clippy, test, ...) to the remote host.
-    #[command(external_subcommand)]
-    Cargo(Vec<String>),
+    /// Forward a Cargo command (build, check, clippy, test, ...) to the remote host.
+    /// Also invoked automatically via `cargo cloud <cmd>` or `cargo-cloud <cmd>`.
+    Cargo {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -582,14 +586,7 @@ async fn run() -> Result<i32> {
         return run_rustc_wrapper(&raw_args[1..]).await;
     }
 
-    // 2. Cargo subcommand mode: `cargo cloud ...` passes "cloud" as argv[1].
-    let cli_args: Vec<String> = if raw_args.get(1).map(String::as_str) == Some("cloud") {
-        std::iter::once(raw_args[0].clone())
-            .chain(raw_args.into_iter().skip(2))
-            .collect()
-    } else {
-        raw_args
-    };
+    let cli_args = normalize_cli_args(raw_args);
 
     let cli = Cli::parse_from(cli_args);
     let json = cli.json;
@@ -619,7 +616,7 @@ async fn run() -> Result<i32> {
             .await?;
             Ok(0)
         }
-        Commands::Host { action } => handle_host_action(action, json),
+        Commands::Host { action } => handle_host_action(action.unwrap_or(HostAction::Ls), json),
         Commands::Ping => handle_ping(cli.host.as_deref(), &constraints, json).await,
         Commands::Nodes { wide, action } => match action {
             None => handle_nodes(cli.host.as_deref(), wide, json).await,
@@ -745,7 +742,7 @@ async fn run() -> Result<i32> {
             }
             Ok(summary.exit_code)
         }
-        Commands::Cargo(args) => {
+        Commands::Cargo { args } => {
             if cli.local {
                 return run_local_cargo(&args);
             }
@@ -2495,4 +2492,149 @@ fn default_state_dir() -> Result<PathBuf> {
         .or_else(|_| std::env::var("USERPROFILE"))
         .context("HOME / USERPROFILE not set")?;
     Ok(PathBuf::from(home).join(".cloudbuild").join("server"))
+}
+
+const KNOWN_SUBCOMMANDS: &[&str] = &[
+    "serve",
+    "host",
+    "hosts",
+    "ping",
+    "nodes",
+    "install",
+    "uninstall",
+    "status",
+    "cache",
+    "relay",
+    "tags",
+    "agent",
+    "shim",
+    "exec",
+    "rbe",
+    "cargo",
+    "help",
+];
+
+fn takes_global_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--host" | "--node" | "--require" | "--os" | "--arch" | "--min-ram-mb"
+    )
+}
+
+/// Normalize CLI arguments before Clap parsing:
+/// 1. `cloudbuild [global-flags] -- <cmd> [args...]` -> `cloudbuild [global-flags] exec -- <cmd> [args...]`.
+/// 2. `cargo-cloud ...` or `cargo cloud ...`: strips leading `"cloud"` and forwards non-management
+///    subcommands (`build`, `test`, `clippy`, ...) to `cargo -- <args...>`.
+/// 3. Bare `cloudbuild <unknown>` is NOT rewritten, so Clap strictly errors with
+///    `error: unrecognized subcommand '<unknown>'` instead of running remote commands by accident.
+fn normalize_cli_args(raw_args: Vec<String>) -> Vec<String> {
+    let is_cargo_cloud_bin = raw_args
+        .first()
+        .and_then(|s| std::path::Path::new(s).file_stem()?.to_str())
+        .map(|stem| stem.eq_ignore_ascii_case("cargo-cloud"))
+        .unwrap_or(false);
+    let has_cargo_subcmd = raw_args.get(1).map(String::as_str) == Some("cloud");
+    let cargo_mode = is_cargo_cloud_bin || has_cargo_subcmd;
+
+    let mut args: Vec<String> = if has_cargo_subcmd {
+        std::iter::once(raw_args[0].clone())
+            .chain(raw_args.into_iter().skip(2))
+            .collect()
+    } else {
+        raw_args
+    };
+
+    // Walk global flags to find the first positional token or `--`.
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if tok == "--" {
+            // `cloudbuild [flags] -- <cmd> ...` -> insert `exec` right before `--`.
+            if idx + 1 < args.len() {
+                args.insert(idx, "exec".to_owned());
+            }
+            return args;
+        }
+        if tok.starts_with('-') {
+            if takes_global_value(tok) && !tok.contains('=') {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        // First positional argument found at `idx`.
+        if cargo_mode && !KNOWN_SUBCOMMANDS.contains(&tok) {
+            args.insert(idx, "--".to_owned());
+            args.insert(idx, "cargo".to_owned());
+        }
+        return args;
+    }
+
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn explicit_double_dash_routes_to_exec_and_bare_unknown_is_rejected() {
+        assert_eq!(
+            normalize_cli_args(v(&["cloudbuild", "--", "ls", "-la"])),
+            v(&["cloudbuild", "exec", "--", "ls", "-la"])
+        );
+        assert_eq!(
+            normalize_cli_args(v(&[
+                "cloudbuild",
+                "--os",
+                "linux",
+                "--gpu",
+                "--",
+                "nvidia-smi"
+            ])),
+            v(&[
+                "cloudbuild",
+                "--os",
+                "linux",
+                "--gpu",
+                "exec",
+                "--",
+                "nvidia-smi"
+            ])
+        );
+        // Bare unknown command `cloudbuild ls` is NOT rewritten -> Clap rejects it!
+        let bare = normalize_cli_args(v(&["cloudbuild", "ls"]));
+        assert_eq!(bare, v(&["cloudbuild", "ls"]));
+        assert!(Cli::try_parse_from(bare).is_err());
+
+        // `cloudbuild hosts` parses cleanly as `Commands::Host { action: None }`!
+        let hosts = normalize_cli_args(v(&["cloudbuild", "hosts"]));
+        assert!(Cli::try_parse_from(hosts).is_ok());
+
+        // `cargo cloud test --release` still forwards to remote Cargo cleanly!
+        assert_eq!(
+            normalize_cli_args(v(&[
+                "cargo-cloud",
+                "cloud",
+                "--os",
+                "linux",
+                "test",
+                "--release"
+            ])),
+            v(&[
+                "cargo-cloud",
+                "--os",
+                "linux",
+                "cargo",
+                "--",
+                "test",
+                "--release"
+            ])
+        );
+    }
 }

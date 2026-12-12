@@ -85,6 +85,9 @@ function parseWorkspaceId(raw: string | null): string {
 export class MeshHub extends DurableObject<WorkerEnv> {
   private readonly agents = new Map<string, ConnectedAgent>();
   private readonly pendingSessions = new Map<string, PendingSession>();
+  private historicalNodes: NodeSummaryJson[] | null = null;
+  private historicalFetchedAtMs = 0;
+  private historicalRefreshInFlight = false;
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -138,22 +141,60 @@ export class MeshHub extends DurableObject<WorkerEnv> {
     return out;
   }
 
+  private refreshHistoricalInBackground(): void {
+    if (this.historicalRefreshInFlight || !this.env.KEYSTONE) return;
+    this.historicalRefreshInFlight = true;
+    this.ctx.waitUntil(
+      listMeshNodes(this.env.KEYSTONE, 100)
+        .then((stored) => {
+          this.historicalNodes = stored.map((rec) => ({
+            node_id: rec.nodeId,
+            online: false,
+            capabilities: rec.capabilities,
+            telemetry: rec.telemetry,
+            connected_at: null,
+            last_seen_at: rec.lastSeenAt,
+            total_jobs: rec.totalJobs,
+          }));
+          this.historicalFetchedAtMs = Date.now();
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.historicalRefreshInFlight = false;
+        }),
+    );
+  }
+
   private async mergedNodeSummaries(): Promise<NodeSummaryJson[]> {
     const nowMs = Date.now();
     const byId = new Map<string, NodeSummaryJson>();
 
-    // 1. Historical nodes from KeystoneDB (offline unless overridden by live socket).
-    const stored = await listMeshNodes(this.env.KEYSTONE, 100).catch(() => []);
-    for (const rec of stored) {
-      byId.set(rec.nodeId, {
-        node_id: rec.nodeId,
-        online: false,
-        capabilities: rec.capabilities,
-        telemetry: rec.telemetry,
-        connected_at: null,
-        last_seen_at: rec.lastSeenAt,
-        total_jobs: rec.totalJobs,
-      });
+    // 1. Historical nodes from KeystoneDB — served from in-memory cache so GET /mesh/nodes
+    // stays sub-100ms instead of blocking on a Keystone RPC every request.
+    if (this.historicalNodes === null && this.env.KEYSTONE) {
+      // Cold DO start: kick off background warm AND return live agents immediately if any are connected;
+      // only block briefly on first call if no live agents exist yet.
+      if (this.agents.size === 0) {
+        const stored = await listMeshNodes(this.env.KEYSTONE, 100).catch(() => []);
+        this.historicalNodes = stored.map((rec) => ({
+          node_id: rec.nodeId,
+          online: false,
+          capabilities: rec.capabilities,
+          telemetry: rec.telemetry,
+          connected_at: null,
+          last_seen_at: rec.lastSeenAt,
+          total_jobs: rec.totalJobs,
+        }));
+        this.historicalFetchedAtMs = nowMs;
+      } else {
+        this.refreshHistoricalInBackground();
+      }
+    } else if (nowMs - this.historicalFetchedAtMs >= KEYSTONE_SYNC_MIN_MS) {
+      this.refreshHistoricalInBackground();
+    }
+
+    for (const rec of this.historicalNodes ?? []) {
+      byId.set(rec.node_id, rec);
     }
 
     // 2. Live connected agents override with real-time telemetry.
