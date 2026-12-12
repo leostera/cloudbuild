@@ -375,7 +375,7 @@ async fn send_err(tx: &mpsc::Sender<Message>, id: RequestId, code: i32, msg: imp
     send_json(tx, &resp).await;
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
+pub async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
 

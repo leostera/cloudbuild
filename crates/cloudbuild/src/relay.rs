@@ -22,7 +22,7 @@ use cloudbuild_rbe::{
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as TungWsMsg;
@@ -31,6 +31,7 @@ use tracing::{debug, info, warn};
 
 use crate::client::fetch_mesh_nodes;
 use crate::config::{CacheTargetKind, CacheWritePolicyConfig, Config, HostConfig, default_cas_dir};
+use crate::server::{self, ServerState};
 
 pub const RELAY_HOPS_HEADER: &str = "x-cloudbuild-relay-hops";
 const MAX_CAS_BODY_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
@@ -43,6 +44,8 @@ pub struct RelayServerConfig {
     pub storage: Option<Arc<DiskCasStore>>,
     /// Optional upstream host (enables `relay` role; if `None`, serves standalone storage only).
     pub upstream: Option<HostConfig>,
+    /// Optional local compute state (enables direct LAN P2P `/direct/ws` fast path!).
+    pub compute_state: Option<Arc<ServerState>>,
     /// Optional bearer token required from downstream LAN peers (isolated from upstream creds).
     pub inbound_token: Option<String>,
     /// Maximum relay hops before returning HTTP `508 Loop Detected`.
@@ -121,6 +124,7 @@ fn valid_hex64(s: &str) -> bool {
 fn build_relay_router(state: RelayState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
+        .route("/direct/ws", get(handle_direct_ws))
         .route(
             "/cas/{hash}",
             get(handle_cas_get)
@@ -185,6 +189,7 @@ async fn handle_healthz(State(state): State<RelayState>) -> impl IntoResponse {
         storage_max_bytes: Option<u64>,
         relay: bool,
         caching: bool,
+        direct: bool,
     }
     let stats = state.cfg.storage.as_ref().map(|s| s.stats());
     let body = HealthBody {
@@ -195,8 +200,46 @@ async fn handle_healthz(State(state): State<RelayState>) -> impl IntoResponse {
         storage_max_bytes: stats.map(|s| s.max_bytes),
         relay: state.cfg.upstream.is_some(),
         caching: state.cfg.caching && state.cfg.storage.is_some(),
+        direct: state.cfg.compute_state.is_some(),
     };
     (StatusCode::OK, axum::Json(body))
+}
+
+/// Direct LAN/Tailscale P2P compute WebSocket (`/direct/ws`) — skips Cloudflare MeshHub hairpin!
+async fn handle_direct_ws(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let expected_tok = state
+        .cfg
+        .inbound_token
+        .clone()
+        .or_else(|| state.cfg.upstream.as_ref().and_then(|u| u.resolved_token()));
+    let Some(expected) = expected_tok.filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::FORBIDDEN,
+            "direct LAN execution requires a configured mesh or relay token",
+        )
+            .into_response();
+    };
+    if !check_inbound_auth(&headers, Some(&expected)) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(compute_state) = state.cfg.compute_state.clone() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "direct compute is not enabled on this peer",
+        )
+            .into_response();
+    };
+    let routed_val = format!("direct:{}", state.cfg.node_id);
+    let mut resp = ws.on_upgrade(move |socket| server::handle_socket(socket, compute_state));
+    if let Ok(val) = HeaderValue::from_str(&routed_val) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-cloudbuild-routed-to"), val);
+    }
+    resp
 }
 
 fn guard_auth_and_hops(
@@ -843,7 +886,7 @@ async fn forward_http_simple(
 // Tiered Cache Resolution & Live Peer Probe (used by `cloudbuild rbe` & `cache status`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedCacheTierInfo {
     pub name: String,
     pub kind: String,
@@ -1353,6 +1396,7 @@ mod tests {
             listen: up_addr,
             storage: Some(up_store.clone()),
             upstream: None,
+            compute_state: None,
             inbound_token: Some("up-secret".to_owned()),
             max_hops: 4,
             caching: true,
@@ -1378,6 +1422,7 @@ mod tests {
                 image: None,
                 instance: None,
             }),
+            compute_state: None,
             inbound_token: Some("lan-secret".to_owned()),
             max_hops: 4,
             caching: true,

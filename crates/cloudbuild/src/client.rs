@@ -26,6 +26,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::config::HostConfig;
+use crate::local_mesh::try_local_direct_route;
 
 pub struct RpcClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -70,6 +71,29 @@ impl RpcClient {
         workspace_id: Option<&WorkspaceId>,
         constraints: &RouteConstraints,
     ) -> Result<Self> {
+        // Fast path: if the local daemon knows a matching peer is directly reachable on LAN/Tailscale,
+        // connect peer-to-peer to `ws://<lan-ip>:9876/direct/ws` and skip the Cloudflare hairpin!
+        if let Some(hit) = try_local_direct_route(constraints, workspace_id).await
+            && let Some(token) = host.resolved_token()
+            && let Ok(mut direct_req) = hit.ws_url.as_str().into_client_request()
+            && let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {token}"))
+        {
+            direct_req.headers_mut().insert("Authorization", auth_val);
+            if let Ok(Ok((ws, _resp))) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                connect_async(direct_req),
+            )
+            .await
+            {
+                return Ok(Self {
+                    ws,
+                    next_id: 1,
+                    next_stream_id: 1,
+                    routed_to: Some(format!("direct:{} ({}ms LAN)", hit.node_id, hit.latency_ms)),
+                });
+            }
+        }
+
         let ws_url = host.ws_url()?;
         let mut req = ws_url
             .as_str()

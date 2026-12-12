@@ -25,13 +25,17 @@ use crate::config::{
     AgentConfig, CacheConfig, CacheTargetConfig, CacheTargetKind, Config, DEFAULT_LOCAL_CACHE_GB,
     DEFAULT_RBE_LISTEN, DEFAULT_RELAY_LISTEN, HostConfig, RbeConfig, load_project_cloud_config,
 };
+use crate::local_mesh::{
+    DEFAULT_LOCAL_CONTROL_LISTEN, DirectPeerProbe, serve_local_control_forever,
+    snapshot_to_nodes_response, try_local_cache, try_local_nodes,
+};
 use crate::rbe::{
     BazelrcStatus, RbeServeOptions, ensure_bazelrc_configured, inspect_bazelrc_status,
     maybe_configure_bazelrc, run_rbe_gateway, user_bazelrc_path,
 };
 use crate::relay::{RelayServerConfig, build_tiered_cas, serve_relay_forever};
 use crate::rustc_wrapper::{is_rustc_wrapper_invocation, run_rustc_wrapper};
-use crate::server::{ServeOptions, serve_forever};
+use crate::server::{ServeOptions, ServerState, serve_forever};
 use crate::shim::{
     RouteDecision, ShimmedTool, classify_cargo_args, classify_tool_args, default_shim_dir,
     install_shims, run_local_cargo, run_local_tool, uninstall_shims,
@@ -88,6 +92,10 @@ struct Cli {
     /// Disable automatic Cloudflare Container fallback when no mesh agent matches.
     #[arg(long = "no-container", global = true)]
     no_container: bool,
+
+    /// Bypass local daemon hot peer cache and query the upstream hub live.
+    #[arg(long, global = true)]
+    fresh: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -619,12 +627,12 @@ async fn run() -> Result<i32> {
         Commands::Host { action } => handle_host_action(action.unwrap_or(HostAction::Ls), json),
         Commands::Ping => handle_ping(cli.host.as_deref(), &constraints, json).await,
         Commands::Nodes { wide, action } => match action {
-            None => handle_nodes(cli.host.as_deref(), wide, json).await,
+            None => handle_nodes(cli.host.as_deref(), wide, cli.fresh, json).await,
             Some(NodesAction::Ls { wide: ls_wide }) => {
-                handle_nodes(cli.host.as_deref(), wide || ls_wide, json).await
+                handle_nodes(cli.host.as_deref(), wide || ls_wide, cli.fresh, json).await
             }
             Some(NodesAction::Info { node_id }) => {
-                handle_node_info(cli.host.as_deref(), &node_id, json).await
+                handle_node_info(cli.host.as_deref(), &node_id, cli.fresh, json).await
             }
         },
         Commands::Rbe { listen } => {
@@ -688,7 +696,9 @@ async fn run() -> Result<i32> {
         Commands::Status => {
             handle_agent_action(cli.host.as_deref(), AgentAction::Status, json).await
         }
-        Commands::Cache { action } => handle_cache_action(cli.host.as_deref(), action, json).await,
+        Commands::Cache { action } => {
+            handle_cache_action(cli.host.as_deref(), action, cli.fresh, json).await
+        }
         Commands::Relay { action } => handle_relay_action(cli.host.as_deref(), action).await,
         Commands::Tags { action } => handle_tags_action(action, json),
         Commands::Agent { action } => handle_agent_action(cli.host.as_deref(), action, json).await,
@@ -849,12 +859,23 @@ async fn handle_ping(
     Ok(0)
 }
 
-async fn handle_nodes(host_flag: Option<&str>, wide: bool, json: bool) -> Result<i32> {
-    let cwd = std::env::current_dir()?;
-    let cfg = Config::load()?;
-    let proj = load_project_cloud_config(&cwd);
-    let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
-    let resp = fetch_mesh_nodes(&host).await?;
+async fn handle_nodes(host_flag: Option<&str>, wide: bool, fresh: bool, json: bool) -> Result<i32> {
+    let (resp, direct_peers) = if !fresh
+        && host_flag.is_none()
+        && let Some(snap) = try_local_nodes().await
+    {
+        let peers = snap.direct_peers.clone();
+        (snapshot_to_nodes_response(snap), peers)
+    } else {
+        let cwd = std::env::current_dir()?;
+        let cfg = Config::load()?;
+        let proj = load_project_cloud_config(&cwd);
+        let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+        (
+            fetch_mesh_nodes(&host).await?,
+            std::collections::BTreeMap::new(),
+        )
+    };
     if json {
         print_json(&resp)?;
         return Ok(0);
@@ -878,7 +899,10 @@ async fn handle_nodes(host_flag: Option<&str>, wide: bool, json: bool) -> Result
     for n in &resp.nodes {
         let status = if n.online {
             online_count += 1;
-            term.ok_badge("online")
+            match direct_peers.get(n.node_id.as_str()) {
+                Some(p) if p.direct => term.ok_badge(&format!("lan {}ms", p.latency_ms)),
+                _ => term.ok_badge("online"),
+            }
         } else {
             offline_count += 1;
             term.off_badge("offline")
@@ -936,12 +960,29 @@ async fn handle_nodes(host_flag: Option<&str>, wide: bool, json: bool) -> Result
     Ok(0)
 }
 
-async fn handle_node_info(host_flag: Option<&str>, node_id: &str, json: bool) -> Result<i32> {
-    let cwd = std::env::current_dir()?;
-    let cfg = Config::load()?;
-    let proj = load_project_cloud_config(&cwd);
-    let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
-    let resp = fetch_mesh_nodes(&host).await?;
+async fn handle_node_info(
+    host_flag: Option<&str>,
+    node_id: &str,
+    fresh: bool,
+    json: bool,
+) -> Result<i32> {
+    let (resp, direct_peer): (_, Option<DirectPeerProbe>) = if !fresh
+        && host_flag.is_none()
+        && let Some(snap) = try_local_nodes().await
+    {
+        let peer = snap
+            .direct_peers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(node_id))
+            .map(|(_, v)| v.clone());
+        (snapshot_to_nodes_response(snap), peer)
+    } else {
+        let cwd = std::env::current_dir()?;
+        let cfg = Config::load()?;
+        let proj = load_project_cloud_config(&cwd);
+        let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+        (fetch_mesh_nodes(&host).await?, None)
+    };
     let node = resp
         .nodes
         .into_iter()
@@ -955,7 +996,12 @@ async fn handle_node_info(host_flag: Option<&str>, node_id: &str, json: bool) ->
 
     let term = Term::stdout();
     let status = if node.online {
-        term.ok_badge("online")
+        match &direct_peer {
+            Some(p) if p.direct => {
+                term.ok_badge(&format!("online · direct LAN ({}ms)", p.latency_ms))
+            }
+            _ => term.ok_badge("online"),
+        }
     } else {
         term.off_badge("offline")
     };
@@ -1212,12 +1258,39 @@ async fn handle_agent_action(
                 None
             };
 
+            let resolved_state_dir = state_dir
+                .or(saved.state_dir)
+                .unwrap_or_else(default_agent_state_dir);
+            let docker_image = docker.or(saved.docker);
+            let compute_state = if saved.enabled {
+                Some(ServerState::open_for_agent(
+                    &resolved_state_dir,
+                    docker_image.clone(),
+                )?)
+            } else {
+                None
+            };
+
+            // Always start the local loopback hot peer table & P2P router (`127.0.0.1:8981`).
+            if let Ok(ctrl_addr) = DEFAULT_LOCAL_CONTROL_LISTEN.parse::<SocketAddr>() {
+                let ctrl_host = host.clone();
+                let ctrl_node = Some(node_id.as_str().to_owned());
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        serve_local_control_forever(ctrl_addr, ctrl_host, ctrl_node).await
+                    {
+                        tracing::warn!(listen = %ctrl_addr, err = %err, "local mesh control listener failed");
+                    }
+                });
+            }
+
             if peer_http_enabled {
                 let relay_srv_cfg = RelayServerConfig {
                     node_id: node_id.clone(),
                     listen: peer_listen,
                     storage: disk_store.clone(),
-                    upstream: relay_upstream,
+                    upstream: relay_upstream.or_else(|| Some(host.clone())),
+                    compute_state,
                     inbound_token: relay_cfg
                         .token
                         .clone()
@@ -1275,16 +1348,12 @@ async fn handle_agent_action(
                 .filter(|s| !s.trim().is_empty())
                 .map(CapabilityTag::parse)
                 .collect::<Result<Vec<_>, _>>()?;
-            let state_dir = state_dir
-                .or(saved.state_dir)
-                .unwrap_or_else(default_agent_state_dir);
-            let docker_image = docker.or(saved.docker);
             let max_conc = saved.max_concurrency.unwrap_or(max_concurrency);
             run_agent_forever(AgentOptions {
                 host,
                 node_id,
                 tags: parsed_tags,
-                state_dir,
+                state_dir: resolved_state_dir,
                 docker_image,
                 max_concurrency: max_conc,
                 storage: advertised_storage,
@@ -1663,6 +1732,7 @@ async fn handle_agent_action(
 async fn handle_cache_action(
     host_flag: Option<&str>,
     action: CacheAction,
+    fresh: bool,
     json: bool,
 ) -> Result<i32> {
     let cwd = std::env::current_dir()?;
@@ -1671,13 +1741,21 @@ async fn handle_cache_action(
 
     match action {
         CacheAction::Status => {
-            let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
-            let self_node = cfg
-                .agent
-                .as_ref()
-                .and_then(|a| a.name.as_ref().map(|n| n.as_str().to_owned()));
             let cache_cfg = cfg.cache.clone().unwrap_or_default();
-            let (_store, tiers) = build_tiered_cas(&cfg, &host, self_node.as_deref()).await?;
+            let tiers = if !fresh
+                && host_flag.is_none()
+                && let Some(snap) = try_local_cache().await
+            {
+                snap.tiers
+            } else {
+                let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+                let self_node = cfg
+                    .agent
+                    .as_ref()
+                    .and_then(|a| a.name.as_ref().map(|n| n.as_str().to_owned()));
+                let (_store, tiers) = build_tiered_cas(&cfg, &host, self_node.as_deref()).await?;
+                tiers
+            };
 
             if json {
                 #[derive(Serialize)]
@@ -1961,6 +2039,7 @@ async fn handle_relay_action(host_flag: Option<&str>, action: RelayAction) -> Re
                 listen,
                 storage,
                 upstream,
+                compute_state: None,
                 inbound_token: token,
                 max_hops,
                 caching: serve_cache,
