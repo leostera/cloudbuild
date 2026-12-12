@@ -1,7 +1,10 @@
 //! `cloudbuild rbe` — REAPI v2.2 gRPC gateway backed by CloudBuild Mesh + Cloudflare R2 CAS.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -468,4 +471,179 @@ fn strip_workdir(workdir: &str, full_path: &str) -> String {
         .strip_prefix(&prefix)
         .unwrap_or(full_path)
         .to_owned()
+}
+
+/// Locate the user's `~/.bazelrc` path (`$HOME/.bazelrc` or `%USERPROFILE%\.bazelrc`).
+pub fn user_bazelrc_path() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join(".bazelrc"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.is_empty()
+    {
+        return Some(PathBuf::from(profile).join(".bazelrc"));
+    }
+    None
+}
+
+fn bazel_on_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let candidates: &[&str] = if cfg!(windows) {
+        &["bazel.exe", "bazelisk.exe", "bazel.bat"]
+    } else {
+        &["bazel", "bazelisk"]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for bin in candidates {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BazelrcUpdateOutcome {
+    AlreadyConfigured,
+    Updated,
+}
+
+/// Idempotently add `build:cloud --remote_executor=grpc://<listen>` to `bazelrc_path`.
+pub fn ensure_bazelrc_configured(
+    bazelrc_path: &Path,
+    rbe_listen: SocketAddr,
+) -> Result<BazelrcUpdateOutcome> {
+    let target_url = format!("grpc://{rbe_listen}");
+    let existing = if bazelrc_path.exists() {
+        fs::read_to_string(bazelrc_path)
+            .with_context(|| format!("failed to read {}", bazelrc_path.display()))?
+    } else {
+        String::new()
+    };
+
+    if existing.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#')
+            && (trimmed.contains(&target_url)
+                || trimmed.starts_with("build:cloud --remote_executor="))
+    }) {
+        return Ok(BazelrcUpdateOutcome::AlreadyConfigured);
+    }
+
+    let mut next = existing;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    if !next.is_empty() {
+        next.push('\n');
+    }
+    next.push_str("# CloudBuild REAPI v2.2 RBE gateway\n");
+    next.push_str(&format!("build:cloud --remote_executor={target_url}\n"));
+
+    if let Some(parent) = bazelrc_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(bazelrc_path, next)
+        .with_context(|| format!("failed to write {}", bazelrc_path.display()))?;
+    Ok(BazelrcUpdateOutcome::Updated)
+}
+
+/// Detect `~/.bazelrc` or Bazel on `PATH` and optionally prompt the user to add `--config=cloud`.
+pub fn maybe_configure_bazelrc(rbe_listen: SocketAddr, auto_yes: bool) -> Result<()> {
+    let Some(bazelrc_path) = user_bazelrc_path() else {
+        return Ok(());
+    };
+    let exists = bazelrc_path.exists();
+    let has_bazel = bazel_on_path();
+
+    if !auto_yes && !exists && !has_bazel {
+        return Ok(());
+    }
+
+    let target_url = format!("grpc://{rbe_listen}");
+    if exists
+        && let Ok(contents) = fs::read_to_string(&bazelrc_path)
+        && contents.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with('#')
+                && (trimmed.contains(&target_url)
+                    || trimmed.starts_with("build:cloud --remote_executor="))
+        })
+    {
+        println!(
+            "  bazelrc:    already configured ({})",
+            bazelrc_path.display()
+        );
+        return Ok(());
+    }
+
+    let should_write = if auto_yes {
+        true
+    } else if io::stdin().is_terminal() {
+        let detected = if exists {
+            format!("Detected {}", bazelrc_path.display())
+        } else {
+            format!(
+                "Detected Bazel on PATH (will create {})",
+                bazelrc_path.display()
+            )
+        };
+        print!("\n{detected}. Add `build:cloud --remote_executor={target_url}`? [y/N] ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    } else {
+        println!(
+            "  bazelrc:    not configured (re-run with `--configure-bazelrc` or add `build:cloud --remote_executor={target_url}` to {})",
+            bazelrc_path.display()
+        );
+        false
+    };
+
+    if should_write {
+        match ensure_bazelrc_configured(&bazelrc_path, rbe_listen)? {
+            BazelrcUpdateOutcome::AlreadyConfigured => {
+                println!(
+                    "  bazelrc:    already configured ({})",
+                    bazelrc_path.display()
+                );
+            }
+            BazelrcUpdateOutcome::Updated => {
+                println!(
+                    "  bazelrc:    updated {} (use `bazel build --config=cloud //...`)",
+                    bazelrc_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bazelrc_update_is_idempotent_and_preserves_existing_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".bazelrc");
+        fs::write(&path, "common --color=yes\n").unwrap();
+        let addr: SocketAddr = "127.0.0.1:8980".parse().unwrap();
+
+        let first = ensure_bazelrc_configured(&path, addr).unwrap();
+        assert_eq!(first, BazelrcUpdateOutcome::Updated);
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("common --color=yes"));
+        assert!(contents.contains("build:cloud --remote_executor=grpc://127.0.0.1:8980"));
+
+        let second = ensure_bazelrc_configured(&path, addr).unwrap();
+        assert_eq!(second, BazelrcUpdateOutcome::AlreadyConfigured);
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    }
 }

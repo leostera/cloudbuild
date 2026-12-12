@@ -20,7 +20,7 @@ use crate::client::{
 use crate::config::{
     AgentConfig, Config, DEFAULT_RBE_LISTEN, HostConfig, RbeConfig, load_project_cloud_config,
 };
-use crate::rbe::{RbeServeOptions, run_rbe_gateway};
+use crate::rbe::{RbeServeOptions, maybe_configure_bazelrc, run_rbe_gateway};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
     RouteDecision, ShimmedTool, classify_cargo_args, classify_tool_args, default_shim_dir,
@@ -188,6 +188,10 @@ enum Commands {
         /// Client-only mode: run only the local RBE gateway without joining this machine as a mesh worker.
         #[arg(long = "no-agent")]
         no_agent: bool,
+
+        /// Automatically add `build:cloud --remote_executor=...` to ~/.bazelrc without prompting.
+        #[arg(long = "configure-bazelrc")]
+        configure_bazelrc: bool,
     },
 
     /// Stop and remove the installed CloudBuild Mesh background service on this machine.
@@ -347,6 +351,10 @@ enum AgentAction {
         /// Client-only mode: run only the local RBE gateway without joining this machine as a mesh worker.
         #[arg(long = "no-agent")]
         no_agent: bool,
+
+        /// Automatically add `build:cloud --remote_executor=...` to ~/.bazelrc without prompting.
+        #[arg(long = "configure-bazelrc")]
+        configure_bazelrc: bool,
     },
     /// Stop and remove the installed OS background service.
     Uninstall,
@@ -545,6 +553,7 @@ async fn run() -> Result<i32> {
             rbe_listen,
             no_rbe,
             no_agent,
+            configure_bazelrc,
         } => {
             handle_agent_action(
                 cli.host.as_deref(),
@@ -557,6 +566,7 @@ async fn run() -> Result<i32> {
                     rbe_listen,
                     no_rbe,
                     no_agent,
+                    configure_bazelrc,
                 },
             )
             .await
@@ -723,6 +733,7 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             rbe_listen,
             no_rbe,
             no_agent,
+            configure_bazelrc,
         } => {
             if no_rbe && no_agent {
                 anyhow::bail!("cannot combine --no-rbe and --no-agent (nothing to run)");
@@ -788,6 +799,7 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             if !no_rbe {
                 println!("  rbe gRPC:   grpc://{rbe_listen}");
                 println!("  bazel:      bazel build --remote_executor=grpc://{rbe_listen} //...");
+                maybe_configure_bazelrc(rbe_listen, configure_bazelrc)?;
             } else {
                 println!("  rbe gRPC:   disabled (--no-rbe)");
             }
