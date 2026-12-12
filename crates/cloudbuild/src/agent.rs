@@ -12,6 +12,7 @@ use cloudbuild_protocol::{
     NodeTelemetry, OsKind, PROTOCOL_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
 use tokio::sync::watch;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -477,7 +478,19 @@ pub fn install_agent_service(opts: &AgentServiceInstallOptions) -> Result<PathBu
     }
 }
 
-pub fn uninstall_agent_service() -> Result<()> {
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceStatusInfo {
+    pub manager: &'static str,
+    pub installed: bool,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_path: Option<String>,
+    pub summary: String,
+}
+
+pub fn uninstall_agent_service() -> Result<Option<PathBuf>> {
     if cfg!(target_os = "macos") {
         let plist = launchd_plist_path()?;
         if let Ok(uid) = current_uid() {
@@ -487,85 +500,197 @@ pub fn uninstall_agent_service() -> Result<()> {
                     &format!("gui/{uid}"),
                     &plist.display().to_string(),
                 ])
-                .status();
+                .output();
         }
-        if plist.exists() {
+        let existed = plist.exists();
+        if existed {
             fs::remove_file(&plist)?;
         }
-        eprintln!("Removed launchd agent {}", plist.display());
-        Ok(())
+        Ok(if existed { Some(plist) } else { None })
     } else if cfg!(target_os = "linux") {
         let unit = systemd_unit_path()?;
         let _ = StdCommand::new("systemctl")
             .args(["--user", "disable", "--now", "cloudbuild-agent.service"])
-            .status();
-        if unit.exists() {
+            .output();
+        let existed = unit.exists();
+        if existed {
             fs::remove_file(&unit)?;
         }
         let _ = StdCommand::new("systemctl")
             .args(["--user", "daemon-reload"])
-            .status();
-        eprintln!("Removed systemd user service {}", unit.display());
-        Ok(())
+            .output();
+        Ok(if existed { Some(unit) } else { None })
     } else if cfg!(target_os = "windows") {
         let _ = StdCommand::new("schtasks")
             .args(["/End", "/TN", "CloudBuildAgent"])
-            .status();
-        let _ = StdCommand::new("schtasks")
+            .output();
+        let out = StdCommand::new("schtasks")
             .args(["/Delete", "/TN", "CloudBuildAgent", "/F"])
-            .status();
-        eprintln!("Removed Windows scheduled task CloudBuildAgent");
-        Ok(())
+            .output();
+        let existed = out.map(|o| o.status.success()).unwrap_or(false);
+        Ok(if existed {
+            Some(PathBuf::from("schtasks:CloudBuildAgent"))
+        } else {
+            None
+        })
     } else {
         bail!("daemon uninstall is supported on macOS, Linux, and Windows")
     }
 }
 
-pub fn agent_service_status() -> Result<String> {
+pub fn agent_service_status_info() -> Result<ServiceStatusInfo> {
     if cfg!(target_os = "macos") {
         let plist = launchd_plist_path()?;
+        let path_str = plist.display().to_string();
         if !plist.exists() {
-            return Ok(format!("not installed (missing {})", plist.display()));
+            return Ok(ServiceStatusInfo {
+                manager: "launchd",
+                installed: false,
+                running: false,
+                pid: None,
+                service_path: Some(path_str),
+                summary: "not installed".to_owned(),
+            });
         }
         let out = StdCommand::new("launchctl")
             .args(["list", "dev.cloudbuild.agent"])
             .output();
         match out {
-            Ok(o) if o.status.success() => Ok(format!(
-                "installed ({})\n{}",
-                plist.display(),
-                String::from_utf8_lossy(&o.stdout).trim()
-            )),
-            _ => Ok(format!(
-                "installed ({}) but not currently loaded",
-                plist.display()
-            )),
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let pid = parse_launchd_pid(&text);
+                let running = pid.is_some();
+                let summary = match pid {
+                    Some(p) => format!("running (launchd, pid {p})"),
+                    None => "loaded (launchd, idle)".to_owned(),
+                };
+                Ok(ServiceStatusInfo {
+                    manager: "launchd",
+                    installed: true,
+                    running,
+                    pid,
+                    service_path: Some(path_str),
+                    summary,
+                })
+            }
+            _ => Ok(ServiceStatusInfo {
+                manager: "launchd",
+                installed: true,
+                running: false,
+                pid: None,
+                service_path: Some(path_str),
+                summary: "installed, not loaded (launchd)".to_owned(),
+            }),
         }
     } else if cfg!(target_os = "linux") {
         let unit = systemd_unit_path()?;
+        let path_str = unit.display().to_string();
         if !unit.exists() {
-            return Ok(format!("not installed (missing {})", unit.display()));
+            return Ok(ServiceStatusInfo {
+                manager: "systemd",
+                installed: false,
+                running: false,
+                pid: None,
+                service_path: Some(path_str),
+                summary: "not installed".to_owned(),
+            });
         }
         let out = StdCommand::new("systemctl")
-            .args(["--user", "status", "--no-pager", "cloudbuild-agent.service"])
+            .args([
+                "--user",
+                "show",
+                "cloudbuild-agent.service",
+                "-p",
+                "ActiveState",
+                "-p",
+                "MainPID",
+            ])
             .output()?;
-        Ok(format!(
-            "installed ({})\n{}",
-            unit.display(),
-            String::from_utf8_lossy(&out.stdout).trim()
-        ))
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut active = false;
+        let mut pid = None;
+        for line in text.lines() {
+            if let Some(val) = line.strip_prefix("ActiveState=") {
+                active = val.trim() == "active";
+            } else if let Some(val) = line.strip_prefix("MainPID=")
+                && let Ok(p) = val.trim().parse::<u32>()
+                && p > 0
+            {
+                pid = Some(p);
+            }
+        }
+        let summary = if active {
+            match pid {
+                Some(p) => format!("running (systemd, pid {p})"),
+                None => "running (systemd)".to_owned(),
+            }
+        } else {
+            "stopped (systemd)".to_owned()
+        };
+        Ok(ServiceStatusInfo {
+            manager: "systemd",
+            installed: true,
+            running: active,
+            pid,
+            service_path: Some(path_str),
+            summary,
+        })
     } else if cfg!(target_os = "windows") {
         let out = StdCommand::new("schtasks")
             .args(["/Query", "/TN", "CloudBuildAgent", "/FO", "LIST"])
             .output()?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            Ok("not installed (missing Windows scheduled task CloudBuildAgent)".to_string())
+        if !out.status.success() {
+            return Ok(ServiceStatusInfo {
+                manager: "task-scheduler",
+                installed: false,
+                running: false,
+                pid: None,
+                service_path: None,
+                summary: "not installed".to_owned(),
+            });
         }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let running = text.lines().any(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.starts_with("status:") && lower.contains("running")
+        });
+        Ok(ServiceStatusInfo {
+            manager: "task-scheduler",
+            installed: true,
+            running,
+            pid: None,
+            service_path: Some("schtasks:CloudBuildAgent".to_owned()),
+            summary: if running {
+                "running (task-scheduler)".to_owned()
+            } else {
+                "installed, stopped (task-scheduler)".to_owned()
+            },
+        })
     } else {
-        Ok("unsupported OS for native service status".to_string())
+        Ok(ServiceStatusInfo {
+            manager: "unsupported",
+            installed: false,
+            running: false,
+            pid: None,
+            service_path: None,
+            summary: "unsupported OS".to_owned(),
+        })
     }
+}
+
+fn parse_launchd_pid(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("\"PID\"")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let digits = val.trim().trim_end_matches(';').trim();
+            if let Ok(pid) = digits.parse::<u32>() {
+                return Some(pid);
+            }
+        }
+    }
+    None
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -678,13 +803,18 @@ fn install_launchd_service(exe: &Path, args: &[String]) -> Result<PathBuf> {
     let domain = format!("gui/{uid}");
     let _ = StdCommand::new("launchctl")
         .args(["bootout", &domain, &plist.display().to_string()])
-        .status();
+        .output();
     let status = StdCommand::new("launchctl")
         .args(["bootstrap", &domain, &plist.display().to_string()])
-        .status()
+        .output()
         .context("running launchctl bootstrap")?;
-    if !status.success() {
-        bail!("launchctl bootstrap failed with {status}");
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        bail!(
+            "launchctl bootstrap failed ({}): {}",
+            status.status,
+            stderr.trim()
+        );
     }
     Ok(plist)
 }

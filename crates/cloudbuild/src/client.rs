@@ -34,13 +34,17 @@ pub struct RpcClient {
     routed_to: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RemoteBuildSummary {
     pub exit_code: i32,
     pub duration_ms: u64,
     pub uploaded_blobs: usize,
     pub fetched_artifacts: Vec<RelPath>,
     pub routed_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +55,9 @@ pub struct RemoteExecRequest {
     pub preserve_dirs: Vec<RelPath>,
     pub artifact_dirs: Vec<RelPath>,
     pub constraints: RouteConstraints,
+    /// When `true` (e.g. `--json`), suppress live stdout/stderr printing and return captured
+    /// streams inside [`RemoteBuildSummary`].
+    pub capture_output: bool,
 }
 
 impl RpcClient {
@@ -589,7 +596,9 @@ pub async fn run_remote_exec(
         RpcClient::connect_with_constraints(host, Some(&scanned.workspace_id), &req.constraints)
             .await?;
     let routed_to = rpc.routed_to().map(ToOwned::to_owned);
-    if let Some(target) = &routed_to {
+    if !req.capture_output
+        && let Some(target) = &routed_to
+    {
         eprintln!("cloudbuild: routed to {target}");
     }
 
@@ -617,7 +626,9 @@ pub async fn run_remote_exec(
         })
         .await?;
 
-    let color = if std::io::stderr().is_terminal() {
+    let color = if req.capture_output {
+        ColorMode::Never
+    } else if std::io::stderr().is_terminal() {
         ColorMode::Always
     } else {
         ColorMode::Auto
@@ -629,6 +640,10 @@ pub async fn run_remote_exec(
             env.insert(key.to_owned(), val);
         }
     }
+
+    let mut captured_stdout = String::new();
+    let mut captured_stderr = String::new();
+    let capture = req.capture_output;
 
     let exec_result = rpc
         .exec_run(
@@ -642,14 +657,23 @@ pub async fn run_remote_exec(
                 fetch_artifacts: req.fetch_artifacts,
                 artifact_dirs: req.artifact_dirs,
             },
-            |stream, text| match stream {
-                OutputStream::Stdout => {
-                    let _ = std::io::stdout().write_all(text.as_bytes());
-                    let _ = std::io::stdout().flush();
-                }
-                OutputStream::Stderr => {
-                    let _ = std::io::stderr().write_all(text.as_bytes());
-                    let _ = std::io::stderr().flush();
+            |stream, text| {
+                if capture {
+                    match stream {
+                        OutputStream::Stdout => captured_stdout.push_str(text),
+                        OutputStream::Stderr => captured_stderr.push_str(text),
+                    }
+                } else {
+                    match stream {
+                        OutputStream::Stdout => {
+                            let _ = std::io::stdout().write_all(text.as_bytes());
+                            let _ = std::io::stdout().flush();
+                        }
+                        OutputStream::Stderr => {
+                            let _ = std::io::stderr().write_all(text.as_bytes());
+                            let _ = std::io::stderr().flush();
+                        }
+                    }
                 }
             },
         )
@@ -673,6 +697,8 @@ pub async fn run_remote_exec(
         uploaded_blobs,
         fetched_artifacts,
         routed_to,
+        stdout: capture.then_some(captured_stdout),
+        stderr: capture.then_some(captured_stderr),
     })
 }
 
@@ -700,6 +726,17 @@ pub async fn run_remote_cargo_with_constraints(
     fetch_artifacts: bool,
     constraints: RouteConstraints,
 ) -> Result<RemoteBuildSummary> {
+    run_remote_cargo_with_options(host, cwd, args, fetch_artifacts, constraints, false).await
+}
+
+pub async fn run_remote_cargo_with_options(
+    host: &HostConfig,
+    cwd: &Path,
+    args: Vec<String>,
+    fetch_artifacts: bool,
+    constraints: RouteConstraints,
+    capture_output: bool,
+) -> Result<RemoteBuildSummary> {
     run_remote_exec(
         host,
         cwd,
@@ -710,6 +747,7 @@ pub async fn run_remote_cargo_with_constraints(
             preserve_dirs: Vec::new(),
             artifact_dirs: Vec::new(),
             constraints,
+            capture_output,
         },
     )
     .await

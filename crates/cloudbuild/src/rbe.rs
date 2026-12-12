@@ -507,10 +507,51 @@ fn bazel_on_path() -> bool {
     false
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BazelrcUpdateOutcome {
     AlreadyConfigured,
     Updated,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BazelrcStatus {
+    pub path: Option<String>,
+    pub exists: bool,
+    pub bazel_installed: bool,
+    pub configured: bool,
+}
+
+/// Inspect whether `~/.bazelrc` exists and already points at `rbe_listen`.
+pub fn inspect_bazelrc_status(rbe_listen: SocketAddr) -> BazelrcStatus {
+    let bazel_installed = bazel_on_path();
+    let Some(path) = user_bazelrc_path() else {
+        return BazelrcStatus {
+            path: None,
+            exists: false,
+            bazel_installed,
+            configured: false,
+        };
+    };
+    let exists = path.exists();
+    let target_url = format!("grpc://{rbe_listen}");
+    let configured = exists
+        && fs::read_to_string(&path)
+            .map(|contents| {
+                contents.lines().any(|line| {
+                    let trimmed = line.trim();
+                    !trimmed.starts_with('#')
+                        && (trimmed.contains(&target_url)
+                            || trimmed.starts_with("build:cloud --remote_executor="))
+                })
+            })
+            .unwrap_or(false);
+    BazelrcStatus {
+        path: Some(path.display().to_string()),
+        exists,
+        bazel_installed,
+        configured,
+    }
 }
 
 /// Idempotently add `build:cloud --remote_executor=grpc://<listen>` to `bazelrc_path`.

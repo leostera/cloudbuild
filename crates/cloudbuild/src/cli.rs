@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,33 +8,41 @@ use clap::{Parser, Subcommand};
 use cloudbuild_protocol::{
     ArchKind, CapabilityTag, FallbackPolicy, HostName, NodeId, OsKind, RelPath, RouteConstraints,
 };
+use serde::Serialize;
 
 use crate::agent::{
-    AgentOptions, AgentServiceInstallOptions, agent_service_status, auto_tags_for_this_host,
-    default_agent_state_dir, detect_hostname, install_agent_service, run_agent_forever,
-    uninstall_agent_service,
+    AgentOptions, AgentServiceInstallOptions, ServiceStatusInfo, agent_service_status_info,
+    auto_tags_for_this_host, default_agent_state_dir, detect_hostname, install_agent_service,
+    run_agent_forever, uninstall_agent_service,
 };
 use crate::client::{
-    RemoteExecRequest, RpcClient, fetch_mesh_nodes, run_remote_cargo_with_constraints,
-    run_remote_exec,
+    RemoteExecRequest, RpcClient, fetch_mesh_nodes, run_remote_cargo_with_options, run_remote_exec,
 };
 use crate::config::{
     AgentConfig, Config, DEFAULT_RBE_LISTEN, HostConfig, RbeConfig, load_project_cloud_config,
 };
-use crate::rbe::{RbeServeOptions, maybe_configure_bazelrc, run_rbe_gateway};
+use crate::rbe::{
+    BazelrcStatus, RbeServeOptions, ensure_bazelrc_configured, inspect_bazelrc_status,
+    maybe_configure_bazelrc, run_rbe_gateway, user_bazelrc_path,
+};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
     RouteDecision, ShimmedTool, classify_cargo_args, classify_tool_args, default_shim_dir,
     install_shims, run_local_cargo, run_local_tool, uninstall_shims,
 };
+use crate::ui::{Term, print_json};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "cloudbuild",
     version,
-    about = "Run Cargo and other workspace builds remotely on your own servers or Cloudflare Containers"
+    about = "Streaming remote build engine, multi-OS compute mesh, and REAPI v2.2 Bazel RBE gateway"
 )]
 struct Cli {
+    /// Output machine-readable JSON (works with any subcommand).
+    #[arg(long, global = true)]
+    json: bool,
+
     /// Target host name (overrides default host and CLOUDBUILD_HOST).
     #[arg(long, global = true)]
     host: Option<String>,
@@ -138,7 +147,7 @@ enum Commands {
         cloudflare: bool,
     },
 
-    /// Manage remote build hosts.
+    /// Manage remote build hosts (`ls`, `add`, `rm`, `default`).
     Host {
         #[command(subcommand)]
         action: HostAction,
@@ -148,11 +157,7 @@ enum Commands {
     Ping,
 
     /// List registered machines in the CloudBuild Mesh Hub (online/offline, GPUs, tags, load).
-    Nodes {
-        /// Output raw JSON instead of a table.
-        #[arg(long)]
-        json: bool,
-    },
+    Nodes,
 
     /// Install & start the persistent CloudBuild daemon (`launchd` / `systemd` / Task Scheduler).
     /// By default runs both the mesh agent and the local REAPI v2.2 RBE gateway (`127.0.0.1:8980`).
@@ -194,10 +199,10 @@ enum Commands {
         configure_bazelrc: bool,
     },
 
-    /// Stop and remove the installed CloudBuild Mesh background service on this machine.
+    /// Stop and remove the installed CloudBuild background service on this machine.
     Uninstall,
 
-    /// Show this machine's CloudBuild Mesh daemon status, node name, and capability tags.
+    /// Show this machine's CloudBuild daemon status, mesh node info, RBE gateway, and tags.
     Status,
 
     /// Manage capability tags advertised by this machine (e.g. `cloudbuild tags add ios-signing xcode`).
@@ -206,13 +211,13 @@ enum Commands {
         action: TagsAction,
     },
 
-    /// Run or manage the mesh agent directly (`cloudbuild agent run` for foreground mode).
+    /// Run or manage the daemon directly (`cloudbuild agent run` for foreground mode).
     Agent {
         #[command(subcommand)]
         action: AgentAction,
     },
 
-    /// Manage the transparent `cargo` PATH shim (~/.cloudbuild/shims/cargo).
+    /// Manage transparent PATH shims (~/.cloudbuild/shims/{cargo,bun,vite}).
     Shim {
         #[command(subcommand)]
         action: ShimAction,
@@ -233,7 +238,7 @@ enum Commands {
         command: Vec<String>,
     },
 
-    /// Start a local REAPI v2.2 gRPC Remote Build Execution gateway for Bazel / Buck2 / Reclient.
+    /// Start a foreground REAPI v2.2 gRPC Remote Build Execution gateway for Bazel / Buck2 / Reclient.
     Rbe {
         /// Address to listen on for gRPC/HTTP2 traffic (e.g. `127.0.0.1:8980`).
         #[arg(long, default_value = "127.0.0.1:8980", env = "CLOUDBUILD_RBE_LISTEN")]
@@ -286,13 +291,13 @@ enum TagsAction {
         #[arg(required = true)]
         tags: Vec<String>,
     },
-    /// List declared and auto-detected capability tags on this machine.
+    /// List declared, auto-detected, and effective capability tags on this machine.
     Ls,
 }
 
 #[derive(Debug, Subcommand)]
 enum AgentAction {
-    /// Run the mesh agent daemon in the foreground (connects outbound to the hub).
+    /// Run the daemon in the foreground (mesh agent + local RBE gateway).
     Run {
         /// Node id advertised to the mesh hub (defaults to sanitized hostname).
         #[arg(long, env = "CLOUDBUILD_NODE_NAME")]
@@ -376,6 +381,12 @@ enum ShimAction {
     Status,
 }
 
+#[derive(Serialize)]
+struct JsonError {
+    ok: bool,
+    error: String,
+}
+
 pub async fn entrypoint() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -385,10 +396,19 @@ pub async fn entrypoint() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
+    let json_requested = std::env::args().any(|a| a == "--json");
+
     match run().await {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
-            eprintln!("cloudbuild: {err:#}");
+            if json_requested {
+                let _ = print_json(&JsonError {
+                    ok: false,
+                    error: format!("{err:#}"),
+                });
+            } else {
+                eprintln!("cloudbuild: {err:#}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -414,6 +434,7 @@ async fn run() -> Result<i32> {
     };
 
     let cli = Cli::parse_from(cli_args);
+    let json = cli.json;
     let constraints = cli.route_constraints()?;
 
     match cli.command {
@@ -440,106 +461,18 @@ async fn run() -> Result<i32> {
             .await?;
             Ok(0)
         }
-        Commands::Host { action } => handle_host_action(action),
-        Commands::Ping => {
-            let cwd = std::env::current_dir()?;
-            let cfg = Config::load()?;
-            let proj = load_project_cloud_config(&cwd);
-            let (name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
-            let mut rpc = RpcClient::connect_with_constraints(&host, None, &constraints).await?;
-            let info = rpc.host_info().await?;
-            let routed = rpc.routed_to().unwrap_or("direct");
-            println!(
-                "host={} routed_to={} url={} target={} runner={:?} cpus={} rustc={}",
-                name,
-                routed,
-                host.url,
-                info.target_triple,
-                info.runner,
-                info.cpus,
-                info.tools
-                    .get("rustc")
-                    .map(String::as_str)
-                    .unwrap_or("unknown"),
-            );
-            Ok(0)
-        }
-        Commands::Nodes { json } => {
-            let cwd = std::env::current_dir()?;
-            let cfg = Config::load()?;
-            let proj = load_project_cloud_config(&cwd);
-            let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
-            let resp = fetch_mesh_nodes(&host).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
-                return Ok(0);
-            }
-            if resp.nodes.is_empty() {
-                println!(
-                    "no mesh nodes registered yet (run `cloudbuild agent run` on a machine to join)"
-                );
-                return Ok(0);
-            }
-            println!(
-                "{:<20} {:<8} {:<14} {:<10} {:<14} {:<10} TAGS / GPUS",
-                "NODE", "STATUS", "PLATFORM", "JOBS", "RAM FREE/TOT", "LOAD"
-            );
-            for n in &resp.nodes {
-                let status = if n.online { "online" } else { "offline" };
-                let plat = format!("{}/{}", n.capabilities.os, n.capabilities.arch);
-                let jobs = format!(
-                    "{}/{}",
-                    n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0),
-                    n.capabilities.max_concurrency
-                );
-                let ram = match &n.telemetry {
-                    Some(t) => format!(
-                        "{:.1}/{:.1}G",
-                        t.free_memory_mb as f64 / 1024.0,
-                        n.capabilities.total_memory_mb as f64 / 1024.0
-                    ),
-                    None => format!("-/{:.1}G", n.capabilities.total_memory_mb as f64 / 1024.0),
-                };
-                let load = match &n.telemetry {
-                    Some(t) => format!("{:.2}", t.load_avg_1m),
-                    None => "-".to_string(),
-                };
-                let mut extras: Vec<String> = n
-                    .capabilities
-                    .tags
-                    .iter()
-                    .map(|t| t.as_str().to_string())
-                    .collect();
-                for gpu in &n.capabilities.gpus {
-                    let g = match gpu.vram_mb {
-                        Some(v) => format!("gpu:{} ({}G)", gpu.model, v / 1024),
-                        None => format!("gpu:{}", gpu.model),
-                    };
-                    extras.push(g);
-                }
-                println!(
-                    "{:<20} {:<8} {:<14} {:<10} {:<14} {:<10} {}",
-                    n.node_id.as_str(),
-                    status,
-                    plat,
-                    jobs,
-                    ram,
-                    load,
-                    extras.join(", ")
-                );
-            }
-            Ok(0)
-        }
+        Commands::Host { action } => handle_host_action(action, json),
+        Commands::Ping => handle_ping(cli.host.as_deref(), &constraints, json).await,
+        Commands::Nodes => handle_nodes(cli.host.as_deref(), json).await,
         Commands::Rbe { listen } => {
             let cwd = std::env::current_dir()?;
             let cfg = Config::load()?;
             let proj = load_project_cloud_config(&cwd);
             let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
-            let default_constraints = cli.route_constraints()?;
             run_rbe_gateway(RbeServeOptions {
                 listen,
                 host,
-                default_constraints,
+                default_constraints: constraints,
             })
             .await?;
             Ok(0)
@@ -568,16 +501,19 @@ async fn run() -> Result<i32> {
                     no_agent,
                     configure_bazelrc,
                 },
+                json,
             )
             .await
         }
         Commands::Uninstall => {
-            handle_agent_action(cli.host.as_deref(), AgentAction::Uninstall).await
+            handle_agent_action(cli.host.as_deref(), AgentAction::Uninstall, json).await
         }
-        Commands::Status => handle_agent_action(cli.host.as_deref(), AgentAction::Status).await,
-        Commands::Tags { action } => handle_tags_action(action),
-        Commands::Agent { action } => handle_agent_action(cli.host.as_deref(), action).await,
-        Commands::Shim { action } => handle_shim_action(action),
+        Commands::Status => {
+            handle_agent_action(cli.host.as_deref(), AgentAction::Status, json).await
+        }
+        Commands::Tags { action } => handle_tags_action(action, json),
+        Commands::Agent { action } => handle_agent_action(cli.host.as_deref(), action, json).await,
+        Commands::Shim { action } => handle_shim_action(action, json),
         Commands::Exec {
             preserve_dirs,
             artifact_dirs,
@@ -609,9 +545,22 @@ async fn run() -> Result<i32> {
                     preserve_dirs,
                     artifact_dirs,
                     constraints,
+                    capture_output: json,
                 },
             )
             .await?;
+            if json {
+                #[derive(Serialize)]
+                struct ExecJson<'a> {
+                    ok: bool,
+                    #[serde(flatten)]
+                    summary: &'a crate::client::RemoteBuildSummary,
+                }
+                print_json(&ExecJson {
+                    ok: summary.exit_code == 0,
+                    summary: &summary,
+                })?;
+            }
             Ok(summary.exit_code)
         }
         Commands::Cargo(args) => {
@@ -631,13 +580,204 @@ async fn run() -> Result<i32> {
                     }
                 );
             let summary =
-                run_remote_cargo_with_constraints(&host, &cwd, args, fetch, constraints).await?;
+                run_remote_cargo_with_options(&host, &cwd, args, fetch, constraints, json).await?;
+            if json {
+                #[derive(Serialize)]
+                struct CargoJson<'a> {
+                    ok: bool,
+                    #[serde(flatten)]
+                    summary: &'a crate::client::RemoteBuildSummary,
+                }
+                print_json(&CargoJson {
+                    ok: summary.exit_code == 0,
+                    summary: &summary,
+                })?;
+            }
             Ok(summary.exit_code)
         }
     }
 }
 
-async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Result<i32> {
+async fn handle_ping(
+    host_flag: Option<&str>,
+    constraints: &RouteConstraints,
+    json: bool,
+) -> Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let cfg = Config::load()?;
+    let proj = load_project_cloud_config(&cwd);
+    let (name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+    let mut rpc = RpcClient::connect_with_constraints(&host, None, constraints).await?;
+    let info = rpc.host_info().await?;
+    let routed = rpc.routed_to().unwrap_or("direct").to_owned();
+    rpc.close().await;
+
+    if json {
+        #[derive(Serialize)]
+        struct PingJson {
+            ok: bool,
+            host: String,
+            routed_to: String,
+            url: String,
+            target_triple: String,
+            os: String,
+            arch: String,
+            runner: String,
+            cpus: usize,
+            tools: std::collections::BTreeMap<String, String>,
+        }
+        print_json(&PingJson {
+            ok: true,
+            host: name.to_string(),
+            routed_to: routed,
+            url: host.url,
+            target_triple: info.target_triple,
+            os: info.os,
+            arch: info.arch,
+            runner: format!("{:?}", info.runner).to_ascii_lowercase(),
+            cpus: info.cpus,
+            tools: info.tools,
+        })?;
+        return Ok(0);
+    }
+
+    let term = Term::stdout();
+    term.section(&format!(
+        "{}  {}",
+        term.ok_badge("Connected"),
+        term.dim(&format!("({name})"))
+    ));
+    term.kv("Routed to", &term.cyan(&routed));
+    term.kv("URL", &host.url);
+    term.kv(
+        "Platform",
+        &format!("{} ({} cores)", info.target_triple, info.cpus),
+    );
+    term.kv("Runner", &format!("{:?}", info.runner).to_ascii_lowercase());
+    if !info.tools.is_empty() {
+        let mut tool_list: Vec<String> = info
+            .tools
+            .iter()
+            .map(|(k, v)| {
+                let stripped = v.strip_prefix(k).map(str::trim_start).unwrap_or(v.as_str());
+                let short = stripped.split_whitespace().next().unwrap_or(stripped);
+                format!("{k} {short}")
+            })
+            .collect();
+        tool_list.sort();
+        term.kv("Tools", &tool_list.join(", "));
+    }
+    Ok(0)
+}
+
+async fn handle_nodes(host_flag: Option<&str>, json: bool) -> Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let cfg = Config::load()?;
+    let proj = load_project_cloud_config(&cwd);
+    let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+    let resp = fetch_mesh_nodes(&host).await?;
+    if json {
+        print_json(&resp)?;
+        return Ok(0);
+    }
+
+    let term = Term::stdout();
+    if resp.nodes.is_empty() {
+        println!(
+            "{}",
+            term.warn_badge(
+                "No mesh nodes registered yet — run `cloudbuild install` on a machine to join."
+            )
+        );
+        return Ok(0);
+    }
+
+    let mut online_count = 0usize;
+    let mut offline_count = 0usize;
+    let mut rows = Vec::with_capacity(resp.nodes.len());
+
+    for n in &resp.nodes {
+        let status = if n.online {
+            online_count += 1;
+            term.ok_badge("online")
+        } else {
+            offline_count += 1;
+            term.off_badge("offline")
+        };
+        let plat = format!("{}/{}", n.capabilities.os, n.capabilities.arch);
+        let jobs = format!(
+            "{}/{}",
+            n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0),
+            n.capabilities.max_concurrency
+        );
+        let ram = match &n.telemetry {
+            Some(t) if n.capabilities.total_memory_mb > 0 => format!(
+                "{:.1}/{:.1}G",
+                t.free_memory_mb as f64 / 1024.0,
+                n.capabilities.total_memory_mb as f64 / 1024.0
+            ),
+            _ if n.capabilities.total_memory_mb > 0 => {
+                format!("-/{:.1}G", n.capabilities.total_memory_mb as f64 / 1024.0)
+            }
+            _ => "-".to_owned(),
+        };
+        let load = match &n.telemetry {
+            Some(t) if n.online => format!("{:.2}", t.load_avg_1m),
+            _ => "-".to_owned(),
+        };
+        let mut extras: Vec<String> = n
+            .capabilities
+            .tags
+            .iter()
+            .map(|t| t.as_str().to_string())
+            .collect();
+        for gpu in &n.capabilities.gpus {
+            let g = match gpu.vram_mb {
+                Some(v) => format!("gpu:{} ({}G)", gpu.model, v / 1024),
+                None => format!("gpu:{}", gpu.model),
+            };
+            extras.push(g);
+        }
+        let node_label = if n.online {
+            term.bold(n.node_id.as_str())
+        } else {
+            term.dim(n.node_id.as_str())
+        };
+        rows.push(vec![
+            node_label,
+            status,
+            plat,
+            jobs,
+            ram,
+            load,
+            extras.join(", "),
+        ]);
+    }
+
+    term.table(
+        &[
+            "NODE",
+            "STATUS",
+            "PLATFORM",
+            "JOBS",
+            "RAM FREE/TOT",
+            "LOAD",
+            "TAGS / GPUS",
+        ],
+        &rows,
+    );
+    println!(
+        "\n{}",
+        term.dim(&format!("{online_count} online · {offline_count} offline"))
+    );
+    Ok(0)
+}
+
+async fn handle_agent_action(
+    host_flag: Option<&str>,
+    action: AgentAction,
+    json: bool,
+) -> Result<i32> {
     match action {
         AgentAction::Run {
             name,
@@ -782,31 +922,102 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
                 docker_image: agent_cfg.docker.clone(),
                 max_concurrency: max_concurrency.max(1),
             })?;
+
+            if json {
+                if !no_rbe
+                    && configure_bazelrc
+                    && let Some(bpath) = user_bazelrc_path()
+                {
+                    let _ = ensure_bazelrc_configured(&bpath, rbe_listen)?;
+                }
+                let bazelrc = if !no_rbe {
+                    Some(inspect_bazelrc_status(rbe_listen))
+                } else {
+                    None
+                };
+                #[derive(Serialize)]
+                struct InstallJson {
+                    ok: bool,
+                    node: String,
+                    service_path: String,
+                    agent_enabled: bool,
+                    declared_tags: Vec<String>,
+                    rbe_enabled: bool,
+                    rbe_listen: Option<String>,
+                    bazelrc: Option<BazelrcStatus>,
+                }
+                print_json(&InstallJson {
+                    ok: true,
+                    node: node_id.as_str().to_owned(),
+                    service_path: path.display().to_string(),
+                    agent_enabled: agent_cfg.enabled,
+                    declared_tags: agent_cfg
+                        .tags
+                        .iter()
+                        .map(|t| t.as_str().to_owned())
+                        .collect(),
+                    rbe_enabled: !no_rbe,
+                    rbe_listen: (!no_rbe).then(|| format!("grpc://{rbe_listen}")),
+                    bazelrc,
+                })?;
+                return Ok(0);
+            }
+
+            let term = Term::stdout();
             let all_tags: Vec<&str> = agent_cfg.tags.iter().map(|t| t.as_str()).collect();
-            println!(
-                "installed and started cloudbuild daemon `{}` ({})",
-                node_id,
-                path.display()
-            );
+            term.check_line(&format!(
+                "Installed & started CloudBuild daemon {}",
+                term.bold(node_id.as_str())
+            ));
+            term.kv("Service", &path.display().to_string());
             if agent_cfg.enabled {
-                println!(
-                    "  mesh agent: enabled | declared tags: [{}]",
-                    all_tags.join(", ")
+                term.kv(
+                    "Mesh agent",
+                    &format!(
+                        "{}  {}",
+                        term.ok_badge("enabled"),
+                        term.dim(&format!("tags: [{}]", all_tags.join(", ")))
+                    ),
                 );
             } else {
-                println!("  mesh agent: disabled (--no-agent client-only mode)");
+                term.kv("Mesh agent", &term.off_badge("disabled (--no-agent)"));
             }
             if !no_rbe {
-                println!("  rbe gRPC:   grpc://{rbe_listen}");
-                println!("  bazel:      bazel build --remote_executor=grpc://{rbe_listen} //...");
+                term.kv(
+                    "RBE gateway",
+                    &term.ok_badge(&format!("grpc://{rbe_listen}")),
+                );
+                term.kv(
+                    "Bazel",
+                    &format!("bazel build --remote_executor=grpc://{rbe_listen} //..."),
+                );
                 maybe_configure_bazelrc(rbe_listen, configure_bazelrc)?;
             } else {
-                println!("  rbe gRPC:   disabled (--no-rbe)");
+                term.kv("RBE gateway", &term.off_badge("disabled (--no-rbe)"));
             }
             Ok(0)
         }
         AgentAction::Uninstall => {
-            uninstall_agent_service()?;
+            let removed = uninstall_agent_service()?;
+            if json {
+                #[derive(Serialize)]
+                struct UninstallJson {
+                    ok: bool,
+                    removed: bool,
+                    service_path: Option<String>,
+                }
+                print_json(&UninstallJson {
+                    ok: true,
+                    removed: removed.is_some(),
+                    service_path: removed.map(|p| p.display().to_string()),
+                })?;
+                return Ok(0);
+            }
+            let term = Term::stdout();
+            match removed {
+                Some(p) => term.check_line(&format!("Removed CloudBuild daemon ({})", p.display())),
+                None => println!("{}", term.dim("CloudBuild daemon was not installed.")),
+            }
             Ok(0)
         }
         AgentAction::Status => {
@@ -821,43 +1032,146 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
                         .as_str()
                         .to_string()
                 });
-            let declared: Vec<&str> = agent_cfg.tags.iter().map(|t| t.as_str()).collect();
-            let auto = auto_tags_for_this_host();
-            let auto_list: Vec<&str> = auto.iter().map(|t| t.as_str()).collect();
-            println!("node:          {node}");
-            println!(
-                "mesh agent:    {}",
-                if agent_cfg.enabled {
-                    "enabled"
-                } else {
-                    "disabled (--no-agent)"
-                }
-            );
-            println!("declared tags: [{}]", declared.join(", "));
-            println!("auto tags:     [{}]", auto_list.join(", "));
-            println!("service:       {}", agent_service_status()?);
-            if rbe_cfg.enabled {
-                let probe = tokio::time::timeout(
-                    std::time::Duration::from_millis(150),
-                    tokio::net::TcpStream::connect(&rbe_cfg.listen),
+            let declared: Vec<String> = agent_cfg
+                .tags
+                .iter()
+                .map(|t| t.as_str().to_owned())
+                .collect();
+            let auto_set = auto_tags_for_this_host();
+            let auto_list: Vec<String> = auto_set.iter().map(|t| t.as_str().to_owned()).collect();
+            let service = agent_service_status_info()?;
+
+            let rbe_listening = if rbe_cfg.enabled {
+                matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(150),
+                        tokio::net::TcpStream::connect(&rbe_cfg.listen),
+                    )
+                    .await,
+                    Ok(Ok(_))
                 )
-                .await;
-                let state = match probe {
-                    Ok(Ok(_)) => format!("listening on grpc://{}", rbe_cfg.listen),
-                    _ => format!("not listening on grpc://{}", rbe_cfg.listen),
-                };
-                println!("rbe gateway:   {state}");
             } else {
-                println!("rbe gateway:   disabled");
+                false
+            };
+
+            let bazelrc = rbe_cfg
+                .listen
+                .parse::<SocketAddr>()
+                .ok()
+                .map(inspect_bazelrc_status);
+
+            if json {
+                #[derive(Serialize)]
+                struct RbeStatusJson {
+                    enabled: bool,
+                    listening: bool,
+                    endpoint: String,
+                }
+                #[derive(Serialize)]
+                struct AgentStatusJson {
+                    enabled: bool,
+                    declared_tags: Vec<String>,
+                    auto_tags: Vec<String>,
+                }
+                #[derive(Serialize)]
+                struct StatusJson {
+                    node: String,
+                    default_host: Option<String>,
+                    service: ServiceStatusInfo,
+                    agent: AgentStatusJson,
+                    rbe: RbeStatusJson,
+                    bazelrc: Option<BazelrcStatus>,
+                }
+                print_json(&StatusJson {
+                    node,
+                    default_host: cfg.default_host.map(|h| h.to_string()),
+                    service,
+                    agent: AgentStatusJson {
+                        enabled: agent_cfg.enabled,
+                        declared_tags: declared,
+                        auto_tags: auto_list,
+                    },
+                    rbe: RbeStatusJson {
+                        enabled: rbe_cfg.enabled,
+                        listening: rbe_listening,
+                        endpoint: format!("grpc://{}", rbe_cfg.listen),
+                    },
+                    bazelrc,
+                })?;
+                return Ok(0);
+            }
+
+            let term = Term::stdout();
+            term.section(&format!(
+                "CloudBuild Daemon  {}",
+                term.dim(&format!("({node})"))
+            ));
+            let svc_val = if service.running {
+                term.ok_badge(&service.summary)
+            } else if service.installed {
+                term.warn_badge(&service.summary)
+            } else {
+                term.off_badge(&service.summary)
+            };
+            term.kv("Service", &svc_val);
+            if let Some(h) = cfg.default_host {
+                term.kv("Host", h.as_str());
+            }
+            term.kv(
+                "Mesh agent",
+                &if agent_cfg.enabled {
+                    term.ok_badge("enabled")
+                } else {
+                    term.off_badge("disabled (--no-agent)")
+                },
+            );
+            term.kv(
+                "Declared tags",
+                &if declared.is_empty() {
+                    term.dim("none")
+                } else {
+                    declared.join(", ")
+                },
+            );
+            term.kv(
+                "Auto tags",
+                &if auto_list.is_empty() {
+                    term.dim("none")
+                } else {
+                    auto_list.join(", ")
+                },
+            );
+            let rbe_val = if !rbe_cfg.enabled {
+                term.off_badge("disabled")
+            } else if rbe_listening {
+                term.ok_badge(&format!("listening on grpc://{}", rbe_cfg.listen))
+            } else {
+                term.warn_badge(&format!("not listening on grpc://{}", rbe_cfg.listen))
+            };
+            term.kv("RBE gateway", &rbe_val);
+            if let Some(b) = bazelrc
+                && rbe_cfg.enabled
+                && (b.exists || b.bazel_installed)
+            {
+                let b_val = if b.configured {
+                    term.ok_badge(&format!(
+                        "configured ({})",
+                        b.path.as_deref().unwrap_or("~/.bazelrc")
+                    ))
+                } else {
+                    term.warn_badge("not configured (run `cloudbuild install --configure-bazelrc`)")
+                };
+                term.kv("Bazelrc", &b_val);
             }
             Ok(0)
         }
     }
 }
 
-fn handle_tags_action(action: TagsAction) -> Result<i32> {
+fn handle_tags_action(action: TagsAction, json: bool) -> Result<i32> {
     let mut cfg = Config::load()?;
     let agent_cfg = cfg.agent.get_or_insert_with(AgentConfig::default);
+    let term = Term::stdout();
 
     match action {
         TagsAction::Add { tags } => {
@@ -872,17 +1186,40 @@ fn handle_tags_action(action: TagsAction) -> Result<i32> {
                     added.push(tag.as_str().to_string());
                 }
             }
-            let all: Vec<String> = agent_cfg
+            let declared: Vec<String> = agent_cfg
                 .tags
                 .iter()
                 .map(|t| t.as_str().to_string())
                 .collect();
+            let auto = auto_tags_for_this_host();
+            let effective = merge_tag_lists(&agent_cfg.tags, &auto);
             cfg.save()?;
-            println!(
-                "added tags [{}] -> declared tags: [{}] (running agent picks this up automatically within 5s)",
+
+            if json {
+                #[derive(Serialize)]
+                struct TagsMutJson {
+                    ok: bool,
+                    added: Vec<String>,
+                    declared: Vec<String>,
+                    auto: Vec<String>,
+                    effective: Vec<String>,
+                }
+                print_json(&TagsMutJson {
+                    ok: true,
+                    added,
+                    declared,
+                    auto: auto.iter().map(|t| t.as_str().to_owned()).collect(),
+                    effective,
+                })?;
+                return Ok(0);
+            }
+            term.check_line(&format!(
+                "Added [{}]  {}",
                 added.join(", "),
-                all.join(", ")
-            );
+                term.dim("(running daemon picks this up within 5s)")
+            ));
+            term.kv("Declared", &declared.join(", "));
+            term.kv("Effective", &effective.join(", "));
         }
         TagsAction::Rm { tags } => {
             let mut removed = Vec::new();
@@ -897,27 +1234,107 @@ fn handle_tags_action(action: TagsAction) -> Result<i32> {
                     }
                 }
             }
-            let all: Vec<String> = agent_cfg
+            let declared: Vec<String> = agent_cfg
                 .tags
                 .iter()
                 .map(|t| t.as_str().to_string())
                 .collect();
+            let auto = auto_tags_for_this_host();
+            let effective = merge_tag_lists(&agent_cfg.tags, &auto);
             cfg.save()?;
-            println!(
-                "removed tags [{}] -> declared tags: [{}]",
-                removed.join(", "),
-                all.join(", ")
+
+            if json {
+                #[derive(Serialize)]
+                struct TagsRmJson {
+                    ok: bool,
+                    removed: Vec<String>,
+                    declared: Vec<String>,
+                    auto: Vec<String>,
+                    effective: Vec<String>,
+                }
+                print_json(&TagsRmJson {
+                    ok: true,
+                    removed,
+                    declared,
+                    auto: auto.iter().map(|t| t.as_str().to_owned()).collect(),
+                    effective,
+                })?;
+                return Ok(0);
+            }
+            term.check_line(&format!("Removed [{}]", removed.join(", ")));
+            term.kv(
+                "Declared",
+                &if declared.is_empty() {
+                    term.dim("none")
+                } else {
+                    declared.join(", ")
+                },
             );
+            term.kv("Effective", &effective.join(", "));
         }
         TagsAction::Ls => {
-            let declared: Vec<&str> = agent_cfg.tags.iter().map(|t| t.as_str()).collect();
-            let auto = auto_tags_for_this_host();
-            let auto_list: Vec<&str> = auto.iter().map(|t| t.as_str()).collect();
-            println!("declared: [{}]", declared.join(", "));
-            println!("auto:     [{}]", auto_list.join(", "));
+            let declared: Vec<String> = agent_cfg
+                .tags
+                .iter()
+                .map(|t| t.as_str().to_owned())
+                .collect();
+            let auto_set = auto_tags_for_this_host();
+            let auto_list: Vec<String> = auto_set.iter().map(|t| t.as_str().to_owned()).collect();
+            let effective = merge_tag_lists(&agent_cfg.tags, &auto_set);
+
+            if json {
+                #[derive(Serialize)]
+                struct TagsLsJson {
+                    declared: Vec<String>,
+                    auto: Vec<String>,
+                    effective: Vec<String>,
+                }
+                print_json(&TagsLsJson {
+                    declared,
+                    auto: auto_list,
+                    effective,
+                })?;
+                return Ok(0);
+            }
+            term.section("Capability Tags");
+            term.kv(
+                "Declared",
+                &if declared.is_empty() {
+                    term.dim("none")
+                } else {
+                    declared.join(", ")
+                },
+            );
+            term.kv(
+                "Auto-detected",
+                &if auto_list.is_empty() {
+                    term.dim("none")
+                } else {
+                    auto_list.join(", ")
+                },
+            );
+            term.kv(
+                "Effective",
+                &if effective.is_empty() {
+                    term.dim("none")
+                } else {
+                    term.bold(&effective.join(", "))
+                },
+            );
         }
     }
     Ok(0)
+}
+
+fn merge_tag_lists(
+    declared: &BTreeSet<CapabilityTag>,
+    auto: &BTreeSet<CapabilityTag>,
+) -> Vec<String> {
+    let mut all = BTreeSet::new();
+    for t in declared.iter().chain(auto.iter()) {
+        all.insert(t.as_str().to_owned());
+    }
+    all.into_iter().collect()
 }
 
 async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {
@@ -951,14 +1368,28 @@ async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {
             preserve_dirs,
             artifact_dirs,
             constraints: RouteConstraints::default(),
+            capture_output: false,
         },
     )
     .await?;
     Ok(summary.exit_code)
 }
 
-fn handle_host_action(action: HostAction) -> Result<i32> {
+fn describe_host_auth(h: &HostConfig) -> String {
+    let has_bearer = h.token.is_some();
+    let has_access = h.cf_access_client_id.is_some() && h.cf_access_client_secret.is_some();
+    match (has_bearer, has_access) {
+        (true, true) => "bearer + cf-access".to_owned(),
+        (true, false) => "bearer".to_owned(),
+        (false, true) => "cf-access".to_owned(),
+        (false, false) => "none".to_owned(),
+    }
+}
+
+fn handle_host_action(action: HostAction, json: bool) -> Result<i32> {
     let mut cfg = Config::load()?;
+    let term = Term::stdout();
+
     match action {
         HostAction::Add {
             name,
@@ -973,7 +1404,7 @@ fn handle_host_action(action: HostAction) -> Result<i32> {
         } => {
             let host_name = HostName::parse(&name)?;
             let host_cfg = HostConfig {
-                url,
+                url: url.clone(),
                 token,
                 cf_access_client_id: cf_access_id,
                 cf_access_client_secret: cf_access_secret,
@@ -982,26 +1413,103 @@ fn handle_host_action(action: HostAction) -> Result<i32> {
                 instance,
             };
             host_cfg.ws_url()?;
+            let auth = describe_host_auth(&host_cfg);
             cfg.hosts.insert(host_name.clone(), host_cfg);
-            if default || cfg.default_host.is_none() {
+            let is_default = default || cfg.default_host.is_none();
+            if is_default {
                 cfg.default_host = Some(host_name.clone());
             }
             cfg.save()?;
-            println!("saved host `{host_name}`");
-        }
-        HostAction::Ls => {
-            if cfg.hosts.is_empty() {
-                println!("no hosts configured");
+
+            if json {
+                #[derive(Serialize)]
+                struct HostAddJson {
+                    ok: bool,
+                    name: String,
+                    url: String,
+                    auth: String,
+                    default: bool,
+                }
+                print_json(&HostAddJson {
+                    ok: true,
+                    name: host_name.to_string(),
+                    url,
+                    auth,
+                    default: is_default,
+                })?;
                 return Ok(0);
             }
-            for (name, host) in &cfg.hosts {
-                let star = if cfg.default_host.as_ref() == Some(name) {
-                    "*"
-                } else {
-                    " "
-                };
-                println!("{star} {name}\t{}", host.url);
+            term.check_line(&format!(
+                "Saved host {} ({url}){}",
+                term.bold(host_name.as_str()),
+                if is_default { " [default]" } else { "" }
+            ));
+        }
+        HostAction::Ls => {
+            if json {
+                #[derive(Serialize)]
+                struct HostRowJson {
+                    name: String,
+                    default: bool,
+                    url: String,
+                    auth: String,
+                    target: Option<String>,
+                    image: Option<String>,
+                    instance: Option<String>,
+                }
+                #[derive(Serialize)]
+                struct HostLsJson {
+                    default_host: Option<String>,
+                    hosts: Vec<HostRowJson>,
+                }
+                let hosts = cfg
+                    .hosts
+                    .iter()
+                    .map(|(name, h)| HostRowJson {
+                        name: name.to_string(),
+                        default: cfg.default_host.as_ref() == Some(name),
+                        url: h.url.clone(),
+                        auth: describe_host_auth(h),
+                        target: h.target.clone(),
+                        image: h.image.clone(),
+                        instance: h.instance.clone(),
+                    })
+                    .collect();
+                print_json(&HostLsJson {
+                    default_host: cfg.default_host.map(|h| h.to_string()),
+                    hosts,
+                })?;
+                return Ok(0);
             }
+
+            if cfg.hosts.is_empty() {
+                println!(
+                    "{}",
+                    term.warn_badge("No hosts configured — run `cloudbuild host add <name> <url>`")
+                );
+                return Ok(0);
+            }
+            let mut rows = Vec::with_capacity(cfg.hosts.len());
+            for (name, host) in &cfg.hosts {
+                let is_def = cfg.default_host.as_ref() == Some(name);
+                let name_col = if is_def {
+                    term.ok_badge(&term.bold(name.as_str()))
+                } else {
+                    format!("  {}", name.as_str())
+                };
+                let extra = host
+                    .image
+                    .as_deref()
+                    .or(host.target.as_deref())
+                    .unwrap_or("-");
+                rows.push(vec![
+                    name_col,
+                    host.url.clone(),
+                    describe_host_auth(host),
+                    extra.to_owned(),
+                ]);
+            }
+            term.table(&["HOST", "URL", "AUTH", "IMAGE / TARGET"], &rows);
         }
         HostAction::Rm { name } => {
             let host_name = HostName::parse(&name)?;
@@ -1012,7 +1520,22 @@ fn handle_host_action(action: HostAction) -> Result<i32> {
                 cfg.default_host = cfg.hosts.keys().next().cloned();
             }
             cfg.save()?;
-            println!("removed host `{host_name}`");
+
+            if json {
+                #[derive(Serialize)]
+                struct HostRmJson {
+                    ok: bool,
+                    removed: String,
+                    default_host: Option<String>,
+                }
+                print_json(&HostRmJson {
+                    ok: true,
+                    removed: host_name.to_string(),
+                    default_host: cfg.default_host.map(|h| h.to_string()),
+                })?;
+                return Ok(0);
+            }
+            term.check_line(&format!("Removed host {}", term.bold(host_name.as_str())));
         }
         HostAction::Default { name } => {
             let host_name = HostName::parse(&name)?;
@@ -1021,13 +1544,30 @@ fn handle_host_action(action: HostAction) -> Result<i32> {
             }
             cfg.default_host = Some(host_name.clone());
             cfg.save()?;
-            println!("default host set to `{host_name}`");
+
+            if json {
+                #[derive(Serialize)]
+                struct HostDefJson {
+                    ok: bool,
+                    default_host: String,
+                }
+                print_json(&HostDefJson {
+                    ok: true,
+                    default_host: host_name.to_string(),
+                })?;
+                return Ok(0);
+            }
+            term.check_line(&format!(
+                "Default host set to {}",
+                term.bold(host_name.as_str())
+            ));
         }
     }
     Ok(0)
 }
 
-fn handle_shim_action(action: ShimAction) -> Result<i32> {
+fn handle_shim_action(action: ShimAction, json: bool) -> Result<i32> {
+    let term = Term::stdout();
     match action {
         ShimAction::Install { tools } => {
             let mut parsed = Vec::new();
@@ -1041,20 +1581,55 @@ fn handle_shim_action(action: ShimAction) -> Result<i32> {
             }
             let paths = install_shims(&parsed)?;
             let dir = default_shim_dir()?;
-            for p in &paths {
-                println!("installed shim at {}", p.display());
+            let on_path = std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).any(|d| d == dir))
+                .unwrap_or(false);
+
+            if json {
+                #[derive(Serialize)]
+                struct ShimInstallJson {
+                    ok: bool,
+                    shim_dir: String,
+                    installed: Vec<String>,
+                    on_path: bool,
+                }
+                print_json(&ShimInstallJson {
+                    ok: true,
+                    shim_dir: dir.display().to_string(),
+                    installed: parsed.iter().map(|t| t.program_name().to_owned()).collect(),
+                    on_path,
+                })?;
+                return Ok(0);
             }
-            println!(
-                "add to your shell PATH:\n  export PATH=\"{}:$PATH\"",
-                dir.display()
-            );
+            for p in &paths {
+                term.check_line(&format!("Installed shim {}", p.display()));
+            }
+            if !on_path {
+                println!(
+                    "\n  {}\n  export PATH=\"{}:$PATH\"",
+                    term.warn_badge("Add shim directory to your PATH:"),
+                    dir.display()
+                );
+            }
         }
         ShimAction::Uninstall => {
             let removed = uninstall_shims(ShimmedTool::ALL)?;
+            if json {
+                #[derive(Serialize)]
+                struct ShimUninstallJson {
+                    ok: bool,
+                    removed_count: usize,
+                }
+                print_json(&ShimUninstallJson {
+                    ok: true,
+                    removed_count: removed,
+                })?;
+                return Ok(0);
+            }
             if removed > 0 {
-                println!("removed {removed} shim(s)");
+                term.check_line(&format!("Removed {removed} shim(s)"));
             } else {
-                println!("no shims were installed");
+                println!("{}", term.dim("No shims were installed."));
             }
         }
         ShimAction::Status => {
@@ -1062,16 +1637,47 @@ fn handle_shim_action(action: ShimAction) -> Result<i32> {
             let on_path = std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).any(|d| d == dir))
                 .unwrap_or(false);
-            let installed: Vec<&str> = ShimmedTool::ALL
+            let installed: Vec<String> = ShimmedTool::ALL
                 .iter()
                 .filter(|t| dir.join(t.binary_name()).symlink_metadata().is_ok())
-                .map(|t| t.program_name())
+                .map(|t| t.program_name().to_owned())
                 .collect();
-            println!(
-                "shim_dir={} installed=[{}] on_path={}",
-                dir.display(),
-                installed.join(","),
-                on_path
+
+            if json {
+                #[derive(Serialize)]
+                struct ShimStatusJson {
+                    shim_dir: String,
+                    installed: Vec<String>,
+                    on_path: bool,
+                }
+                print_json(&ShimStatusJson {
+                    shim_dir: dir.display().to_string(),
+                    installed,
+                    on_path,
+                })?;
+                return Ok(0);
+            }
+
+            term.section("PATH Shims");
+            term.kv("Directory", &dir.display().to_string());
+            term.kv(
+                "Installed",
+                &if installed.is_empty() {
+                    term.dim("none")
+                } else {
+                    installed.join(", ")
+                },
+            );
+            term.kv(
+                "PATH status",
+                &if on_path {
+                    term.ok_badge("active on PATH")
+                } else {
+                    term.warn_badge(&format!(
+                        "not on PATH (export PATH=\"{}:$PATH\")",
+                        dir.display()
+                    ))
+                },
             );
         }
     }
