@@ -468,9 +468,11 @@ pub fn install_agent_service(opts: &AgentServiceInstallOptions) -> Result<PathBu
         install_launchd_service(&exe, &args)
     } else if cfg!(target_os = "linux") {
         install_systemd_user_service(&exe, &args)
+    } else if cfg!(target_os = "windows") {
+        install_windows_scheduled_task(&exe, &args)
     } else {
         bail!(
-            "automatic daemon installation is currently supported on macOS (launchd) and Linux (systemd --user); run `cloudbuild agent run` under your OS service manager"
+            "automatic daemon installation is supported on macOS, Linux, and Windows; run `cloudbuild agent run` under your OS service manager"
         )
     }
 }
@@ -505,8 +507,17 @@ pub fn uninstall_agent_service() -> Result<()> {
             .status();
         eprintln!("Removed systemd user service {}", unit.display());
         Ok(())
+    } else if cfg!(target_os = "windows") {
+        let _ = StdCommand::new("schtasks")
+            .args(["/End", "/TN", "CloudBuildAgent"])
+            .status();
+        let _ = StdCommand::new("schtasks")
+            .args(["/Delete", "/TN", "CloudBuildAgent", "/F"])
+            .status();
+        eprintln!("Removed Windows scheduled task CloudBuildAgent");
+        Ok(())
     } else {
-        bail!("daemon uninstall is supported on macOS and Linux")
+        bail!("daemon uninstall is supported on macOS, Linux, and Windows")
     }
 }
 
@@ -543,13 +554,24 @@ pub fn agent_service_status() -> Result<String> {
             unit.display(),
             String::from_utf8_lossy(&out.stdout).trim()
         ))
+    } else if cfg!(target_os = "windows") {
+        let out = StdCommand::new("schtasks")
+            .args(["/Query", "/TN", "CloudBuildAgent", "/FO", "LIST"])
+            .output()?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Ok("not installed (missing Windows scheduled task CloudBuildAgent)".to_string())
+        }
     } else {
         Ok("unsupported OS for native service status".to_string())
     }
 }
 
 fn home_dir() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .context("HOME / USERPROFILE environment variable is not set")?;
     Ok(PathBuf::from(home))
 }
 
@@ -707,6 +729,34 @@ WantedBy=default.target
         bail!("systemctl enable --now failed with {status}");
     }
     Ok(unit)
+}
+
+fn install_windows_scheduled_task(exe: &Path, args: &[String]) -> Result<PathBuf> {
+    let mut cmd = format!("\"{}\"", exe.display());
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(arg);
+    }
+    let status = StdCommand::new("schtasks")
+        .args([
+            "/Create",
+            "/TN",
+            "CloudBuildAgent",
+            "/SC",
+            "ONLOGON",
+            "/TR",
+            &cmd,
+            "/F",
+        ])
+        .status()
+        .context("running schtasks /Create")?;
+    if !status.success() {
+        bail!("schtasks /Create failed with {status}");
+    }
+    let _ = StdCommand::new("schtasks")
+        .args(["/Run", "/TN", "CloudBuildAgent"])
+        .status();
+    Ok(PathBuf::from("schtasks:CloudBuildAgent"))
 }
 
 fn shell_quote(s: &str) -> String {
