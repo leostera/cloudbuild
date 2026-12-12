@@ -277,10 +277,11 @@ enum Commands {
         action: TagsAction,
     },
 
-    /// Run or manage the daemon directly (`cloudbuild agent run` for foreground mode).
-    Agent {
+    /// Run or manage the local CloudBuild daemon directly (`cloudbuild daemon run` for foreground mode).
+    #[command(alias = "agent")]
+    Daemon {
         #[command(subcommand)]
-        action: AgentAction,
+        action: DaemonAction,
     },
 
     /// Manage transparent PATH shims (~/.cloudbuild/shims/{cargo,bun,vite}).
@@ -437,7 +438,7 @@ enum TagsAction {
 }
 
 #[derive(Debug, Subcommand)]
-enum AgentAction {
+enum DaemonAction {
     /// Run the daemon in the foreground (mesh agent + local RBE gateway).
     Run {
         /// Node id advertised to the mesh hub (defaults to sanitized hostname).
@@ -670,9 +671,9 @@ async fn run() -> Result<i32> {
             advertise_url,
             relay_token,
         } => {
-            handle_agent_action(
+            handle_daemon_action(
                 cli.host.as_deref(),
-                AgentAction::Install {
+                DaemonAction::Install {
                     name,
                     tags,
                     state_dir,
@@ -695,10 +696,10 @@ async fn run() -> Result<i32> {
             .await
         }
         Commands::Uninstall => {
-            handle_agent_action(cli.host.as_deref(), AgentAction::Uninstall, json).await
+            handle_daemon_action(cli.host.as_deref(), DaemonAction::Uninstall, json).await
         }
         Commands::Status => {
-            handle_agent_action(cli.host.as_deref(), AgentAction::Status, json).await
+            handle_daemon_action(cli.host.as_deref(), DaemonAction::Status, json).await
         }
         Commands::Dash => {
             let cwd = std::env::current_dir()?;
@@ -712,7 +713,9 @@ async fn run() -> Result<i32> {
         }
         Commands::Relay { action } => handle_relay_action(cli.host.as_deref(), action).await,
         Commands::Tags { action } => handle_tags_action(action, json),
-        Commands::Agent { action } => handle_agent_action(cli.host.as_deref(), action, json).await,
+        Commands::Daemon { action } => {
+            handle_daemon_action(cli.host.as_deref(), action, json).await
+        }
         Commands::Shim { action } => handle_shim_action(action, json),
         Commands::Exec {
             preserve_dirs,
@@ -1159,13 +1162,13 @@ fn format_node_tags(
     }
 }
 
-async fn handle_agent_action(
+async fn handle_daemon_action(
     host_flag: Option<&str>,
-    action: AgentAction,
+    action: DaemonAction,
     json: bool,
 ) -> Result<i32> {
     match action {
-        AgentAction::Run {
+        DaemonAction::Run {
             name,
             tags,
             state_dir,
@@ -1380,7 +1383,7 @@ async fn handle_agent_action(
             .await?;
             Ok(0)
         }
-        AgentAction::Install {
+        DaemonAction::Install {
             name,
             tags,
             state_dir,
@@ -1560,7 +1563,7 @@ async fn handle_agent_action(
             }
             Ok(0)
         }
-        AgentAction::Uninstall => {
+        DaemonAction::Uninstall => {
             let removed = uninstall_agent_service()?;
             if json {
                 #[derive(Serialize)]
@@ -1583,7 +1586,7 @@ async fn handle_agent_action(
             }
             Ok(0)
         }
-        AgentAction::Status => {
+        DaemonAction::Status => {
             let cfg = Config::load()?;
             let agent_cfg = cfg.agent.unwrap_or_default();
             let rbe_cfg = cfg.rbe.unwrap_or_default();
@@ -2607,6 +2610,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "cache",
     "relay",
     "tags",
+    "daemon",
     "agent",
     "shim",
     "exec",

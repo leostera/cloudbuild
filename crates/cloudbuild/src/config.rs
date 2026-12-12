@@ -46,7 +46,7 @@ pub struct Config {
     pub default_host: Option<HostName>,
     #[serde(default)]
     pub hosts: BTreeMap<HostName, HostConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "daemon", skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rbe: Option<RbeConfig>,

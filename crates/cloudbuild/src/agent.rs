@@ -290,7 +290,7 @@ pub async fn run_agent(opts: AgentOptions, mut shutdown_rx: watch::Receiver<bool
 
     let tag_list: Vec<&str> = capabilities.tags.iter().map(|t| t.as_str()).collect();
     eprintln!(
-        "cloudbuild agent {:?} starting ({}/{}, {} cores, {} MiB RAM, tags=[{}], hub={})",
+        "cloudbuild daemon {:?} starting ({}/{}, {} cores, {} MiB RAM, tags=[{}], hub={})",
         capabilities.node_id.as_str(),
         capabilities.os,
         capabilities.arch,
@@ -325,13 +325,13 @@ pub async fn run_agent(opts: AgentOptions, mut shutdown_rx: watch::Receiver<bool
                 .await
                 {
                     warn!(?err, "mesh control connection ended");
-                    eprintln!("cloudbuild agent: control connection dropped: {err:#}");
+                    eprintln!("cloudbuild daemon: control connection dropped: {err:#}");
                 }
             }
             Err(err) => {
                 warn!(?err, ?backoff, "failed to connect to mesh hub");
                 eprintln!(
-                    "cloudbuild agent: connect failed ({err}); retrying in {}s...",
+                    "cloudbuild daemon: connect failed ({err}); retrying in {}s...",
                     backoff.as_secs()
                 );
             }
@@ -353,7 +353,7 @@ pub async fn run_agent(opts: AgentOptions, mut shutdown_rx: watch::Receiver<bool
     }
 
     eprintln!(
-        "cloudbuild agent {:?} stopped.",
+        "cloudbuild daemon {:?} stopped.",
         capabilities.node_id.as_str()
     );
     Ok(())
@@ -470,7 +470,7 @@ async fn run_control_loop(
                         match parsed {
                             MeshHubMessage::Registered { node_id, heartbeat_interval_ms } => {
                                 eprintln!(
-                                    "cloudbuild agent: registered as {:?} (heartbeat {}ms)",
+                                    "cloudbuild daemon: registered as {:?} (heartbeat {}ms)",
                                     node_id.as_str(),
                                     heartbeat_interval_ms
                                 );
@@ -486,12 +486,12 @@ async fn run_control_loop(
                                 let jobs_cloned = Arc::clone(&active_jobs);
                                 let wake_cloned = Arc::clone(&heartbeat_wake);
                                 eprintln!(
-                                    "cloudbuild agent: accepting session {session_id} for workspace {workspace_id}"
+                                    "cloudbuild daemon: accepting session {session_id} for workspace {workspace_id}"
                                 );
                                 tokio::spawn(async move {
                                     let _guard = ActiveJobGuard::enter(jobs_cloned, wake_cloned);
                                     if let Err(err) = handle_session_tunnel(&host, &session_id, state_cloned).await {
-                                        eprintln!("cloudbuild agent: session {session_id} failed: {err:#}");
+                                        eprintln!("cloudbuild daemon: session {session_id} failed: {err:#}");
                                     }
                                 });
                             }
@@ -545,7 +545,7 @@ pub struct AgentServiceInstallOptions {
 }
 
 fn agent_cli_args(opts: &AgentServiceInstallOptions) -> Vec<String> {
-    let mut args = vec!["agent".to_string(), "run".to_string()];
+    let mut args = vec!["daemon".to_string(), "run".to_string()];
     if let Some(host) = &opts.host_name {
         args.push("--host".to_string());
         args.push(host.clone());
@@ -565,7 +565,7 @@ pub fn install_agent_service(opts: &AgentServiceInstallOptions) -> Result<PathBu
         install_windows_scheduled_task(&exe, &args)
     } else {
         bail!(
-            "automatic daemon installation is supported on macOS, Linux, and Windows; run `cloudbuild agent run` under your OS service manager"
+            "automatic daemon installation is supported on macOS, Linux, and Windows; run `cloudbuild daemon run` under your OS service manager"
         )
     }
 }
@@ -926,7 +926,7 @@ fn install_systemd_user_service(exe: &Path, args: &[String]) -> Result<PathBuf> 
 
     let content = format!(
         r#"[Unit]
-Description=CloudBuild Mesh Agent
+Description=CloudBuild Mesh Daemon
 After=network-online.target
 Wants=network-online.target
 
@@ -953,6 +953,9 @@ WantedBy=default.target
     if !status.success() {
         bail!("systemctl enable --now failed with {status}");
     }
+    let _ = StdCommand::new("systemctl")
+        .args(["--user", "restart", "cloudbuild-agent.service"])
+        .status();
     Ok(unit)
 }
 
