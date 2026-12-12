@@ -7,6 +7,9 @@ use cloudbuild_protocol::{CapabilityTag, HostName, NodeId};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_RBE_LISTEN: &str = "127.0.0.1:8980";
+pub const DEFAULT_RELAY_LISTEN: &str = "0.0.0.0:9876";
+pub const DEFAULT_LOCAL_CACHE_GB: u64 = 20;
+pub const DEFAULT_RELAY_MAX_HOPS: u8 = 4;
 
 fn default_true() -> bool {
     true
@@ -14,6 +17,27 @@ fn default_true() -> bool {
 
 fn default_rbe_listen() -> String {
     DEFAULT_RBE_LISTEN.to_owned()
+}
+
+fn default_relay_listen() -> String {
+    DEFAULT_RELAY_LISTEN.to_owned()
+}
+
+fn default_cache_gb() -> u64 {
+    DEFAULT_LOCAL_CACHE_GB
+}
+
+fn default_max_hops() -> u8 {
+    DEFAULT_RELAY_MAX_HOPS
+}
+
+pub fn default_cas_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".cloudbuild").join("cas");
+    }
+    PathBuf::from(".cloudbuild-cas")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -26,6 +50,170 @@ pub struct Config {
     pub agent: Option<AgentConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rbe: Option<RbeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheConfig>,
+}
+
+/// Peer storage / CAS server configuration (RFD 0005: "I can save files guys").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageConfig {
+    /// Serve `/cas/{sha256}` & `/ac/{sha256}` over HTTP to mesh peers and advertise `storage`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Directory storing verified CAS + AC blobs (default `~/.cloudbuild/cas`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// LRU byte quota in GiB (default `20`; e.g. `250` on a big storage node like `linux_01`).
+    #[serde(default = "default_cache_gb")]
+    pub max_gb: u64,
+    /// Listen address for the storage HTTP server (shared with `[relay]` if both are enabled).
+    #[serde(default = "default_relay_listen")]
+    pub listen: String,
+    /// Advertised LAN/Tailscale base URL sent to MeshHub (e.g. `http://192.168.1.50:9876`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_url: Option<String>,
+    /// Optional bearer token required on inbound peer requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: None,
+            max_gb: DEFAULT_LOCAL_CACHE_GB,
+            listen: default_relay_listen(),
+            advertise_url: None,
+            token: None,
+        }
+    }
+}
+
+impl StorageConfig {
+    pub fn resolved_dir(&self) -> PathBuf {
+        self.dir.clone().unwrap_or_else(default_cas_dir)
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_gb.saturating_mul(1024 * 1024 * 1024)
+    }
+}
+
+/// Mesh relay configuration (RFD 0005: `mac-01 -> macbook-pro [relay] -> cloudflare`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayConfig {
+    /// Forward `/ws`, `/mesh/*`, `/jobs/*`, `/cas/*`, `/ac/*` upstream using this node's network/auth.
+    #[serde(default)]
+    pub enabled: bool,
+    /// HTTP + WebSocket listen address (default `0.0.0.0:9876`).
+    #[serde(default = "default_relay_listen")]
+    pub listen: String,
+    /// Advertised LAN/Tailscale URL sent to MeshHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_url: Option<String>,
+    /// Upstream host alias from `[hosts]` (defaults to `default_host`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<HostName>,
+    /// Optional bearer token required from downstream LAN peers (isolated from upstream creds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Max relay hops allowed before returning HTTP 508 Loop Detected (default `4`).
+    #[serde(default = "default_max_hops")]
+    pub max_hops: u8,
+    /// Read/write-through cache `/cas` & `/ac` through local `[storage]` if available.
+    #[serde(default = "default_true")]
+    pub caching: bool,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: default_relay_listen(),
+            advertise_url: None,
+            upstream: None,
+            token: None,
+            max_hops: DEFAULT_RELAY_MAX_HOPS,
+            caching: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheWritePolicyConfig {
+    All,
+    #[default]
+    PrimaryPlusAsync,
+    LocalOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheTargetKind {
+    Disk,
+    Url,
+    Node,
+    Remote,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheTargetConfig {
+    pub name: String,
+    pub kind: CacheTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default = "default_true")]
+    pub read: bool,
+    #[serde(default = "default_true")]
+    pub write: bool,
+}
+
+/// Client tiered cache policy (RFD 0005).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheConfig {
+    /// Auto-discover online `storage`-capable mesh peers via MeshHub and probe them on LAN/Tailscale.
+    #[serde(default = "default_true")]
+    pub auto_discover: bool,
+    /// Include a local L1 disk cache (`~/.cloudbuild/cas`) before remote targets.
+    #[serde(default = "default_true")]
+    pub local_disk: bool,
+    /// Default L1 disk quota in GiB (when `local_disk = true` and no explicit `disk` target is listed).
+    #[serde(default = "default_cache_gb")]
+    pub local_max_gb: u64,
+    /// Write replication policy across writable tiers.
+    #[serde(default)]
+    pub write_policy: CacheWritePolicyConfig,
+    /// Ordered cache targets (first hit wins on read; backfills earlier writable tiers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<CacheTargetConfig>,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            auto_discover: true,
+            local_disk: true,
+            local_max_gb: DEFAULT_LOCAL_CACHE_GB,
+            write_policy: CacheWritePolicyConfig::PrimaryPlusAsync,
+            targets: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

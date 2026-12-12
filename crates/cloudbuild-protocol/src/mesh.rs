@@ -228,6 +228,30 @@ pub struct GpuInfo {
     pub vram_mb: Option<u64>,
 }
 
+/// Advertised peer storage / CAS capability (RFD 0005).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageCapability {
+    /// HTTP(S) base URL where peer serves `/cas/{sha256}` & `/ac/{sha256}` (e.g. `http://192.168.1.50:9876`).
+    pub url: String,
+    /// Configured LRU byte cap for this storage peer.
+    pub max_bytes: u64,
+    /// Current disk footprint in bytes (best-effort telemetry).
+    #[serde(default)]
+    pub used_bytes: u64,
+}
+
+/// Advertised mesh relay capability (RFD 0005).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCapability {
+    /// HTTP(S) base URL where downstream peers can dial this relay (`http://macbook.local:9876`).
+    pub url: String,
+    /// Upstream host alias or URL (never includes credentials).
+    pub upstream: String,
+    /// Whether this relay also serves read/write-through local disk CAS caching.
+    #[serde(default)]
+    pub caching: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeCapabilities {
     pub node_id: NodeId,
@@ -244,6 +268,10 @@ pub struct NodeCapabilities {
     pub tags: BTreeSet<CapabilityTag>,
     pub max_concurrency: u32,
     pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayCapability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -296,6 +324,7 @@ pub struct RouteConstraints {
 /// Control messages sent from a Mesh Agent to the Mesh Hub over `/mesh/agent`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum MeshAgentMessage {
     Register {
         capabilities: NodeCapabilities,

@@ -1,0 +1,235 @@
+// CloudBuild RFD 0005: Unified Mesh Peers — Caching Relays, Loop Prevention,
+// Tiered CAS Integrity, and Local LRU Quota Safety.
+
+type RelayNode;
+
+type BlobId;
+
+const MAX_HOPS: Int;
+const MAX_QUOTA: Int;
+const CHECK_LOOP_AND_HOPS: Bool;
+const VERIFY_CAS_HASH: Bool;
+const ENFORCE_QUOTA: Bool;
+
+type ReqStage =
+    | Idle
+    | AtNode(RelayNode)
+    | DeliveredUpstream
+    | RejectedLoop
+    | RejectedAuth
+
+struct State {
+    // Relay request state
+    stage: ReqStage,
+    hops: Int,
+    visited: Set<RelayNode>,
+    inbound_authed: Bool,
+    cycle_occurred: Bool,
+    unauthed_forward: Bool,
+
+    // Tiered cache state (L1 local disk, L2 LAN peer, L3 R2)
+    l1: Set<BlobId>,
+    l2: Set<BlobId>,
+    l3: Set<BlobId>,
+    all_verified: Bool,
+    poisoned: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            stage: Idle,
+            hops: 0,
+            visited: {},
+            inbound_authed: false,
+            cycle_occurred: false,
+            unauthed_forward: false,
+            l1: {},
+            l2: {},
+            l3: {},
+            all_verified: true,
+            poisoned: false,
+        }
+    }
+
+    // Inbound request arrives at first relay peer; auth is checked at the boundary.
+    action start_request(self, first: RelayNode, authed: Bool) -> State {
+        require self.stage == Idle;
+        if !authed {
+            Self {
+                ..self,
+                inbound_authed: false,
+                stage: RejectedAuth,
+            }
+        } else {
+            Self {
+                ..self,
+                inbound_authed: true,
+                stage: AtNode(first),
+                hops: 1,
+                visited: {first},
+            }
+        }
+    }
+
+    // Relay forwards request to next peer; loop/hop guard rejects cycles with 508 Loop Detected.
+    action forward_to_peer(self, curr: RelayNode, next: RelayNode) -> State {
+        require self.stage == AtNode(curr);
+        if CHECK_LOOP_AND_HOPS && (next in self.visited || self.hops >= MAX_HOPS) {
+            Self {
+                ..self,
+                stage: RejectedLoop,
+            }
+        } else {
+            let hit_cycle = next in self.visited;
+            Self {
+                ..self,
+                stage: AtNode(next),
+                hops: self.hops + 1,
+                visited: self.visited | {next},
+                cycle_occurred: self.cycle_occurred || hit_cycle,
+            }
+        }
+    }
+
+    // Relay terminates inbound peer auth and delivers upstream with its own credentials.
+    action deliver_upstream(self, curr: RelayNode) -> State {
+        require self.stage == AtNode(curr);
+        Self {
+            ..self,
+            unauthed_forward: self.unauthed_forward || !self.inbound_authed,
+            stage: DeliveredUpstream,
+        }
+    }
+
+    // Reset completed/rejected request so next request can flow.
+    action reset_request(self) -> State {
+        require self.stage == DeliveredUpstream
+        || self.stage == RejectedLoop
+        || self.stage == RejectedAuth;
+        Self {
+            ..self,
+            stage: Idle,
+            hops: 0,
+            visited: {},
+            inbound_authed: false,
+        }
+    }
+
+    // Put a blob into L1 (evicting a victim if over quota) + L2 + L3.
+    action put_blob(self, b: BlobId, valid_hash: Bool, victim: BlobId) -> State {
+        require !(b in self.l1);
+        if !valid_hash && VERIFY_CAS_HASH {
+            // Rejected before touching any tier.
+            self
+        } else {
+            let new_l1 = if ENFORCE_QUOTA && self.l1.len() >= MAX_QUOTA {
+                (self.l1 - {victim}) | {b}
+            } else {
+                self.l1 | {b}
+            };
+            require !ENFORCE_QUOTA || self.l1.len() < MAX_QUOTA || victim in self.l1;
+            Self {
+                ..self,
+                l1: new_l1,
+                l2: self.l2 | {b},
+                l3: self.l3 | {b},
+                all_verified: self.all_verified && valid_hash,
+                poisoned: self.poisoned || !valid_hash,
+            }
+        }
+    }
+
+    // Read hit in L3 backfills into L1 while respecting LRU quota.
+    action backfill_l3_to_l1(self, b: BlobId, victim: BlobId) -> State {
+        require b in self.l3 && !(b in self.l1);
+        require !ENFORCE_QUOTA || self.l1.len() < MAX_QUOTA || victim in self.l1;
+        let new_l1 = if ENFORCE_QUOTA && self.l1.len() >= MAX_QUOTA {
+            (self.l1 - {victim}) | {b}
+        } else {
+            self.l1 | {b}
+        };
+        Self {
+            ..self,
+            l1: new_l1,
+        }
+    }
+
+    action step(self) -> State {
+        any r1: RelayNode,
+        r2: RelayNode,
+        authed: Bool,
+        b: BlobId,
+        valid_hash: Bool,
+        victim: BlobId {
+            self.start_request(r1, authed),
+            self.forward_to_peer(r1, r2),
+            self.deliver_upstream(r1),
+            self.reset_request(),
+            self.put_blob(b, valid_hash, victim),
+            self.backfill_l3_to_l1(b, victim),
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // 1. No request ever loops through the same relay twice or exceeds MAX_HOPS.
+    fn loop_free(self) -> Bool {
+        !self.cycle_occurred && self.hops <= MAX_HOPS
+    }
+
+    // 2. Unauthenticated inbound requests never reach upstream.
+    fn auth_isolation(self) -> Bool {
+        !self.unauthed_forward && (self.stage != DeliveredUpstream || self.inbound_authed)
+    }
+
+    // 3. Every blob across L1/L2/L3 passed SHA-256 verification.
+    fn cas_integrity(self) -> Bool {
+        self.all_verified && !self.poisoned
+    }
+
+    // 4. Local L1 disk cache never exceeds its configured quota.
+    fn quota_bounded(self) -> Bool {
+        self.l1.len() <= MAX_QUOTA
+    }
+}
+
+model relay_and_cache_safe {
+    type RelayNode = {mac_01, macbook, linux_01};
+    type BlobId = {b1, b2, b3};
+    const MAX_HOPS = 3;
+    const MAX_QUOTA = 2;
+    const CHECK_LOOP_AND_HOPS = true;
+    const VERIFY_CAS_HASH = true;
+    const ENFORCE_QUOTA = true;
+    init = State::init;
+    next = State::step;
+    invariants = [
+        State::loop_free,
+        State::auth_isolation,
+        State::cas_integrity,
+        State::quota_bounded,
+    ];
+    deadlock = false;
+}
+
+// Counterexample 1: Disabling X-CloudBuild-Relay-Hops lets a misconfigured topology loop.
+model bug_relay_loop {
+    ..relay_and_cache_safe;
+    const CHECK_LOOP_AND_HOPS = false;
+    expect = invariant(State::loop_free);
+}
+
+// Counterexample 2: Accepting unverified CAS bytes poisons L1/L2/L3.
+model bug_cas_poison {
+    ..relay_and_cache_safe;
+    const VERIFY_CAS_HASH = false;
+    expect = invariant(State::cas_integrity);
+}
+
+// Counterexample 3: Omitting LRU eviction breaks the local disk quota bound.
+model bug_quota_overflow {
+    ..relay_and_cache_safe;
+    const ENFORCE_QUOTA = false;
+    expect = invariant(State::quota_bounded);
+}

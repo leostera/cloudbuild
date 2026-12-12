@@ -7,7 +7,8 @@ pub mod proto;
 pub mod service;
 
 pub use cas::{
-    CasStore, EMPTY_SHA256, HttpR2Cas, HttpR2CasConfig, MemoryCas, digest_of, sha256_hex,
+    CacheTier, CacheWritePolicy, CasStore, DiskCasStats, DiskCasStore, EMPTY_SHA256, HttpR2Cas,
+    HttpR2CasConfig, MemoryCas, TieredCasStore, digest_of, sha256_hex,
 };
 pub use executor::{
     ActionExecRequest, ActionExecResult, ActionExecutor, CollectedOutputDir, CollectedOutputFile,

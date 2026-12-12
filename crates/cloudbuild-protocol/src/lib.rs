@@ -10,7 +10,7 @@ pub use frame::{BinaryFrame, FrameError, FrameKind};
 pub use mesh::{
     ArchKind, CapabilityTag, FallbackPolicy, GpuInfo, MeshAgentMessage, MeshHubMessage,
     NodeCapabilities, NodeId, NodeSummary, NodeTelemetry, NodesListResponse, OsKind,
-    RouteConstraints,
+    RelayCapability, RouteConstraints, StorageCapability,
 };
 pub use rpc::{
     ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BlobPutParams, BlobPutResult, ColorMode,

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use cloudbuild_protocol::{
     ArchKind, CapabilityTag, GpuInfo, MeshAgentMessage, MeshHubMessage, NodeCapabilities, NodeId,
-    NodeTelemetry, OsKind, PROTOCOL_VERSION,
+    NodeTelemetry, OsKind, PROTOCOL_VERSION, RelayCapability, StorageCapability,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -31,6 +31,8 @@ pub struct AgentOptions {
     pub state_dir: PathBuf,
     pub docker_image: Option<String>,
     pub max_concurrency: u32,
+    pub storage: Option<StorageCapability>,
+    pub relay: Option<RelayCapability>,
 }
 
 struct ActiveJobGuard(Arc<AtomicU32>);
@@ -175,6 +177,16 @@ pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
             tags.insert(tag);
         }
     }
+    if opts.storage.is_some()
+        && let Ok(t) = CapabilityTag::parse("storage")
+    {
+        tags.insert(t);
+    }
+    if opts.relay.is_some()
+        && let Ok(t) = CapabilityTag::parse("relay")
+    {
+        tags.insert(t);
+    }
 
     NodeCapabilities {
         node_id: opts.node_id.clone(),
@@ -188,6 +200,8 @@ pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
         tags,
         max_concurrency: opts.max_concurrency.max(1),
         protocol_version: PROTOCOL_VERSION,
+        storage: opts.storage.clone(),
+        relay: opts.relay.clone(),
     }
 }
 

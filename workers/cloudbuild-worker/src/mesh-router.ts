@@ -8,6 +8,18 @@ export interface GpuInfo {
   readonly vram_mb?: number | undefined;
 }
 
+export interface StorageCapability {
+  readonly url: string;
+  readonly max_bytes: number;
+  readonly used_bytes?: number | undefined;
+}
+
+export interface RelayCapability {
+  readonly url: string;
+  readonly upstream: string;
+  readonly caching?: boolean | undefined;
+}
+
 export interface NodeCapabilities {
   readonly node_id: string;
   readonly hostname: string;
@@ -20,6 +32,8 @@ export interface NodeCapabilities {
   readonly tags: readonly string[];
   readonly max_concurrency: number;
   readonly protocol_version: number;
+  readonly storage?: StorageCapability | undefined;
+  readonly relay?: RelayCapability | undefined;
 }
 
 export interface NodeTelemetry {

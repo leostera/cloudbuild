@@ -2,12 +2,15 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cloudbuild_protocol::{
-    ArchKind, CapabilityTag, FallbackPolicy, HostName, NodeId, OsKind, RelPath, RouteConstraints,
+    ArchKind, CapabilityTag, FallbackPolicy, HostName, NodeId, OsKind, RelPath, RelayCapability,
+    RouteConstraints, StorageCapability,
 };
+use cloudbuild_rbe::DiskCasStore;
 use serde::Serialize;
 
 use crate::agent::{
@@ -19,12 +22,14 @@ use crate::client::{
     RemoteExecRequest, RpcClient, fetch_mesh_nodes, run_remote_cargo_with_options, run_remote_exec,
 };
 use crate::config::{
-    AgentConfig, Config, DEFAULT_RBE_LISTEN, HostConfig, RbeConfig, load_project_cloud_config,
+    AgentConfig, CacheConfig, CacheTargetConfig, CacheTargetKind, Config, DEFAULT_LOCAL_CACHE_GB,
+    DEFAULT_RBE_LISTEN, DEFAULT_RELAY_LISTEN, HostConfig, RbeConfig, load_project_cloud_config,
 };
 use crate::rbe::{
     BazelrcStatus, RbeServeOptions, ensure_bazelrc_configured, inspect_bazelrc_status,
     maybe_configure_bazelrc, run_rbe_gateway, user_bazelrc_path,
 };
+use crate::relay::{RelayServerConfig, build_tiered_cas, serve_relay_forever};
 use crate::rustc_wrapper::{is_rustc_wrapper_invocation, run_rustc_wrapper};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
@@ -205,6 +210,34 @@ enum Commands {
         /// Automatically add `build:cloud --remote_executor=...` to ~/.bazelrc without prompting.
         #[arg(long = "configure-bazelrc")]
         configure_bazelrc: bool,
+
+        /// Serve verified `/cas` & `/ac` blobs to mesh peers and advertise the `storage` role.
+        #[arg(long = "serve-cache")]
+        serve_cache: bool,
+
+        /// Local disk CAS/AC LRU quota in GiB (default `20`; e.g. `250` on a storage node).
+        #[arg(long = "cache-max-gb")]
+        cache_max_gb: Option<u64>,
+
+        /// Directory for local disk CAS/AC blobs (default `~/.cloudbuild/cas`).
+        #[arg(long = "cache-dir")]
+        cache_dir: Option<PathBuf>,
+
+        /// Enable mesh relay mode: forward `/ws`, `/mesh/*`, `/cas/*`, `/ac/*` upstream using this node's network/auth.
+        #[arg(long)]
+        relay: bool,
+
+        /// Listen address for `[storage]` / `[relay]` HTTP+WS server (default `0.0.0.0:9876`).
+        #[arg(long = "relay-listen", default_value = DEFAULT_RELAY_LISTEN)]
+        relay_listen: SocketAddr,
+
+        /// Advertised LAN/Tailscale URL sent to MeshHub (e.g. `http://192.168.1.50:9876`).
+        #[arg(long = "advertise-url")]
+        advertise_url: Option<String>,
+
+        /// Optional bearer token required from downstream LAN peers connecting to this relay/storage server.
+        #[arg(long = "relay-token")]
+        relay_token: Option<String>,
     },
 
     /// Stop and remove the installed CloudBuild background service on this machine.
@@ -212,6 +245,18 @@ enum Commands {
 
     /// Show this machine's CloudBuild daemon status, mesh node info, RBE gateway, and tags.
     Status,
+
+    /// Manage tiered cache targets (`status`, `add`, `rm`, `prune`).
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+
+    /// Run a foreground caching mesh relay / peer storage server (`cloudbuild relay run`).
+    Relay {
+        #[command(subcommand)]
+        action: RelayAction,
+    },
 
     /// Manage capability tags advertised by this machine (e.g. `cloudbuild tags add ios-signing xcode`).
     Tags {
@@ -256,6 +301,63 @@ enum Commands {
     /// Forward any Cargo command (build, check, clippy, test, ...) to the remote host.
     #[command(external_subcommand)]
     Cargo(Vec<String>),
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheAction {
+    /// Inspect configured + auto-discovered cache tiers, local disk usage, and live peer latency.
+    Status,
+    /// Add a cache target (disk path, HTTP peer URL, mesh node id, or remote host alias).
+    Add {
+        /// Unique name for this cache tier (e.g. `linux_01`, `local-nvme`, `r2`).
+        name: String,
+        /// Target kind: `disk`, `url`, `node`, or `remote`.
+        #[arg(long, default_value = "url")]
+        kind: String,
+        /// URL (for `kind=url`), directory path (for `kind=disk`), node id (for `kind=node`), or host alias (for `kind=remote`).
+        target: String,
+        /// Optional LRU cap in GiB (for `kind=disk`).
+        #[arg(long = "max-gb")]
+        max_gb: Option<u64>,
+        /// Optional bearer token for `kind=url` or `kind=node`.
+        #[arg(long)]
+        token: Option<String>,
+        /// Mark this target read-only (never push writes to it).
+        #[arg(long = "read-only")]
+        read_only: bool,
+    },
+    /// Remove a configured cache target by name.
+    Rm { name: String },
+    /// Enforce local disk CAS/AC LRU quota immediately and report reclaimed bytes.
+    Prune,
+}
+
+#[derive(Debug, Subcommand)]
+enum RelayAction {
+    /// Start a foreground peer storage & caching mesh relay server.
+    Run {
+        /// Listen address for HTTP + WebSocket relay/storage traffic (default `0.0.0.0:9876`).
+        #[arg(long, default_value = DEFAULT_RELAY_LISTEN, env = "CLOUDBUILD_RELAY_LISTEN")]
+        listen: SocketAddr,
+        /// Enable local verified disk CAS/AC storage & read/write-through caching.
+        #[arg(long = "serve-cache")]
+        serve_cache: bool,
+        /// Disk CAS/AC LRU quota in GiB (default `20`).
+        #[arg(long = "cache-max-gb", default_value_t = DEFAULT_LOCAL_CACHE_GB)]
+        cache_max_gb: u64,
+        /// Disk CAS/AC directory (default `~/.cloudbuild/cas`).
+        #[arg(long = "cache-dir")]
+        cache_dir: Option<PathBuf>,
+        /// Storage-only mode (do not proxy misses or `/ws` upstream).
+        #[arg(long = "no-upstream")]
+        no_upstream: bool,
+        /// Optional bearer token required from downstream LAN peers.
+        #[arg(long)]
+        token: Option<String>,
+        /// Max relay hops allowed before returning HTTP 508 Loop Detected.
+        #[arg(long = "max-hops", default_value_t = 4)]
+        max_hops: u8,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -383,6 +485,34 @@ enum AgentAction {
         /// Automatically add `build:cloud --remote_executor=...` to ~/.bazelrc without prompting.
         #[arg(long = "configure-bazelrc")]
         configure_bazelrc: bool,
+
+        /// Serve verified `/cas` & `/ac` blobs to mesh peers and advertise the `storage` role.
+        #[arg(long = "serve-cache")]
+        serve_cache: bool,
+
+        /// Local disk CAS/AC LRU quota in GiB (default `20`).
+        #[arg(long = "cache-max-gb")]
+        cache_max_gb: Option<u64>,
+
+        /// Directory for local disk CAS/AC blobs (default `~/.cloudbuild/cas`).
+        #[arg(long = "cache-dir")]
+        cache_dir: Option<PathBuf>,
+
+        /// Enable mesh relay mode (`mac-01 -> relay -> upstream`).
+        #[arg(long)]
+        relay: bool,
+
+        /// Listen address for `[storage]` / `[relay]` HTTP+WS server (default `0.0.0.0:9876`).
+        #[arg(long = "relay-listen", default_value = DEFAULT_RELAY_LISTEN)]
+        relay_listen: SocketAddr,
+
+        /// Advertised LAN/Tailscale URL sent to MeshHub (e.g. `http://192.168.1.50:9876`).
+        #[arg(long = "advertise-url")]
+        advertise_url: Option<String>,
+
+        /// Optional bearer token required from downstream LAN peers.
+        #[arg(long = "relay-token")]
+        relay_token: Option<String>,
     },
     /// Stop and remove the installed OS background service.
     Uninstall,
@@ -523,6 +653,13 @@ async fn run() -> Result<i32> {
             no_rbe,
             no_agent,
             configure_bazelrc,
+            serve_cache,
+            cache_max_gb,
+            cache_dir,
+            relay,
+            relay_listen,
+            advertise_url,
+            relay_token,
         } => {
             handle_agent_action(
                 cli.host.as_deref(),
@@ -536,6 +673,13 @@ async fn run() -> Result<i32> {
                     no_rbe,
                     no_agent,
                     configure_bazelrc,
+                    serve_cache,
+                    cache_max_gb,
+                    cache_dir,
+                    relay,
+                    relay_listen,
+                    advertise_url,
+                    relay_token,
                 },
                 json,
             )
@@ -547,6 +691,8 @@ async fn run() -> Result<i32> {
         Commands::Status => {
             handle_agent_action(cli.host.as_deref(), AgentAction::Status, json).await
         }
+        Commands::Cache { action } => handle_cache_action(cli.host.as_deref(), action, json).await,
+        Commands::Relay { action } => handle_relay_action(cli.host.as_deref(), action).await,
         Commands::Tags { action } => handle_tags_action(action, json),
         Commands::Agent { action } => handle_agent_action(cli.host.as_deref(), action, json).await,
         Commands::Shim { action } => handle_shim_action(action, json),
@@ -877,6 +1023,21 @@ async fn handle_node_info(host_flag: Option<&str>, node_id: &str, json: bool) ->
             .collect();
         term.kv("GPUs", &gpus.join(", "));
     }
+    if let Some(sc) = &node.capabilities.storage {
+        term.kv(
+            "Storage",
+            &format!(
+                "{}  ({:.2} / {:.1} GiB)",
+                sc.url,
+                sc.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                sc.max_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+        );
+    }
+    if let Some(rc) = &node.capabilities.relay {
+        let mode = if rc.caching { "caching" } else { "passthrough" };
+        term.kv("Relay", &format!("{} -> {} ({mode})", rc.url, rc.upstream));
+    }
     if !node.capabilities.toolchains.is_empty() {
         term.kv("Toolchains", &node.capabilities.toolchains.join(", "));
     }
@@ -921,8 +1082,8 @@ fn format_node_tags(
     let mut ranked: Vec<&str> = tags.iter().map(CapabilityTag::as_str).collect();
     ranked.sort_by_key(|t| {
         let tier: u8 = match *t {
-            "ios-signing" | "macos-signing" | "cuda" | "ollama" | "docker" | "podman" | "xcode"
-            | "msvc" | "nix" => 0,
+            "storage" | "relay" | "ios-signing" | "macos-signing" | "cuda" | "ollama"
+            | "docker" | "podman" | "xcode" | "msvc" | "nix" => 0,
             "gpu" | "apple-silicon" | "metal" | "windows" | "linux" | "macos" | "rust" | "bun"
             | "go" | "zig" | "bazel" | "buck2" => 2,
             // Custom user-declared tags (e.g. `gpu-01`, `staging`, `arm-dev`) stay high priority.
@@ -974,10 +1135,114 @@ async fn handle_agent_action(
                 .parse()
                 .with_context(|| format!("invalid [rbe].listen address {:?}", rbe_cfg.listen))?;
 
+            let storage_cfg = cfg.storage.clone().unwrap_or_default();
+            let relay_cfg = cfg.relay.clone().unwrap_or_default();
+            let node_id = match name {
+                Some(n) => NodeId::parse(n)?,
+                None => saved
+                    .name
+                    .unwrap_or_else(|| NodeId::from_hostname(&detect_hostname())),
+            };
+
+            let disk_store = if storage_cfg.enabled || (relay_cfg.enabled && relay_cfg.caching) {
+                Some(Arc::new(DiskCasStore::open(
+                    storage_cfg.resolved_dir(),
+                    storage_cfg.max_bytes(),
+                )?))
+            } else {
+                None
+            };
+
+            let peer_http_enabled = storage_cfg.enabled || relay_cfg.enabled;
+            let peer_listen_str = if relay_cfg.enabled {
+                relay_cfg.listen.clone()
+            } else {
+                storage_cfg.listen.clone()
+            };
+            let peer_listen: SocketAddr = peer_listen_str.parse().with_context(|| {
+                format!("invalid relay/storage listen address {peer_listen_str:?}")
+            })?;
+
+            let relay_upstream = if relay_cfg.enabled {
+                let up_name = relay_cfg
+                    .upstream
+                    .as_ref()
+                    .map(|h| h.as_str())
+                    .or(effective_host.as_deref());
+                let (_n, h) = cfg.resolve_host(up_name, proj.as_ref())?;
+                Some(h)
+            } else {
+                None
+            };
+
+            let advertised_storage = if storage_cfg.enabled {
+                let url = storage_cfg.advertise_url.clone().unwrap_or_else(|| {
+                    format!("http://{}:{}", detect_hostname(), peer_listen.port())
+                });
+                let used = disk_store
+                    .as_ref()
+                    .map(|s| s.stats().used_bytes)
+                    .unwrap_or(0);
+                Some(StorageCapability {
+                    url,
+                    max_bytes: storage_cfg.max_bytes(),
+                    used_bytes: used,
+                })
+            } else {
+                None
+            };
+
+            let advertised_relay = if relay_cfg.enabled {
+                let url = relay_cfg
+                    .advertise_url
+                    .clone()
+                    .or_else(|| storage_cfg.advertise_url.clone())
+                    .unwrap_or_else(|| {
+                        format!("http://{}:{}", detect_hostname(), peer_listen.port())
+                    });
+                let upstream_label = relay_cfg
+                    .upstream
+                    .as_ref()
+                    .map(|h| h.as_str().to_owned())
+                    .or_else(|| effective_host.clone())
+                    .unwrap_or_else(|| host.url.clone());
+                Some(RelayCapability {
+                    url,
+                    upstream: upstream_label,
+                    caching: relay_cfg.caching && disk_store.is_some(),
+                })
+            } else {
+                None
+            };
+
+            if peer_http_enabled {
+                let relay_srv_cfg = RelayServerConfig {
+                    node_id: node_id.clone(),
+                    listen: peer_listen,
+                    storage: disk_store.clone(),
+                    upstream: relay_upstream,
+                    inbound_token: relay_cfg
+                        .token
+                        .clone()
+                        .or_else(|| storage_cfg.token.clone()),
+                    max_hops: relay_cfg.max_hops,
+                    caching: relay_cfg.caching || !relay_cfg.enabled,
+                };
+                if !saved.enabled && !rbe_enabled {
+                    serve_relay_forever(relay_srv_cfg).await?;
+                    return Ok(0);
+                }
+                tokio::spawn(async move {
+                    if let Err(err) = serve_relay_forever(relay_srv_cfg).await {
+                        tracing::warn!(err = %err, "peer storage/relay listener failed");
+                    }
+                });
+            }
+
             if !saved.enabled {
                 if !rbe_enabled {
                     anyhow::bail!(
-                        "both [agent].enabled and [rbe].enabled are false in config; nothing for daemon to run"
+                        "all daemon roles ([agent], [rbe], [storage], [relay]) are disabled; nothing to run"
                     );
                 }
                 run_rbe_gateway(RbeServeOptions {
@@ -1008,12 +1273,6 @@ async fn handle_agent_action(
                 });
             }
 
-            let node_id = match name {
-                Some(n) => NodeId::parse(n)?,
-                None => saved
-                    .name
-                    .unwrap_or_else(|| NodeId::from_hostname(&detect_hostname())),
-            };
             let parsed_tags = tags
                 .iter()
                 .filter(|s| !s.trim().is_empty())
@@ -1031,6 +1290,8 @@ async fn handle_agent_action(
                 state_dir,
                 docker_image,
                 max_concurrency: max_conc,
+                storage: advertised_storage,
+                relay: advertised_relay,
             })
             .await?;
             Ok(0)
@@ -1045,9 +1306,18 @@ async fn handle_agent_action(
             no_rbe,
             no_agent,
             configure_bazelrc,
+            serve_cache,
+            cache_max_gb,
+            cache_dir,
+            relay,
+            relay_listen,
+            advertise_url,
+            relay_token,
         } => {
-            if no_rbe && no_agent {
-                anyhow::bail!("cannot combine --no-rbe and --no-agent (nothing to run)");
+            if no_rbe && no_agent && !serve_cache && !relay {
+                anyhow::bail!(
+                    "cannot disable all daemon roles (--no-rbe and --no-agent without --serve-cache or --relay)"
+                );
             }
             let mut cfg = Config::load()?;
             let mut agent_cfg = cfg.agent.clone().unwrap_or_default();
@@ -1081,6 +1351,44 @@ async fn handle_agent_action(
                 enabled: !no_rbe,
                 listen: rbe_listen.to_string(),
             });
+
+            if serve_cache || cache_max_gb.is_some() || cache_dir.is_some() {
+                let mut sc = cfg.storage.clone().unwrap_or_default();
+                if serve_cache {
+                    sc.enabled = true;
+                }
+                if let Some(gb) = cache_max_gb {
+                    sc.max_gb = gb;
+                }
+                if let Some(dir) = cache_dir {
+                    sc.dir = Some(dir);
+                }
+                sc.listen = relay_listen.to_string();
+                if advertise_url.is_some() {
+                    sc.advertise_url = advertise_url.clone();
+                }
+                if relay_token.is_some() {
+                    sc.token = relay_token.clone();
+                }
+                cfg.storage = Some(sc);
+            }
+
+            if relay {
+                let mut rc = cfg.relay.clone().unwrap_or_default();
+                rc.enabled = true;
+                rc.listen = relay_listen.to_string();
+                if advertise_url.is_some() {
+                    rc.advertise_url = advertise_url.clone();
+                }
+                if let Some(h) = host_flag {
+                    rc.upstream = Some(HostName::parse(h)?);
+                }
+                if relay_token.is_some() {
+                    rc.token = relay_token.clone();
+                }
+                cfg.relay = Some(rc);
+            }
+
             cfg.save()?;
 
             let path = install_agent_service(&AgentServiceInstallOptions {
@@ -1320,6 +1628,22 @@ async fn handle_agent_action(
                 term.warn_badge(&format!("not listening on grpc://{}", rbe_cfg.listen))
             };
             term.kv("RBE gateway", &rbe_val);
+            if let Some(sc) = &cfg.storage
+                && sc.enabled
+            {
+                term.kv(
+                    "Storage peer",
+                    &term.ok_badge(&format!("enabled ({} GiB cap, {})", sc.max_gb, sc.listen)),
+                );
+            }
+            if let Some(rc) = &cfg.relay
+                && rc.enabled
+            {
+                term.kv(
+                    "Mesh relay",
+                    &term.ok_badge(&format!("enabled (http://{})", rc.listen)),
+                );
+            }
             if let Some(b) = bazelrc
                 && rbe_cfg.enabled
                 && (b.exists || b.bazel_installed)
@@ -1334,6 +1658,317 @@ async fn handle_agent_action(
                 };
                 term.kv("Bazelrc", &b_val);
             }
+            Ok(0)
+        }
+    }
+}
+
+async fn handle_cache_action(
+    host_flag: Option<&str>,
+    action: CacheAction,
+    json: bool,
+) -> Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let mut cfg = Config::load()?;
+    let proj = load_project_cloud_config(&cwd);
+
+    match action {
+        CacheAction::Status => {
+            let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+            let self_node = cfg
+                .agent
+                .as_ref()
+                .and_then(|a| a.name.as_ref().map(|n| n.as_str().to_owned()));
+            let cache_cfg = cfg.cache.clone().unwrap_or_default();
+            let (_store, tiers) = build_tiered_cas(&cfg, &host, self_node.as_deref()).await?;
+
+            if json {
+                #[derive(Serialize)]
+                struct CacheStatusJson {
+                    auto_discover: bool,
+                    write_policy: crate::config::CacheWritePolicyConfig,
+                    tiers: Vec<crate::relay::ResolvedCacheTierInfo>,
+                }
+                print_json(&CacheStatusJson {
+                    auto_discover: cache_cfg.auto_discover,
+                    write_policy: cache_cfg.write_policy,
+                    tiers,
+                })?;
+                return Ok(0);
+            }
+
+            let term = Term::stdout();
+            term.section(&format!(
+                "Tiered Cache Waterfall  {}",
+                term.dim(&format!(
+                    "(policy: {:?}, auto-discover: {})",
+                    cache_cfg.write_policy, cache_cfg.auto_discover
+                ))
+            ));
+            let mut rows = Vec::with_capacity(tiers.len());
+            for (i, t) in tiers.iter().enumerate() {
+                let tier_label = format!("L{}", i + 1);
+                let status = if t.reachable {
+                    match t.latency_ms {
+                        Some(0) => term.ok_badge("local"),
+                        Some(ms) => term.ok_badge(&format!("{ms}ms")),
+                        None => term.ok_badge("ok"),
+                    }
+                } else {
+                    term.off_badge("offline")
+                };
+                let rw = match (t.read, t.write) {
+                    (true, true) => "rw",
+                    (true, false) => "ro",
+                    (false, true) => "wo",
+                    (false, false) => "--",
+                };
+                let usage = match (t.used_bytes, t.max_bytes) {
+                    (Some(u), Some(m)) if m > 0 => format!(
+                        "{:.2}/{:.0}G",
+                        u as f64 / (1024.0 * 1024.0 * 1024.0),
+                        m as f64 / (1024.0 * 1024.0 * 1024.0)
+                    ),
+                    _ => term.dim("-"),
+                };
+                let name = if t.auto_discovered {
+                    format!("{} {}", t.name, term.dim("(auto)"))
+                } else {
+                    t.name.clone()
+                };
+                rows.push(vec![
+                    tier_label,
+                    name,
+                    t.kind.clone(),
+                    rw.to_owned(),
+                    status,
+                    usage,
+                    t.location.clone(),
+                ]);
+            }
+            term.table(
+                &["TIER", "NAME", "KIND", "RW", "STATUS", "USAGE", "LOCATION"],
+                &rows,
+            );
+            Ok(0)
+        }
+        CacheAction::Add {
+            name,
+            kind,
+            target,
+            max_gb,
+            token,
+            read_only,
+        } => {
+            let parsed_kind = match kind.to_ascii_lowercase().as_str() {
+                "disk" => CacheTargetKind::Disk,
+                "url" => CacheTargetKind::Url,
+                "node" => CacheTargetKind::Node,
+                "remote" => CacheTargetKind::Remote,
+                other => {
+                    anyhow::bail!("unknown cache kind {other:?} (use disk, url, node, remote)")
+                }
+            };
+            let entry = match parsed_kind {
+                CacheTargetKind::Disk => CacheTargetConfig {
+                    name: name.clone(),
+                    kind: CacheTargetKind::Disk,
+                    path: Some(PathBuf::from(&target)),
+                    max_gb,
+                    url: None,
+                    node: None,
+                    host: None,
+                    token: None,
+                    read: true,
+                    write: !read_only,
+                },
+                CacheTargetKind::Url => CacheTargetConfig {
+                    name: name.clone(),
+                    kind: CacheTargetKind::Url,
+                    path: None,
+                    max_gb: None,
+                    url: Some(target.clone()),
+                    node: None,
+                    host: None,
+                    token,
+                    read: true,
+                    write: !read_only,
+                },
+                CacheTargetKind::Node => CacheTargetConfig {
+                    name: name.clone(),
+                    kind: CacheTargetKind::Node,
+                    path: None,
+                    max_gb: None,
+                    url: None,
+                    node: Some(NodeId::parse(&target)?),
+                    host: None,
+                    token,
+                    read: true,
+                    write: !read_only,
+                },
+                CacheTargetKind::Remote => CacheTargetConfig {
+                    name: name.clone(),
+                    kind: CacheTargetKind::Remote,
+                    path: None,
+                    max_gb: None,
+                    url: None,
+                    node: None,
+                    host: Some(HostName::parse(&target)?),
+                    token,
+                    read: true,
+                    write: !read_only,
+                },
+            };
+            let cache_cfg = cfg.cache.get_or_insert_with(CacheConfig::default);
+            cache_cfg.targets.retain(|t| t.name != name);
+            cache_cfg.targets.push(entry);
+            cfg.save()?;
+
+            if json {
+                #[derive(Serialize)]
+                struct Added {
+                    ok: bool,
+                    name: String,
+                    kind: String,
+                    target: String,
+                }
+                print_json(&Added {
+                    ok: true,
+                    name,
+                    kind,
+                    target,
+                })?;
+            } else {
+                Term::stdout()
+                    .check_line(&format!("Added cache target `{name}` ({kind}: {target})"));
+            }
+            Ok(0)
+        }
+        CacheAction::Rm { name } => {
+            let cache_cfg = cfg.cache.get_or_insert_with(CacheConfig::default);
+            let before = cache_cfg.targets.len();
+            cache_cfg.targets.retain(|t| t.name != name);
+            let removed = cache_cfg.targets.len() < before;
+            cfg.save()?;
+            if json {
+                #[derive(Serialize)]
+                struct Removed {
+                    ok: bool,
+                    name: String,
+                    removed: bool,
+                }
+                print_json(&Removed {
+                    ok: true,
+                    name,
+                    removed,
+                })?;
+            } else if removed {
+                Term::stdout().check_line(&format!("Removed cache target `{name}`"));
+            } else {
+                println!("cache target `{name}` was not configured");
+            }
+            Ok(0)
+        }
+        CacheAction::Prune => {
+            let storage = cfg.storage.clone().unwrap_or_default();
+            let cache_cfg = cfg.cache.clone().unwrap_or_default();
+            let max_gb = if storage.enabled {
+                storage.max_gb
+            } else {
+                cache_cfg.local_max_gb
+            };
+            let store = DiskCasStore::open(
+                storage.resolved_dir(),
+                max_gb.saturating_mul(1024 * 1024 * 1024),
+            )?;
+            let evicted = store.enforce_quota_sync()?;
+            let stats = store.stats();
+            if json {
+                #[derive(Serialize)]
+                struct PruneJson {
+                    ok: bool,
+                    evicted_bytes: u64,
+                    used_bytes: u64,
+                    max_bytes: u64,
+                    cas_files: u64,
+                    ac_files: u64,
+                }
+                print_json(&PruneJson {
+                    ok: true,
+                    evicted_bytes: evicted,
+                    used_bytes: stats.used_bytes,
+                    max_bytes: stats.max_bytes,
+                    cas_files: stats.cas_files,
+                    ac_files: stats.ac_files,
+                })?;
+            } else {
+                let term = Term::stdout();
+                term.check_line(&format!(
+                    "Local CAS cache: {:.2} MiB used / {} GiB cap ({} CAS + {} AC files, evicted {:.2} MiB)",
+                    stats.used_bytes as f64 / (1024.0 * 1024.0),
+                    max_gb,
+                    stats.cas_files,
+                    stats.ac_files,
+                    evicted as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            Ok(0)
+        }
+    }
+}
+
+async fn handle_relay_action(host_flag: Option<&str>, action: RelayAction) -> Result<i32> {
+    match action {
+        RelayAction::Run {
+            listen,
+            serve_cache,
+            cache_max_gb,
+            cache_dir,
+            no_upstream,
+            token,
+            max_hops,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let cfg = Config::load()?;
+            let proj = load_project_cloud_config(&cwd);
+            let node_id = cfg
+                .agent
+                .as_ref()
+                .and_then(|a| a.name.clone())
+                .unwrap_or_else(|| NodeId::from_hostname(&detect_hostname()));
+
+            let storage = if serve_cache {
+                let dir = cache_dir.unwrap_or_else(|| {
+                    cfg.storage
+                        .as_ref()
+                        .map(|s| s.resolved_dir())
+                        .unwrap_or_else(crate::config::default_cas_dir)
+                });
+                Some(Arc::new(DiskCasStore::open(
+                    dir,
+                    cache_max_gb.saturating_mul(1024 * 1024 * 1024),
+                )?))
+            } else {
+                None
+            };
+
+            let upstream = if no_upstream {
+                None
+            } else {
+                let (_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+                Some(host)
+            };
+
+            serve_relay_forever(RelayServerConfig {
+                node_id,
+                listen,
+                storage,
+                upstream,
+                inbound_token: token,
+                max_hops,
+                caching: serve_cache,
+            })
+            .await?;
             Ok(0)
         }
     }

@@ -19,12 +19,13 @@ use cloudbuild_protocol::{
 };
 use cloudbuild_rbe::{
     ActionExecRequest, ActionExecResult, ActionExecutor, CollectedOutputDir, CollectedOutputFile,
-    HttpR2Cas, HttpR2CasConfig, RbeGateway, serve_rbe,
+    RbeGateway, serve_rbe,
 };
 use tracing::{debug, info};
 
 use crate::client::RpcClient;
-use crate::config::HostConfig;
+use crate::config::{Config, HostConfig};
+use crate::relay::build_tiered_cas;
 
 pub struct RbeServeOptions {
     pub listen: SocketAddr,
@@ -32,26 +33,34 @@ pub struct RbeServeOptions {
     pub default_constraints: RouteConstraints,
 }
 
-/// Runs the REAPI v2.2 gRPC gateway (`Capabilities`, `CAS`, `ByteStream`, `ActionCache`, `Execution`).
+/// Runs the REAPI v2.2 gRPC gateway (`Capabilities`, `CAS`, `ByteStream`, `ActionCache`, `Execution`)
+/// backed by the configured tiered cache waterfall (L1 local disk -> L2 peer storage -> L3 R2).
 pub async fn run_rbe_gateway(opts: RbeServeOptions) -> Result<()> {
     let base_url = opts.host.http_base_url()?;
-    let cas = Arc::new(HttpR2Cas::new(HttpR2CasConfig {
-        base_url: base_url.clone(),
-        bearer_token: opts.host.resolved_token(),
-        cf_access_client_id: opts.host.cf_access_client_id.clone(),
-        cf_access_client_secret: opts.host.cf_access_client_secret.clone(),
-    }));
+    let cfg = Config::load().unwrap_or_default();
+    let self_node = cfg
+        .agent
+        .as_ref()
+        .and_then(|a| a.name.as_ref().map(|n| n.as_str().to_owned()));
+    let (cas, tiers) = build_tiered_cas(&cfg, &opts.host, self_node.as_deref()).await?;
+    let tier_summary = tiers
+        .iter()
+        .filter(|t| t.reachable)
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" -> ");
     let executor = Arc::new(MeshActionExecutor::new(opts.host));
     let gateway = Arc::new(RbeGateway::new(cas, executor, opts.default_constraints));
 
     info!(
         listen = %opts.listen,
         upstream = %base_url,
+        cache_tiers = %tier_summary,
         "starting CloudBuild REAPI v2.2 RBE gateway"
     );
     eprintln!(
-        "cloudbuild rbe: listening on grpc://{} -> {} (R2 CAS + Mesh)",
-        opts.listen, base_url
+        "cloudbuild rbe: listening on grpc://{} -> {} (cache: {})",
+        opts.listen, base_url, tier_summary
     );
     eprintln!(
         "  bazel build --remote_executor=grpc://{} //...",
