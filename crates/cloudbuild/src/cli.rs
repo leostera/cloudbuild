@@ -157,7 +157,11 @@ enum Commands {
     Ping,
 
     /// List registered machines in the CloudBuild Mesh Hub (online/offline, GPUs, tags, load).
-    Nodes,
+    Nodes {
+        /// Show all tags and full GPU model names without truncation.
+        #[arg(short, long)]
+        wide: bool,
+    },
 
     /// Install & start the persistent CloudBuild daemon (`launchd` / `systemd` / Task Scheduler).
     /// By default runs both the mesh agent and the local REAPI v2.2 RBE gateway (`127.0.0.1:8980`).
@@ -463,7 +467,7 @@ async fn run() -> Result<i32> {
         }
         Commands::Host { action } => handle_host_action(action, json),
         Commands::Ping => handle_ping(cli.host.as_deref(), &constraints, json).await,
-        Commands::Nodes => handle_nodes(cli.host.as_deref(), json).await,
+        Commands::Nodes { wide } => handle_nodes(cli.host.as_deref(), wide, json).await,
         Commands::Rbe { listen } => {
             let cwd = std::env::current_dir()?;
             let cfg = Config::load()?;
@@ -670,7 +674,7 @@ async fn handle_ping(
     Ok(0)
 }
 
-async fn handle_nodes(host_flag: Option<&str>, json: bool) -> Result<i32> {
+async fn handle_nodes(host_flag: Option<&str>, wide: bool, json: bool) -> Result<i32> {
     let cwd = std::env::current_dir()?;
     let cfg = Config::load()?;
     let proj = load_project_cloud_config(&cwd);
@@ -712,12 +716,12 @@ async fn handle_nodes(host_flag: Option<&str>, json: bool) -> Result<i32> {
         );
         let ram = match &n.telemetry {
             Some(t) if n.capabilities.total_memory_mb > 0 => format!(
-                "{:.1}/{:.1}G",
+                "{:.0}/{:.0}G",
                 t.free_memory_mb as f64 / 1024.0,
                 n.capabilities.total_memory_mb as f64 / 1024.0
             ),
             _ if n.capabilities.total_memory_mb > 0 => {
-                format!("-/{:.1}G", n.capabilities.total_memory_mb as f64 / 1024.0)
+                format!("-/{:.0}G", n.capabilities.total_memory_mb as f64 / 1024.0)
             }
             _ => "-".to_owned(),
         };
@@ -725,52 +729,87 @@ async fn handle_nodes(host_flag: Option<&str>, json: bool) -> Result<i32> {
             Some(t) if n.online => format!("{:.2}", t.load_avg_1m),
             _ => "-".to_owned(),
         };
-        let mut extras: Vec<String> = n
-            .capabilities
-            .tags
-            .iter()
-            .map(|t| t.as_str().to_string())
-            .collect();
-        for gpu in &n.capabilities.gpus {
-            let g = match gpu.vram_mb {
-                Some(v) => format!("gpu:{} ({}G)", gpu.model, v / 1024),
-                None => format!("gpu:{}", gpu.model),
-            };
-            extras.push(g);
-        }
+        let tags_col = format_node_tags(&term, &n.capabilities.tags, &n.capabilities.gpus, wide);
         let node_label = if n.online {
             term.bold(n.node_id.as_str())
         } else {
             term.dim(n.node_id.as_str())
         };
-        rows.push(vec![
-            node_label,
-            status,
-            plat,
-            jobs,
-            ram,
-            load,
-            extras.join(", "),
-        ]);
+        rows.push(vec![node_label, status, plat, jobs, ram, load, tags_col]);
     }
 
-    term.table(
+    let headers: &[&str] = if wide {
         &[
             "NODE",
             "STATUS",
             "PLATFORM",
             "JOBS",
-            "RAM FREE/TOT",
+            "RAM",
             "LOAD",
             "TAGS / GPUS",
-        ],
-        &rows,
-    );
-    println!(
-        "\n{}",
-        term.dim(&format!("{online_count} online · {offline_count} offline"))
-    );
+        ]
+    } else {
+        &["NODE", "STATUS", "PLATFORM", "JOBS", "RAM", "LOAD", "TAGS"]
+    };
+    term.table(headers, &rows);
+    let footer = if wide {
+        format!("{online_count} online · {offline_count} offline")
+    } else {
+        format!("{online_count} online · {offline_count} offline  (use -w for all tags & GPUs)")
+    };
+    println!("\n{}", term.dim(&footer));
     Ok(0)
+}
+
+fn format_node_tags(
+    term: &Term,
+    tags: &BTreeSet<CapabilityTag>,
+    gpus: &[cloudbuild_protocol::GpuInfo],
+    wide: bool,
+) -> String {
+    if wide {
+        let mut all: Vec<String> = tags.iter().map(|t| t.as_str().to_owned()).collect();
+        for gpu in gpus {
+            let g = match gpu.vram_mb {
+                Some(v) => format!("gpu:{} ({}G)", gpu.model, v / 1024),
+                None => format!("gpu:{}", gpu.model),
+            };
+            all.push(g);
+        }
+        return if all.is_empty() {
+            term.dim("-")
+        } else {
+            all.join(", ")
+        };
+    }
+
+    const MAX_COMPACT_TAGS: usize = 3;
+    // Surface distinctive routing tags first (signing, specific GPUs, cuda, ollama, docker,
+    // xcode, msvc) ahead of common/generic tags (rust, bun, go, gpu, apple-silicon, metal).
+    let mut ranked: Vec<&str> = tags.iter().map(CapabilityTag::as_str).collect();
+    ranked.sort_by_key(|t| {
+        let tier: u8 = match *t {
+            "ios-signing" | "macos-signing" | "cuda" | "ollama" | "docker" | "podman" | "xcode"
+            | "msvc" | "nix" => 0,
+            "gpu" | "apple-silicon" | "metal" | "windows" | "linux" | "macos" | "rust" | "bun"
+            | "go" | "zig" | "bazel" | "buck2" => 2,
+            // Custom user-declared tags (e.g. `gpu-01`, `staging`, `arm-dev`) stay high priority.
+            _ => 1,
+        };
+        (tier, *t)
+    });
+
+    if ranked.is_empty() {
+        return term.dim("-");
+    }
+
+    let shown = &ranked[..ranked.len().min(MAX_COMPACT_TAGS)];
+    let extra = ranked.len().saturating_sub(shown.len());
+    if extra > 0 {
+        format!("{} {}", shown.join(", "), term.dim(&format!("+{extra}")))
+    } else {
+        shown.join(", ")
+    }
 }
 
 async fn handle_agent_action(

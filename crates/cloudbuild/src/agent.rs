@@ -81,20 +81,63 @@ pub fn detect_auto_tags(
     toolchains: &[String],
 ) -> BTreeSet<CapabilityTag> {
     let mut tags = BTreeSet::new();
+    let mut add = |name: &str| {
+        if let Ok(t) = CapabilityTag::parse(name) {
+            tags.insert(t);
+        }
+    };
+    let has = |bin: &str| toolchains.iter().any(|t| t == bin);
+
     if os == OsKind::Macos && arch == ArchKind::Aarch64 {
-        let _ = CapabilityTag::parse("apple-silicon").map(|t| tags.insert(t));
-    }
-    if toolchains.iter().any(|t| t == "xcodebuild") {
-        let _ = CapabilityTag::parse("xcode").map(|t| tags.insert(t));
+        add("apple-silicon");
     }
     if !gpus.is_empty() {
-        let _ = CapabilityTag::parse("gpu").map(|t| tags.insert(t));
+        add("gpu");
         if gpus.iter().any(|g| g.vendor.eq_ignore_ascii_case("nvidia")) {
-            let _ = CapabilityTag::parse("cuda").map(|t| tags.insert(t));
+            add("cuda");
         }
         if gpus.iter().any(|g| g.vendor.eq_ignore_ascii_case("apple")) {
-            let _ = CapabilityTag::parse("metal").map(|t| tags.insert(t));
+            add("metal");
         }
+    }
+    if has("xcodebuild") {
+        add("xcode");
+    }
+    if has("docker") {
+        add("docker");
+    }
+    if has("podman") {
+        add("podman");
+    }
+    if has("ollama") {
+        add("ollama");
+    }
+    if has("bazel") || has("bazelisk") {
+        add("bazel");
+    }
+    if has("buck2") {
+        add("buck2");
+    }
+    if has("nvcc") {
+        add("cuda");
+    }
+    if has("nix") {
+        add("nix");
+    }
+    if has("cargo") && has("rustc") {
+        add("rust");
+    }
+    if has("bun") {
+        add("bun");
+    }
+    if has("zig") {
+        add("zig");
+    }
+    if has("go") {
+        add("go");
+    }
+    if has("cl") || has("cl.exe") {
+        add("msvc");
     }
     tags
 }
@@ -1068,19 +1111,33 @@ fn detect_toolchains() -> Vec<String> {
         "xcodebuild",
         "swift",
         "docker",
+        "podman",
+        "ollama",
+        "bazel",
+        "bazelisk",
+        "buck2",
         "nvcc",
+        "nix",
         "python3",
         "uv",
         "go",
         "zig",
         "cmake",
+        "cl",
     ];
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
 
     let mut found = Vec::new();
     for &bin in CANDIDATES {
-        if dirs.iter().any(|d| d.join(bin).is_file()) {
+        let matched = if cfg!(windows) {
+            let exe = format!("{bin}.exe");
+            dirs.iter()
+                .any(|d| d.join(bin).is_file() || d.join(&exe).is_file())
+        } else {
+            dirs.iter().any(|d| d.join(bin).is_file())
+        };
+        if matched {
             found.push(bin.to_string());
         }
     }
