@@ -1,4 +1,5 @@
 /target
+/vendor
 /dist
 /node_modules
 /workers/*/node_modules

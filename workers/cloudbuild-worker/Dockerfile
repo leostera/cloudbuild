@@ -8,7 +8,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
-RUN cargo build --release --bin cloudbuild
+RUN --mount=type=bind,source=.,target=/ctx \
+    if [ -d /ctx/vendor ]; then \
+      mkdir -p .cargo && \
+      printf '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "/ctx/vendor"\n' > .cargo/config.toml && \
+      cargo build --release --offline --bin cloudbuild; \
+    else \
+      cargo build --release --bin cloudbuild; \
+    fi
 
 FROM rust:slim-bookworm AS runtime
 RUN apt-get update \
