@@ -1481,8 +1481,11 @@ class WorkerRpcClient {
         return;
       }
 
-      if (ev.data instanceof ArrayBuffer || ev.data instanceof Uint8Array) {
-        const frame = decodeBinaryFrame(ev.data);
+      if (typeof ev.data === "object" && ev.data !== null && "byteLength" in ev.data) {
+        const bytes = ArrayBuffer.isView(ev.data)
+          ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+          : new Uint8Array(ev.data as ArrayBuffer);
+        const frame = decodeBinaryFrame(bytes);
         if (frame && frame.kind === FRAME_KIND_ARTIFACT) {
           const list = this.artifactStreams.get(frame.streamId);
           if (list) list.push(new Uint8Array(frame.payload));

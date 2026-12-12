@@ -471,9 +471,13 @@ export async function handleSignedDownload(
     });
   }
 
-  const obj = await env.ARTIFACTS.get(payload.key, r2Range ? { range: r2Range } : undefined);
+  const obj = await env.ARTIFACTS.get(payload.key, r2Range ? { range: r2Range } : undefined).catch(
+    () => null,
+  );
   if (!obj) {
-    return new Response("not found", { status: 404 });
+    return new Response(r2Range ? "range not satisfiable" : "not found", {
+      status: r2Range ? 416 : 404,
+    });
   }
 
   const headers = new Headers();
@@ -481,6 +485,10 @@ export async function handleSignedDownload(
   headers.set("Accept-Ranges", "bytes");
   headers.set("ETag", obj.httpEtag);
   headers.set("Content-Disposition", `attachment; filename="${payload.filename.replace(/["\\\r\n]/g, "_")}"`);
+
+  if (r2Range && obj.size === 0) {
+    return new Response("range not satisfiable", { status: 416 });
+  }
 
   if (r2Range && obj.range) {
     const r = obj.range as { offset?: number; length?: number; suffix?: number };
