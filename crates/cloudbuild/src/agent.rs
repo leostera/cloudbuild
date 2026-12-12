@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{info, warn};
 
-use crate::config::HostConfig;
+use crate::config::{Config, HostConfig};
 use crate::server::{self, ServerState};
 
 #[derive(Debug, Clone)]
@@ -73,18 +73,13 @@ pub fn detect_hostname() -> String {
     std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_string())
 }
 
-pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
-    let hostname = detect_hostname();
-    let os = OsKind::current();
-    let arch = ArchKind::current();
-    let cpu_cores = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(1);
-    let (total_memory_mb, _) = detect_memory_mb();
-    let gpus = detect_gpus(os, arch);
-    let toolchains = detect_toolchains();
-
-    let mut tags: BTreeSet<CapabilityTag> = opts.tags.iter().cloned().collect();
+pub fn detect_auto_tags(
+    os: OsKind,
+    arch: ArchKind,
+    gpus: &[GpuInfo],
+    toolchains: &[String],
+) -> BTreeSet<CapabilityTag> {
+    let mut tags = BTreeSet::new();
     if os == OsKind::Macos && arch == ArchKind::Aarch64 {
         let _ = CapabilityTag::parse("apple-silicon").map(|t| tags.insert(t));
     }
@@ -98,6 +93,39 @@ pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
         }
         if gpus.iter().any(|g| g.vendor.eq_ignore_ascii_case("apple")) {
             let _ = CapabilityTag::parse("metal").map(|t| tags.insert(t));
+        }
+    }
+    tags
+}
+
+pub fn auto_tags_for_this_host() -> BTreeSet<CapabilityTag> {
+    let os = OsKind::current();
+    let arch = ArchKind::current();
+    let gpus = detect_gpus(os, arch);
+    let toolchains = detect_toolchains();
+    detect_auto_tags(os, arch, &gpus, &toolchains)
+}
+
+pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
+    let hostname = detect_hostname();
+    let os = OsKind::current();
+    let arch = ArchKind::current();
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let (total_memory_mb, _) = detect_memory_mb();
+    let gpus = detect_gpus(os, arch);
+    let toolchains = detect_toolchains();
+
+    let mut tags = detect_auto_tags(os, arch, &gpus, &toolchains);
+    for tag in &opts.tags {
+        tags.insert(tag.clone());
+    }
+    if let Ok(cfg) = Config::load()
+        && let Some(agent_cfg) = cfg.agent
+    {
+        for tag in agent_cfg.tags {
+            tags.insert(tag);
         }
     }
 
@@ -258,13 +286,14 @@ async fn run_control_loop(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     opts: &AgentOptions,
-    capabilities: &NodeCapabilities,
+    initial_capabilities: &NodeCapabilities,
     state: Arc<ServerState>,
     active_jobs: Arc<AtomicU32>,
     started_at: Instant,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut sink, mut stream) = ws.split();
+    let mut capabilities = initial_capabilities.clone();
 
     let register = MeshAgentMessage::Register {
         capabilities: capabilities.clone(),
@@ -292,17 +321,45 @@ async fn run_control_loop(
                 }
             }
             _ = ticker.tick() => {
-                let hb = MeshAgentMessage::Heartbeat {
-                    telemetry: collect_telemetry(
-                        &state,
-                        &opts.state_dir,
-                        active_jobs.load(Ordering::SeqCst),
-                        started_at,
-                    ),
-                };
-                sink.send(Message::Text(serde_json::to_string(&hb)?.into()))
-                    .await
-                    .context("sending mesh heartbeat")?;
+                let telemetry = collect_telemetry(
+                    &state,
+                    &opts.state_dir,
+                    active_jobs.load(Ordering::SeqCst),
+                    started_at,
+                );
+                // Hot-reload declared capability tags from ~/.config/cloudbuild/config.toml
+                // so `cloudbuild tags add|rm` takes effect live without restarting the daemon.
+                let mut refreshed_tags = detect_auto_tags(
+                    capabilities.os,
+                    capabilities.arch,
+                    &capabilities.gpus,
+                    &capabilities.toolchains,
+                );
+                for t in &opts.tags {
+                    refreshed_tags.insert(t.clone());
+                }
+                if let Ok(cfg) = Config::load()
+                    && let Some(agent_cfg) = cfg.agent
+                {
+                    for t in agent_cfg.tags {
+                        refreshed_tags.insert(t);
+                    }
+                }
+                if refreshed_tags != capabilities.tags {
+                    capabilities.tags = refreshed_tags;
+                    let update = MeshAgentMessage::Register {
+                        capabilities: capabilities.clone(),
+                        telemetry,
+                    };
+                    sink.send(Message::Text(serde_json::to_string(&update)?.into()))
+                        .await
+                        .context("sending live capability update")?;
+                } else {
+                    let hb = MeshAgentMessage::Heartbeat { telemetry };
+                    sink.send(Message::Text(serde_json::to_string(&hb)?.into()))
+                        .await
+                        .context("sending mesh heartbeat")?;
+                }
             }
             maybe_msg = stream.next() => {
                 let Some(msg_res) = maybe_msg else {
@@ -400,20 +457,6 @@ fn agent_cli_args(opts: &AgentServiceInstallOptions) -> Vec<String> {
         args.push("--host".to_string());
         args.push(host.clone());
     }
-    args.push("--name".to_string());
-    args.push(opts.node_id.as_str().to_string());
-    for tag in &opts.tags {
-        args.push("--tag".to_string());
-        args.push(tag.as_str().to_string());
-    }
-    args.push("--state-dir".to_string());
-    args.push(opts.state_dir.display().to_string());
-    if let Some(img) = &opts.docker_image {
-        args.push("--docker-image".to_string());
-        args.push(img.clone());
-    }
-    args.push("--max-concurrency".to_string());
-    args.push(opts.max_concurrency.max(1).to_string());
     args
 }
 

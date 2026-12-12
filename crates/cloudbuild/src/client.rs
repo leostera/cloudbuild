@@ -136,12 +136,18 @@ impl RpcClient {
             Ok(pair) => pair,
             Err(WsError::Http(http_resp)) => {
                 let status = http_resp.status();
-                let detail = http_resp
+                let header_detail = http_resp
+                    .headers()
+                    .get("x-cloudbuild-error")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let body_detail = http_resp
                     .body()
                     .as_ref()
                     .map(|b| String::from_utf8_lossy(b).trim().to_string())
                     .filter(|s| !s.is_empty());
-                if let Some(msg) = detail {
+                if let Some(msg) = header_detail.or(body_detail) {
                     bail!("hub rejected connection (HTTP {status}): {msg}");
                 }
                 bail!("hub rejected connection (HTTP {status}) at {ws_url}");

@@ -1,0 +1,507 @@
+// CloudBuild Mesh Hub: capability routing, single-use session tunnels,
+// live tag updates, and hub-side concurrency accounting (RFD 0002).
+
+type Node;
+
+type Cap;
+
+type Session;
+
+const MAX_CONCURRENCY: Nat;
+const CHECK_HUB_INFLIGHT: Bool;
+const CHECK_CONTAINER_CAP: Bool;
+
+type SessionStatus =
+    | Queued
+    | PendingTunnel(Node)
+    | Running(Node)
+    | RunningContainer
+    | Done
+    | Rejected
+    | TimedOut
+
+struct State {
+    online: Map<Node, Bool>,
+    caps: Map<Node, Set<Cap>>,
+    hub_inflight: Map<Node, Nat>,
+    agent_running: Map<Node, Nat>,
+    reported_jobs: Map<Node, Nat>,
+    req_cap: Map<Session, Option<Cap>>,
+    status: Map<Session, SessionStatus>,
+    dispatch_caps: Map<Session, Set<Cap>>,
+}
+
+fn is_terminal(st: SessionStatus) -> Bool {
+    match st {
+        Done => true,
+        Rejected => true,
+        TimedOut => true,
+        _ => false,
+    }
+}
+
+fn occupies_node(st: SessionStatus, n: Node) -> Bool {
+    match st {
+        PendingTunnel(m) => m == n,
+        Running(m) => m == n,
+        _ => false,
+    }
+}
+
+fn is_running_on(st: SessionStatus, n: Node) -> Bool {
+    match st {
+        Running(m) => m == n,
+        _ => false,
+    }
+}
+
+impl State {
+    fn actual_inflight(self, n: Node) -> Int {
+        {s for s: Session if occupies_node(self.status[s], n)}.len()
+    }
+
+    fn actual_running(self, n: Node) -> Int {
+        {s for s: Session if is_running_on(self.status[s], n)}.len()
+    }
+
+    fn node_has_cap(self, n: Node, req: Option<Cap>) -> Bool {
+        match req {
+            None => true,
+            Some(c) => c in self.caps[n],
+        }
+    }
+
+    fn effective_load(self, n: Node) -> Nat {
+        if CHECK_HUB_INFLIGHT {
+            if self.hub_inflight[n] >= self.reported_jobs[n] {
+                self.hub_inflight[n]
+            } else {
+                self.reported_jobs[n]
+            }
+        } else {
+            self.reported_jobs[n]
+        }
+    }
+
+    fn node_eligible(self, n: Node, req: Option<Cap>) -> Bool {
+        self.online[n] && self.node_has_cap(n, req) && self.effective_load(n) < MAX_CONCURRENCY
+    }
+
+    action init() -> State {
+        let all_nodes = {n for n: Node};
+        let all_caps = {c for c: Cap};
+        let all_sessions = {s for s: Session};
+        let initial_caps = one_of(maps(all_nodes, all_caps.subsets()));
+        let initial_reqs = one_of(maps(all_sessions, {None} | {Some(c) for c: Cap}));
+        State {
+            online: {n -> true for n: Node},
+            caps: initial_caps,
+            hub_inflight: {n -> 0 for n: Node},
+            agent_running: {n -> 0 for n: Node},
+            reported_jobs: {n -> 0 for n: Node},
+            req_cap: initial_reqs,
+            status: {s -> Queued for s: Session},
+            dispatch_caps: {s -> ({}) for s: Session},
+        }
+    }
+
+    // Symbolic initial state for unbounded `spock prove` (capabilities & job requirements
+    // are added dynamically via `add_tag` and `require_cap` before dispatch).
+    action init_unbounded() -> State {
+        State {
+            online: {n -> true for n: Node},
+            caps: {n -> ({}) for n: Node},
+            hub_inflight: {n -> 0 for n: Node},
+            agent_running: {n -> 0 for n: Node},
+            reported_jobs: {n -> 0 for n: Node},
+            req_cap: {s -> None for s: Session},
+            status: {s -> Queued for s: Session},
+            dispatch_caps: {s -> ({}) for s: Session},
+        }
+    }
+
+    // Client specifies a host-only capability requirement (e.g. `--require ios-signing`) before dispatch.
+    action require_cap(self, s: Session, c: Cap) -> State {
+        require self.status[s] == Queued;
+        require self.req_cap[s] == None;
+        Self {
+            ..self,
+            req_cap: self.req_cap.update(s, Some(c)),
+        }
+    }
+
+    // Agent reconnects to /mesh/agent.
+    action node_connect(self, n: Node) -> State {
+        require !self.online[n];
+        Self {
+            ..self,
+            online: self.online.update(n, true),
+            agent_running: self.agent_running.update(n, 0),
+            reported_jobs: self.reported_jobs.update(n, 0),
+        }
+    }
+
+    // Agent drops control WS: any pending/running sessions on `n` fail/close and release slots.
+    action node_disconnect(self, n: Node) -> State {
+        require self.online[n];
+        Self {
+            ..self,
+            online: self.online.update(n, false),
+            hub_inflight: self.hub_inflight.update(n, 0),
+            agent_running: self.agent_running.update(n, 0),
+            reported_jobs: self.reported_jobs.update(n, 0),
+            status:
+                {
+                    s -> if occupies_node(self.status[s], n) {
+                        TimedOut
+                    } else {
+                        self.status[s]
+                    } for s: Session
+                },
+        }
+    }
+
+    // `cloudbuild tags add <cap>` live update over control WS.
+    action add_tag(self, n: Node, c: Cap) -> State {
+        require self.online[n];
+        require !(c in self.caps[n]);
+        Self {
+            ..self,
+            caps: self.caps.update(n, self.caps[n] | {c}),
+        }
+    }
+
+    // `cloudbuild tags rm <cap>` live update over control WS.
+    action rm_tag(self, n: Node, c: Cap) -> State {
+        require self.online[n];
+        require c in self.caps[n];
+        Self {
+            ..self,
+            caps: self.caps.update(n, self.caps[n] - {c}),
+        }
+    }
+
+    // Agent 5s heartbeat reports its local active_jobs counter.
+    action heartbeat(self, n: Node) -> State {
+        require self.online[n];
+        require self.reported_jobs[n] != self.agent_running[n];
+        Self {
+            ..self,
+            reported_jobs: self.reported_jobs.update(n, self.agent_running[n]),
+        }
+    }
+
+    // MeshHub routes a queued build session to an eligible online node.
+    action dispatch_to_node(self, s: Session, n: Node) -> State {
+        require self.status[s] == Queued;
+        require self.node_eligible(n, self.req_cap[s]);
+        Self {
+            ..self,
+            status: self.status.update(s, PendingTunnel(n)),
+            hub_inflight: self.hub_inflight.update(n, self.hub_inflight[n] + 1),
+            dispatch_caps: self.dispatch_caps.update(s, self.caps[n]),
+        }
+    }
+
+    // MeshHub bursts a generic Linux build to Cloudflare Containers when no node matches.
+    action dispatch_to_container(self, s: Session) -> State {
+        require self.status[s] == Queued;
+        require !(
+            exists n: Node {
+                self.node_eligible(n, self.req_cap[s])
+            }
+        );
+        require !CHECK_CONTAINER_CAP || self.req_cap[s] == None;
+        Self {
+            ..self,
+            status: self.status.update(s, RunningContainer),
+        }
+    }
+
+    // MeshHub fails fast with HTTP 503 when a capability-constrained job has no eligible node.
+    action reject_session(self, s: Session) -> State {
+        require self.status[s] == Queued;
+        require !(
+            exists n: Node {
+                self.node_eligible(n, self.req_cap[s])
+            }
+        );
+        require self.req_cap[s] != None;
+        Self {
+            ..self,
+            status: self.status.update(s, Rejected),
+        }
+    }
+
+    // Agent dials /mesh/session/:id to attach the one-time tunnel.
+    action agent_accept_tunnel(self, s: Session, n: Node) -> State {
+        require self.status[s] == PendingTunnel(n);
+        require self.online[n];
+        require self.agent_running[n] < self.hub_inflight[n];
+        Self {
+            ..self,
+            status: self.status.update(s, Running(n)),
+            agent_running: self.agent_running.update(n, self.agent_running[n] + 1),
+        }
+    }
+
+    // 15s handshake timeout fires and releases the reserved hub slot.
+    action tunnel_timeout(self, s: Session, n: Node) -> State {
+        require self.status[s] == PendingTunnel(n);
+        require self.hub_inflight[n] > self.agent_running[n];
+        Self {
+            ..self,
+            status: self.status.update(s, TimedOut),
+            hub_inflight: self.hub_inflight.update(n, (self.hub_inflight[n] - 1).to_nat()),
+        }
+    }
+
+    // Build completes on a mesh node and releases both agent and hub slots.
+    action finish_node_session(self, s: Session, n: Node) -> State {
+        require self.status[s] == Running(n);
+        require self.hub_inflight[n] > 0;
+        require self.agent_running[n] > 0;
+        Self {
+            ..self,
+            status: self.status.update(s, Done),
+            hub_inflight: self.hub_inflight.update(n, (self.hub_inflight[n] - 1).to_nat()),
+            agent_running: self.agent_running.update(n, (self.agent_running[n] - 1).to_nat()),
+        }
+    }
+
+    // Build completes on a Cloudflare Container.
+    action finish_container_session(self, s: Session) -> State {
+        require self.status[s] == RunningContainer;
+        Self {
+            ..self,
+            status: self.status.update(s, Done),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any n: Node { self.node_connect(n), self.node_disconnect(n), self.heartbeat(n), },
+            any n: Node,
+            c: Cap { self.add_tag(n, c), self.rm_tag(n, c), },
+            any s: Session,
+            n: Node {
+                self.dispatch_to_node(s, n),
+                self.agent_accept_tunnel(s, n),
+                self.tunnel_timeout(s, n),
+                self.finish_node_session(s, n),
+            },
+            any s: Session {
+                self.dispatch_to_container(s),
+                self.reject_session(s),
+                self.finish_container_session(s),
+            },
+        }
+    }
+
+    action next_unbounded(self) -> State {
+        any {
+            self.next(),
+            any s: Session,
+            c: Cap {
+                self.require_cap(s, c)
+            },
+        }
+    }
+
+    // Progress-only step for liveness (network churn stops so queued sessions can finish).
+    action next_progress(self) -> State {
+        any {
+            any s: Session,
+            n: Node {
+                self.dispatch_to_node(s, n),
+                self.agent_accept_tunnel(s, n),
+                self.tunnel_timeout(s, n),
+                self.finish_node_session(s, n),
+            },
+            any s: Session {
+                self.dispatch_to_container(s),
+                self.reject_session(s),
+                self.finish_container_session(s),
+            },
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // No job ever runs on a container if it required a host-only capability,
+    // and every node-dispatched job matched its required capability at dispatch.
+    fn capability_safety(self) -> Bool {
+        all s: Session {
+            match self.status[s] {
+                RunningContainer => self.req_cap[s] == None,
+                PendingTunnel(_) => match self.req_cap[s] {
+                    None => true,
+                    Some(c) => c in self.dispatch_caps[s],
+                },
+                Running(_) => match self.req_cap[s] {
+                    None => true,
+                    Some(c) => c in self.dispatch_caps[s],
+                },
+                _ => true,
+            }
+        }
+    }
+
+    // No node is ever oversubscribed beyond MAX_CONCURRENCY.
+    fn capacity_bound(self) -> Bool {
+        all n: Node {
+            self.hub_inflight[n] <= MAX_CONCURRENCY
+            && self.agent_running[n] <= self.hub_inflight[n]
+            && self.actual_inflight(n) <= MAX_CONCURRENCY
+        }
+    }
+
+    // Hub and agent counters match the exact number of live sessions (no slot leaks).
+    fn no_slot_leak(self) -> Bool {
+        all n: Node {
+            self.hub_inflight[n] == self.actual_inflight(n)
+            && self.agent_running[n] == self.actual_running(n)
+        }
+    }
+
+    // Offline nodes hold zero pending or running sessions.
+    fn no_orphan_session(self) -> Bool {
+        all n: Node {
+            !self.online[n]
+            ==> (
+                self.hub_inflight[n] == 0 && self.agent_running[n] == 0
+                && all s: Session {
+                    !occupies_node(self.status[s], n)
+                }
+            )
+        }
+    }
+
+    // Total-domain invariant for unbounded inductive proofs (every map covers every Node / Session).
+    fn maps_total(self) -> Bool {
+        (
+            all n: Node {
+                n in self.online.keys()
+                && n in self.caps.keys()
+                && n in self.hub_inflight.keys()
+                && n in self.agent_running.keys()
+                && n in self.reported_jobs.keys()
+            }
+        )
+        && (
+            all s: Session {
+                s in self.req_cap.keys()
+                && s in self.status.keys()
+                && s in self.dispatch_caps.keys()
+            }
+        )
+    }
+
+    // Inductive hub & agent capacity bound (pure universally quantified for `spock prove`).
+    fn hub_capacity_bound(self) -> Bool {
+        all n: Node {
+            self.hub_inflight[n] <= MAX_CONCURRENCY && self.agent_running[n] <= self.hub_inflight[n]
+        }
+    }
+
+    // Single-use sessions: once Done, Rejected, or TimedOut, status never changes again.
+    fn terminal_stays_terminal(self, next: State) -> Bool {
+        all s: Session {
+            is_terminal(self.status[s]) ==> next.status[s] == self.status[s]
+        }
+    }
+
+    fn all_settled(self) -> Bool {
+        all s: Session {
+            is_terminal(self.status[s])
+        }
+    }
+
+    fn all_sessions_settle() -> Temporal {
+        eventually(fn(s: State) { s.all_settled() })
+    }
+}
+
+// 1. Exhaustive safety check with live disconnects, tag churn, heartbeats, and container burst.
+model mesh_safe {
+    type Node = {mac_01, linux_gpu_01};
+    type Cap = {ios_signing, cuda};
+    type Session = {s1, s2};
+    const MAX_CONCURRENCY = 1;
+    const CHECK_HUB_INFLIGHT = true;
+    const CHECK_CONTAINER_CAP = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::capability_safety,
+        State::capacity_bound,
+        State::no_slot_leak,
+        State::no_orphan_session,
+    ];
+    step_properties = [State::terminal_stays_terminal];
+    symmetry = [
+        Node,
+        Cap,
+        Session,
+    ];
+    deadlock = false;
+}
+
+// 2. Liveness check: every queued session eventually settles (Done, Rejected, or TimedOut).
+model mesh_liveness {
+    type Node = {mac_01, linux_gpu_01};
+    type Cap = {ios_signing};
+    type Session = {s1, s2};
+    const MAX_CONCURRENCY = 1;
+    const CHECK_HUB_INFLIGHT = true;
+    const CHECK_CONTAINER_CAP = true;
+    init = State::init;
+    next = State::next_progress;
+    invariants = [
+        State::capability_safety,
+        State::capacity_bound,
+        State::no_slot_leak,
+    ];
+    properties = [State::all_sessions_settle];
+    fairness = [weakly_fair(fn(s: State) { s.next_progress() })];
+    terminal = State::all_settled;
+}
+
+// 3. Bug model: proves that relying on stale 5s heartbeat active_jobs oversubscribes nodes!
+model bug_heartbeat_lag_oversubscribes {
+    ..mesh_safe;
+    const CHECK_HUB_INFLIGHT = false;
+    expect = invariant(State::capacity_bound);
+}
+
+// 4. Bug model: proves that skipping capability checks on container burst leaks ios-signing/cuda!
+model bug_container_cap_leak {
+    ..mesh_safe;
+    const CHECK_CONTAINER_CAP = false;
+    expect = invariant(State::capability_safety);
+}
+
+// 5. Inductive proof for ANY `MAX_CONCURRENCY` (unbounded Nat: 0..∞):
+// proves capability_safety, hub_capacity_bound, no_orphan_session, and single-use sessions!
+model mesh_unbounded_concurrency {
+    type Node = {mac_01, linux_gpu_01};
+    type Cap = {ios_signing, cuda};
+    type Session = {s1, s2};
+    const CHECK_HUB_INFLIGHT = true;
+    const CHECK_CONTAINER_CAP = true;
+    init = State::init_unbounded;
+    next = State::next_unbounded;
+    inductive = [
+        State::maps_total,
+        State::capability_safety,
+        State::hub_capacity_bound,
+        State::no_orphan_session,
+    ];
+    invariants = [
+        State::capability_safety,
+        State::hub_capacity_bound,
+        State::no_orphan_session,
+    ];
+    step_properties = [State::terminal_stays_terminal];
+    deadlock = false;
+}

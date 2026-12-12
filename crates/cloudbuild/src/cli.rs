@@ -9,14 +9,15 @@ use cloudbuild_protocol::{
 };
 
 use crate::agent::{
-    AgentOptions, AgentServiceInstallOptions, agent_service_status, default_agent_state_dir,
-    detect_hostname, install_agent_service, run_agent_forever, uninstall_agent_service,
+    AgentOptions, AgentServiceInstallOptions, agent_service_status, auto_tags_for_this_host,
+    default_agent_state_dir, detect_hostname, install_agent_service, run_agent_forever,
+    uninstall_agent_service,
 };
 use crate::client::{
     RemoteExecRequest, RpcClient, fetch_mesh_nodes, run_remote_cargo_with_constraints,
     run_remote_exec,
 };
-use crate::config::{Config, HostConfig, load_project_cloud_config};
+use crate::config::{AgentConfig, Config, HostConfig, load_project_cloud_config};
 use crate::server::{ServeOptions, serve_forever};
 use crate::shim::{
     RouteDecision, ShimmedTool, classify_cargo_args, classify_tool_args, default_shim_dir,
@@ -150,7 +151,42 @@ enum Commands {
         json: bool,
     },
 
-    /// Connect this machine outbound to a CloudBuild Mesh Hub or manage its OS background service.
+    /// Install & start this machine as a persistent CloudBuild Mesh node (`launchd` / `systemd`).
+    Install {
+        /// Node id advertised to the mesh hub (defaults to sanitized hostname).
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Declared capability tags (repeatable or comma-separated, e.g. `--tag ios-signing,xcode`).
+        #[arg(long = "tag", value_delimiter = ',')]
+        tags: Vec<String>,
+
+        /// Directory for CAS blobs and remote workspaces on this machine.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+
+        /// Optional Docker image to isolate builds inside.
+        #[arg(long)]
+        docker: Option<String>,
+
+        /// Maximum concurrent build jobs accepted by this machine.
+        #[arg(long, default_value_t = 4)]
+        max_concurrency: u32,
+    },
+
+    /// Stop and remove the installed CloudBuild Mesh background service on this machine.
+    Uninstall,
+
+    /// Show this machine's CloudBuild Mesh daemon status, node name, and capability tags.
+    Status,
+
+    /// Manage capability tags advertised by this machine (e.g. `cloudbuild tags add ios-signing xcode`).
+    Tags {
+        #[command(subcommand)]
+        action: TagsAction,
+    },
+
+    /// Run or manage the mesh agent directly (`cloudbuild agent run` for foreground mode).
     Agent {
         #[command(subcommand)]
         action: AgentAction,
@@ -209,6 +245,22 @@ enum HostAction {
     Rm { name: String },
     /// Set the default remote host.
     Default { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum TagsAction {
+    /// Add one or more capability tags (e.g. `cloudbuild tags add ios-signing xcode cuda`).
+    Add {
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
+    /// Remove one or more capability tags.
+    Rm {
+        #[arg(required = true)]
+        tags: Vec<String>,
+    },
+    /// List declared and auto-detected capability tags on this machine.
+    Ls,
 }
 
 #[derive(Debug, Subcommand)]
@@ -431,6 +483,30 @@ async fn run() -> Result<i32> {
             }
             Ok(0)
         }
+        Commands::Install {
+            name,
+            tags,
+            state_dir,
+            docker,
+            max_concurrency,
+        } => {
+            handle_agent_action(
+                cli.host.as_deref(),
+                AgentAction::Install {
+                    name,
+                    tags,
+                    state_dir,
+                    docker,
+                    max_concurrency,
+                },
+            )
+            .await
+        }
+        Commands::Uninstall => {
+            handle_agent_action(cli.host.as_deref(), AgentAction::Uninstall).await
+        }
+        Commands::Status => handle_agent_action(cli.host.as_deref(), AgentAction::Status).await,
+        Commands::Tags { action } => handle_tags_action(action),
         Commands::Agent { action } => handle_agent_action(cli.host.as_deref(), action).await,
         Commands::Shim { action } => handle_shim_action(action),
         Commands::Exec {
@@ -503,25 +579,35 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
         } => {
             let cwd = std::env::current_dir()?;
             let cfg = Config::load()?;
+            let saved = cfg.agent.clone().unwrap_or_default();
             let proj = load_project_cloud_config(&cwd);
-            let (_host_name, host) = cfg.resolve_host(host_flag, proj.as_ref())?;
+            let effective_host = host_flag
+                .map(ToOwned::to_owned)
+                .or_else(|| saved.host.as_ref().map(|h| h.as_str().to_owned()));
+            let (_host_name, host) = cfg.resolve_host(effective_host.as_deref(), proj.as_ref())?;
             let node_id = match name {
                 Some(n) => NodeId::parse(n)?,
-                None => NodeId::from_hostname(&detect_hostname()),
+                None => saved
+                    .name
+                    .unwrap_or_else(|| NodeId::from_hostname(&detect_hostname())),
             };
             let parsed_tags = tags
                 .iter()
                 .filter(|s| !s.trim().is_empty())
                 .map(CapabilityTag::parse)
                 .collect::<Result<Vec<_>, _>>()?;
-            let state_dir = state_dir.unwrap_or_else(default_agent_state_dir);
+            let state_dir = state_dir
+                .or(saved.state_dir)
+                .unwrap_or_else(default_agent_state_dir);
+            let docker_image = docker.or(saved.docker);
+            let max_conc = saved.max_concurrency.unwrap_or(max_concurrency);
             run_agent_forever(AgentOptions {
                 host,
                 node_id,
                 tags: parsed_tags,
                 state_dir,
-                docker_image: docker,
-                max_concurrency,
+                docker_image,
+                max_concurrency: max_conc,
             })
             .await?;
             Ok(0)
@@ -533,28 +619,51 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             docker,
             max_concurrency,
         } => {
+            let mut cfg = Config::load()?;
+            let mut agent_cfg = cfg.agent.clone().unwrap_or_default();
             let node_id = match name {
                 Some(n) => NodeId::parse(n)?,
-                None => NodeId::from_hostname(&detect_hostname()),
+                None => agent_cfg
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| NodeId::from_hostname(&detect_hostname())),
             };
-            let parsed_tags = tags
-                .iter()
-                .filter(|s| !s.trim().is_empty())
-                .map(CapabilityTag::parse)
-                .collect::<Result<Vec<_>, _>>()?;
-            let state_dir = state_dir.unwrap_or_else(default_agent_state_dir);
+            agent_cfg.name = Some(node_id.clone());
+            if let Some(h) = host_flag {
+                agent_cfg.host = Some(HostName::parse(h)?);
+            }
+            for raw in &tags {
+                if !raw.trim().is_empty() {
+                    agent_cfg.tags.insert(CapabilityTag::parse(raw)?);
+                }
+            }
+            let resolved_state_dir = state_dir
+                .or_else(|| agent_cfg.state_dir.clone())
+                .unwrap_or_else(default_agent_state_dir);
+            agent_cfg.state_dir = Some(resolved_state_dir.clone());
+            if docker.is_some() {
+                agent_cfg.docker = docker.clone();
+            }
+            agent_cfg.max_concurrency = Some(max_concurrency.max(1));
+            cfg.agent = Some(agent_cfg.clone());
+            cfg.save()?;
+
             let path = install_agent_service(&AgentServiceInstallOptions {
-                host_name: host_flag.map(ToOwned::to_owned),
+                host_name: host_flag
+                    .map(ToOwned::to_owned)
+                    .or_else(|| agent_cfg.host.as_ref().map(|h| h.as_str().to_owned())),
                 node_id: node_id.clone(),
-                tags: parsed_tags,
-                state_dir,
-                docker_image: docker,
-                max_concurrency,
+                tags: agent_cfg.tags.iter().cloned().collect(),
+                state_dir: resolved_state_dir,
+                docker_image: agent_cfg.docker.clone(),
+                max_concurrency: max_concurrency.max(1),
             })?;
+            let all_tags: Vec<&str> = agent_cfg.tags.iter().map(|t| t.as_str()).collect();
             println!(
-                "installed and started cloudbuild agent `{}` ({})",
+                "installed and started cloudbuild agent `{}` ({})\ndeclared tags: [{}]",
                 node_id,
-                path.display()
+                path.display(),
+                all_tags.join(", ")
             );
             Ok(0)
         }
@@ -563,10 +672,91 @@ async fn handle_agent_action(host_flag: Option<&str>, action: AgentAction) -> Re
             Ok(0)
         }
         AgentAction::Status => {
-            println!("{}", agent_service_status()?);
+            let cfg = Config::load()?;
+            let agent_cfg = cfg.agent.unwrap_or_default();
+            let node = agent_cfg
+                .name
+                .map(|n| n.as_str().to_string())
+                .unwrap_or_else(|| {
+                    NodeId::from_hostname(&detect_hostname())
+                        .as_str()
+                        .to_string()
+                });
+            let declared: Vec<&str> = agent_cfg.tags.iter().map(|t| t.as_str()).collect();
+            let auto = auto_tags_for_this_host();
+            let auto_list: Vec<&str> = auto.iter().map(|t| t.as_str()).collect();
+            println!("node: {node}");
+            println!("declared tags: [{}]", declared.join(", "));
+            println!("auto tags:     [{}]", auto_list.join(", "));
+            println!("service:       {}", agent_service_status()?);
             Ok(0)
         }
     }
+}
+
+fn handle_tags_action(action: TagsAction) -> Result<i32> {
+    let mut cfg = Config::load()?;
+    let agent_cfg = cfg.agent.get_or_insert_with(AgentConfig::default);
+
+    match action {
+        TagsAction::Add { tags } => {
+            let mut added = Vec::new();
+            for raw in tags {
+                for part in raw.split(',') {
+                    if part.trim().is_empty() {
+                        continue;
+                    }
+                    let tag = CapabilityTag::parse(part)?;
+                    agent_cfg.tags.insert(tag.clone());
+                    added.push(tag.as_str().to_string());
+                }
+            }
+            let all: Vec<String> = agent_cfg
+                .tags
+                .iter()
+                .map(|t| t.as_str().to_string())
+                .collect();
+            cfg.save()?;
+            println!(
+                "added tags [{}] -> declared tags: [{}] (running agent picks this up automatically within 5s)",
+                added.join(", "),
+                all.join(", ")
+            );
+        }
+        TagsAction::Rm { tags } => {
+            let mut removed = Vec::new();
+            for raw in tags {
+                for part in raw.split(',') {
+                    if part.trim().is_empty() {
+                        continue;
+                    }
+                    let tag = CapabilityTag::parse(part)?;
+                    if agent_cfg.tags.remove(&tag) {
+                        removed.push(tag.as_str().to_string());
+                    }
+                }
+            }
+            let all: Vec<String> = agent_cfg
+                .tags
+                .iter()
+                .map(|t| t.as_str().to_string())
+                .collect();
+            cfg.save()?;
+            println!(
+                "removed tags [{}] -> declared tags: [{}]",
+                removed.join(", "),
+                all.join(", ")
+            );
+        }
+        TagsAction::Ls => {
+            let declared: Vec<&str> = agent_cfg.tags.iter().map(|t| t.as_str()).collect();
+            let auto = auto_tags_for_this_host();
+            let auto_list: Vec<&str> = auto.iter().map(|t| t.as_str()).collect();
+            println!("declared: [{}]", declared.join(", "));
+            println!("auto:     [{}]", auto_list.join(", "));
+        }
+    }
+    Ok(0)
 }
 
 async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {

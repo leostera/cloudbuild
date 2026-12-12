@@ -28,6 +28,7 @@ interface ConnectedAgent {
   lastSeenAt: string;
   lastHeartbeatMs: number;
   lastKeystoneSyncMs: number;
+  inFlightSessions: number;
   totalJobs: number;
 }
 
@@ -39,6 +40,7 @@ interface PendingSession {
   earlyFrames: Array<string | ArrayBuffer>;
   timer: ReturnType<typeof setTimeout>;
   closed: boolean;
+  releaseSlot: () => void;
 }
 
 type AgentWireMessage =
@@ -115,11 +117,17 @@ export class MeshHub extends DurableObject<WorkerEnv> {
     const out: LiveNodeView[] = [];
     for (const agent of this.agents.values()) {
       const online = nowMs - agent.lastHeartbeatMs <= HEARTBEAT_STALE_MS;
+      // Use max(heartbeat active_jobs, hub inFlightSessions) — proved by spec/mesh_router.spock
+      // to prevent oversubscribing a node between 5s heartbeats.
+      const effectiveActiveJobs = Math.max(agent.telemetry.active_jobs, agent.inFlightSessions);
       out.push({
         node_id: agent.nodeId,
         online,
         capabilities: agent.capabilities,
-        telemetry: agent.telemetry,
+        telemetry: {
+          ...agent.telemetry,
+          active_jobs: effectiveActiveJobs,
+        },
         connected_at: agent.connectedAt,
         last_seen_at: agent.lastSeenAt,
         last_heartbeat_ms: agent.lastHeartbeatMs,
@@ -155,7 +163,10 @@ export class MeshHub extends DurableObject<WorkerEnv> {
         node_id: agent.nodeId,
         online,
         capabilities: agent.capabilities,
-        telemetry: agent.telemetry,
+        telemetry: {
+          ...agent.telemetry,
+          active_jobs: Math.max(agent.telemetry.active_jobs, agent.inFlightSessions),
+        },
         connected_at: online ? agent.connectedAt : null,
         last_seen_at: agent.lastSeenAt,
         total_jobs: Math.max(agent.totalJobs, prev?.total_jobs ?? 0),
@@ -220,6 +231,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
           lastSeenAt: nowIso,
           lastHeartbeatMs: nowMs,
           lastKeystoneSyncMs: nowMs,
+          inFlightSessions: prev && prev.ws === serverSide ? prev.inFlightSessions : 0,
           totalJobs: prev?.totalJobs ?? 0,
         };
         this.agents.set(cap.node_id, entry);
@@ -282,6 +294,16 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       const agent = this.agents.get(registeredNodeId);
       if (!agent || agent.ws !== serverSide) return;
       this.agents.delete(registeredNodeId);
+      // Cancel any pending tunnels waiting for this offline agent (no_orphan_session invariant).
+      for (const [sid, pending] of this.pendingSessions.entries()) {
+        if (pending.nodeId === registeredNodeId) {
+          clearTimeout(pending.timer);
+          this.pendingSessions.delete(sid);
+          pending.closed = true;
+          pending.releaseSlot();
+          safeClose(pending.clientWs, 1011, `mesh node ${registeredNodeId} disconnected`);
+        }
+      }
       const nowIso = new Date().toISOString();
       this.ctx.waitUntil(
         recordMeshNode(this.env.KEYSTONE, {
@@ -316,7 +338,10 @@ export class MeshHub extends DurableObject<WorkerEnv> {
     const decision = routeBuild(parsed.constraints, workspaceId, this.liveNodes());
 
     if (decision.kind === "reject") {
-      return new Response(decision.reason, { status: decision.status });
+      return new Response(decision.reason, {
+        status: decision.status,
+        headers: { "X-Cloudbuild-Error": decision.reason.slice(0, 512) },
+      });
     }
 
     if (decision.kind === "container") {
@@ -326,8 +351,18 @@ export class MeshHub extends DurableObject<WorkerEnv> {
 
     const agent = this.agents.get(decision.node_id);
     if (!agent) {
-      return new Response(`selected mesh node "${decision.node_id}" disconnected`, { status: 503 });
+      const msg = `selected mesh node "${decision.node_id}" disconnected`;
+      return new Response(msg, { status: 503, headers: { "X-Cloudbuild-Error": msg } });
     }
+
+    // Reserve a hub-side concurrency slot immediately (released idempotently on timeout/close).
+    agent.inFlightSessions += 1;
+    let slotReleased = false;
+    const releaseSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      agent.inFlightSessions = Math.max(0, agent.inFlightSessions - 1);
+    };
 
     const sessionId = crypto.randomUUID();
     const pair = new WebSocketPair();
@@ -342,11 +377,13 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       clientWs: hubClientWs,
       earlyFrames: [],
       closed: false,
+      releaseSlot,
       timer: setTimeout(() => {
         const entry = this.pendingSessions.get(sessionId);
         if (!entry) return;
         this.pendingSessions.delete(sessionId);
         entry.closed = true;
+        entry.releaseSlot();
         safeClose(entry.clientWs, 1011, `mesh node ${agent.nodeId} timed out opening session`);
       }, SESSION_HANDSHAKE_TIMEOUT_MS),
     };
@@ -364,6 +401,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       clearTimeout(entry.timer);
       this.pendingSessions.delete(sessionId);
       entry.closed = true;
+      entry.releaseSlot();
     };
 
     hubClientWs.addEventListener("message", onEarlyMessage);
@@ -383,8 +421,10 @@ export class MeshHub extends DurableObject<WorkerEnv> {
     } catch {
       clearTimeout(pending.timer);
       this.pendingSessions.delete(sessionId);
+      releaseSlot();
       safeClose(hubClientWs, 1011, "failed to signal mesh agent");
-      return new Response(`mesh node "${agent.nodeId}" control channel broken`, { status: 503 });
+      const msg = `mesh node "${agent.nodeId}" control channel broken`;
+      return new Response(msg, { status: 503, headers: { "X-Cloudbuild-Error": msg } });
     }
 
     agent.totalJobs += 1;
@@ -447,6 +487,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       try {
         hubAgentWs.send(frame);
       } catch {
+        pending.releaseSlot();
         safeClose(hubClientWs, 1011, "agent session closed during flush");
         safeClose(hubAgentWs, 1011, "flush error");
         return new Response(null, { status: 101, webSocket: agentRespWs });
@@ -459,6 +500,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       try {
         hubAgentWs.send(ev.data as string | ArrayBuffer);
       } catch {
+        pending.releaseSlot();
         safeClose(hubClientWs, 1011, "agent tunnel broken");
       }
     });
@@ -466,18 +508,27 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       try {
         hubClientWs.send(ev.data as string | ArrayBuffer);
       } catch {
+        pending.releaseSlot();
         safeClose(hubAgentWs, 1011, "client tunnel broken");
       }
     });
 
     hubClientWs.addEventListener("close", (ev) => {
+      pending.releaseSlot();
       safeClose(hubAgentWs, ev.code === 1005 ? 1000 : ev.code, ev.reason);
     });
     hubAgentWs.addEventListener("close", (ev) => {
+      pending.releaseSlot();
       safeClose(hubClientWs, ev.code === 1005 ? 1000 : ev.code, ev.reason);
     });
-    hubClientWs.addEventListener("error", () => safeClose(hubAgentWs, 1011, "client error"));
-    hubAgentWs.addEventListener("error", () => safeClose(hubClientWs, 1011, "agent error"));
+    hubClientWs.addEventListener("error", () => {
+      pending.releaseSlot();
+      safeClose(hubAgentWs, 1011, "client error");
+    });
+    hubAgentWs.addEventListener("error", () => {
+      pending.releaseSlot();
+      safeClose(hubClientWs, 1011, "agent error");
+    });
 
     return new Response(null, { status: 101, webSocket: agentRespWs });
   }
