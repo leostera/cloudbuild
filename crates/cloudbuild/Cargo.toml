@@ -1,5 +1,5 @@
 [package]
-name = "cargo-cloud"
+name = "cloudbuild"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,16 +7,20 @@ repository.workspace = true
 description.workspace = true
 
 [[bin]]
-name = "cargo-cloud"
+name = "cloudbuild"
 path = "src/main.rs"
+
+[[bin]]
+name = "cargo-cloud"
+path = "src/bin/cargo-cloud.rs"
 
 [dependencies]
 anyhow = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
-cargo-cloud-protocol = { path = "../cargo-cloud-protocol" }
-cargo-cloud-sync = { path = "../cargo-cloud-sync" }
 clap = { workspace = true }
+cloudbuild-protocol = { path = "../cloudbuild-protocol" }
+cloudbuild-sync = { path = "../cloudbuild-sync" }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

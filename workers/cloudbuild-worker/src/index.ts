@@ -19,7 +19,7 @@ export default {
     if (url.pathname === "/health" && request.method === "GET") {
       return Response.json({
         ok: true,
-        service: "cargo-cloud-worker",
+        service: "cloudbuild-worker",
         protocol_version: 1,
       });
     }
@@ -44,7 +44,7 @@ export default {
       }
     }
 
-    const workspaceId = parseWorkspaceId(request.headers.get("X-Cargo-Cloud-Workspace")) ?? "default";
+    const workspaceId = parseWorkspaceId(request.headers.get("X-Cloudbuild-Workspace")) ?? "default";
     const stub = env.BUILD_BOX.getByName(workspaceId);
     return stub.fetch(request);
   },

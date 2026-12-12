@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use cargo_cloud_protocol::HostName;
+use cloudbuild_protocol::HostName;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,7 +59,7 @@ impl HostConfig {
     }
 
     pub fn resolved_token(&self) -> Option<String> {
-        if let Ok(env_tok) = std::env::var("CARGO_CLOUD_TOKEN")
+        if let Ok(env_tok) = std::env::var("CLOUDBUILD_TOKEN")
             && !env_tok.is_empty()
         {
             return Some(env_tok);
@@ -83,7 +83,7 @@ pub struct ProjectCloudConfig {
 }
 
 pub fn config_path() -> Result<PathBuf> {
-    if let Ok(override_path) = std::env::var("CARGO_CLOUD_CONFIG")
+    if let Ok(override_path) = std::env::var("CLOUDBUILD_CONFIG")
         && !override_path.is_empty()
     {
         return Ok(PathBuf::from(override_path));
@@ -93,7 +93,7 @@ pub fn config_path() -> Result<PathBuf> {
         .context("HOME / USERPROFILE environment variable is not set")?;
     Ok(PathBuf::from(home)
         .join(".config")
-        .join("cargo-cloud")
+        .join("cloudbuild")
         .join("config.toml"))
 }
 
@@ -136,7 +136,7 @@ impl Config {
         explicit: Option<&str>,
         project_cfg: Option<&ProjectCloudConfig>,
     ) -> Result<(HostName, HostConfig)> {
-        let env_host = std::env::var("CARGO_CLOUD_HOST")
+        let env_host = std::env::var("CLOUDBUILD_HOST")
             .ok()
             .filter(|s| !s.is_empty());
 
@@ -152,7 +152,7 @@ impl Config {
             self.hosts.keys().next().cloned().expect("checked len == 1")
         } else {
             bail!(
-                "no remote host selected; add one with `cargo cloud host add <name> <url> --default`"
+                "no remote host selected; add one with `cloudbuild host add <name> <url> --default`"
             );
         };
 
@@ -160,7 +160,7 @@ impl Config {
             .hosts
             .get(&chosen_name)
             .cloned()
-            .with_context(|| format!("unknown cargo-cloud host `{chosen_name}`"))?;
+            .with_context(|| format!("unknown cloudbuild host `{chosen_name}`"))?;
 
         if let Some(proj) = project_cfg {
             if let Some(img) = &proj.image {

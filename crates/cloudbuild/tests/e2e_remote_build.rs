@@ -6,10 +6,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use cargo_cloud::client::{RemoteExecRequest, RpcClient, run_remote_cargo, run_remote_exec};
-use cargo_cloud::config::HostConfig;
-use cargo_cloud::server::{ServeOptions, start_server};
-use cargo_cloud_protocol::{DigestFunction, RelPath, RunnerKind};
+use cloudbuild::client::{RemoteExecRequest, RpcClient, run_remote_cargo, run_remote_exec};
+use cloudbuild::config::HostConfig;
+use cloudbuild::server::{ServeOptions, start_server};
+use cloudbuild_protocol::{DigestFunction, RelPath, RunnerKind};
 
 fn make_host(addr: SocketAddr, token: Option<&str>) -> HostConfig {
     HostConfig {

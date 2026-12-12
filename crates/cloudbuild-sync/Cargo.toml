@@ -1,15 +1,15 @@
 [package]
-name = "cargo-cloud-sync"
+name = "cloudbuild-sync"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Content-addressed BLAKE3 workspace scanning, CAS storage, and delta sync for cargo-cloud"
+description = "Content-addressed BLAKE3 workspace scanning, CAS storage, and delta sync for cloudbuild"
 
 [dependencies]
 anyhow = { workspace = true }
 blake3 = { workspace = true }
-cargo-cloud-protocol = { path = "../cargo-cloud-protocol" }
+cloudbuild-protocol = { path = "../cloudbuild-protocol" }
 ignore = { workspace = true }
 thiserror = { workspace = true }
 

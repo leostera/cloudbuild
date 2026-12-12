@@ -4,14 +4,14 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use cargo_cloud_protocol::{
+use cloudbuild_protocol::{
     ArtifactGetParams, ArtifactGetResult, BinaryFrame, BlobPutParams, BlobPutResult, ColorMode,
     ContentHash, DEFAULT_CHUNK_SIZE, ExecCancelParams, ExecOutputParams, ExecRunParams,
     ExecRunResult, FrameKind, HostInfoResult, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
     JsonRpcResponse, OutputStream, RelPath, RequestId, WorkspaceApplyParams, WorkspaceApplyResult,
     WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceId, methods,
 };
-use cargo_cloud_sync::{find_workspace_root, scan_workspace};
+use cloudbuild_sync::{find_workspace_root, scan_workspace};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -70,20 +70,20 @@ impl RpcClient {
         }
         if let Some(ws_id) = workspace_id {
             let val = HeaderValue::from_str(ws_id.as_str())?;
-            req.headers_mut().insert("X-Cargo-Cloud-Workspace", val);
+            req.headers_mut().insert("X-Cloudbuild-Workspace", val);
         }
         if let Some(image) = &host.image {
             let val = HeaderValue::from_str(image)?;
-            req.headers_mut().insert("X-Cargo-Cloud-Image", val);
+            req.headers_mut().insert("X-Cloudbuild-Image", val);
         }
         if let Some(instance) = &host.instance {
             let val = HeaderValue::from_str(instance)?;
-            req.headers_mut().insert("X-Cargo-Cloud-Instance", val);
+            req.headers_mut().insert("X-Cloudbuild-Instance", val);
         }
 
         let (ws, _) = connect_async(req)
             .await
-            .with_context(|| format!("connecting to cargo-cloud host at {ws_url}"))?;
+            .with_context(|| format!("connecting to cloudbuild host at {ws_url}"))?;
 
         Ok(Self {
             ws,

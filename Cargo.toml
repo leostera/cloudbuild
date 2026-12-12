@@ -1,8 +1,8 @@
 [workspace]
 members = [
-    "crates/cargo-cloud-protocol",
-    "crates/cargo-cloud-sync",
-    "crates/cargo-cloud",
+    "crates/cloudbuild-protocol",
+    "crates/cloudbuild-sync",
+    "crates/cloudbuild",
 ]
 resolver = "3"
 
@@ -10,8 +10,8 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/leostera/cargo-cloud"
-description = "Run Cargo builds remotely on your own servers or Cloudflare Containers"
+repository = "https://github.com/leostera/cloudbuild"
+description = "Streaming remote build engine for your own servers and Cloudflare Containers (with cargo-cloud integration)"
 
 [workspace.dependencies]
 anyhow = "1"

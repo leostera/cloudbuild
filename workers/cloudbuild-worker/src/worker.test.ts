@@ -17,7 +17,7 @@ describe("worker auth", () => {
   });
 
   test("accepts matching bearer token and rejects wrong or missing token", async () => {
-    const env = { CARGO_CLOUD_TOKEN: "super-secret-token" };
+    const env = { CLOUDBUILD_TOKEN: "super-secret-token" };
 
     const okRes = await authorizeRequest(
       new Request("https://build.example.com/ws", {

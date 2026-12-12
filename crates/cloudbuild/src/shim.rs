@@ -16,10 +16,12 @@ pub enum RouteDecision {
 /// dependency inspection, and cargo-cloud itself stay local so IDEs (`rust-analyzer`)
 /// and scripts keep working seamlessly.
 pub fn classify_cargo_args(args: &[String]) -> RouteDecision {
-    if let Ok(mode) = std::env::var("CARGO_CLOUD")
-        && matches!(mode.as_str(), "0" | "false" | "local" | "off")
-    {
-        return RouteDecision::LocalPassthrough;
+    for var in ["CLOUDBUILD", "CARGO_CLOUD"] {
+        if let Ok(mode) = std::env::var(var)
+            && matches!(mode.as_str(), "0" | "false" | "local" | "off")
+        {
+            return RouteDecision::LocalPassthrough;
+        }
     }
 
     let Some(subcmd) = extract_cargo_subcommand(args) else {
@@ -64,9 +66,9 @@ pub fn extract_cargo_subcommand(args: &[String]) -> Option<&str> {
     None
 }
 
-/// Default directory for the transparent `cargo` PATH shim (`~/.cargo-cloud/shims`).
+/// Default directory for the transparent `cargo` PATH shim (`~/.cloudbuild/shims`).
 pub fn default_shim_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("CARGO_CLOUD_SHIM_DIR")
+    if let Ok(dir) = std::env::var("CLOUDBUILD_SHIM_DIR")
         && !dir.is_empty()
     {
         return Ok(PathBuf::from(dir));
@@ -74,7 +76,7 @@ pub fn default_shim_dir() -> Result<PathBuf> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .context("HOME / USERPROFILE not set")?;
-    Ok(PathBuf::from(home).join(".cargo-cloud").join("shims"))
+    Ok(PathBuf::from(home).join(".cloudbuild").join("shims"))
 }
 
 pub fn shim_binary_name() -> &'static str {

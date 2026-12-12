@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cargo_cloud_protocol::ContentHash;
+use cloudbuild_protocol::ContentHash;
 use thiserror::Error;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);

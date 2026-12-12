@@ -16,7 +16,7 @@ use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json};
 use axum::routing::get;
-use cargo_cloud_protocol::{
+use cloudbuild_protocol::{
     ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BinaryFrame, BlobPutParams, BlobPutResult,
     ColorMode, ContentHash, DEFAULT_CHUNK_SIZE, DigestFunction, ExecCancelParams, ExecOutputParams,
     ExecPhase, ExecRunParams, ExecRunResult, ExecStateParams, FrameKind, HostInfoResult,
@@ -25,7 +25,7 @@ use cargo_cloud_protocol::{
     WorkspaceApplyParams, WorkspaceApplyResult, WorkspaceDiffParams, WorkspaceDiffResult,
     WorkspaceId, error_codes, methods,
 };
-use cargo_cloud_sync::{BlobWriter, CasError, CasStore, apply_manifest, hash_file};
+use cloudbuild_sync::{BlobWriter, CasError, CasStore, apply_manifest, hash_file};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -137,7 +137,7 @@ pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
         .await
         .with_context(|| format!("binding to {}", opts.listen))?;
     let addr = listener.local_addr()?;
-    info!(%addr, "cargo-cloud server listening");
+    info!(%addr, "cloudbuild server listening");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
@@ -158,9 +158,9 @@ pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
 
 pub async fn serve_forever(opts: ServeOptions) -> Result<()> {
     let running = start_server(opts).await?;
-    eprintln!("cargo-cloud server listening on ws://{}/ws", running.addr);
+    eprintln!("cloudbuild server listening on ws://{}/ws", running.addr);
     tokio::signal::ctrl_c().await?;
-    eprintln!("shutting down cargo-cloud server...");
+    eprintln!("shutting down cloudbuild server...");
     running.shutdown().await
 }
 
@@ -924,6 +924,7 @@ fn build_exec_command(
         .args(&params.args)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_TERM_COLOR", color_val)
+        .env("CLOUDBUILD", "local")
         .env("CARGO_CLOUD", "local");
     for (k, v) in &params.env {
         cmd.env(k, v);

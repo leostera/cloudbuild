@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cargo_cloud_protocol::{
+use cloudbuild_protocol::{
     ContentHash, Manifest, ManifestEntry, ManifestEntryKind, RelPath, WorkspaceId,
 };
 use ignore::WalkBuilder;

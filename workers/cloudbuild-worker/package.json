@@ -1,5 +1,5 @@
 {
-  "name": "cargo-cloud-worker",
+  "name": "cloudbuild-worker",
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,5 +1,5 @@
 export interface AuthEnv {
-  CARGO_CLOUD_TOKEN?: string;
+  CLOUDBUILD_TOKEN?: string;
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
 }
@@ -27,7 +27,7 @@ export function constantTimeEqual(a: string, b: string): boolean {
  * Fail-closed request authentication at the Worker edge.
  *
  * Accepts either:
- * 1. `Authorization: Bearer <CARGO_CLOUD_TOKEN>` (when configured), or
+ * 1. `Authorization: Bearer <CLOUDBUILD_TOKEN>` (when configured), or
  * 2. `Cf-Access-Jwt-Assertion` verified against Cloudflare Access JWKS (when configured).
  *
  * If neither auth mechanism is configured, every request is rejected with 503.
@@ -36,25 +36,15 @@ export async function authorizeRequest(
   request: Request,
   env: AuthEnv,
 ): Promise<AuthDecision> {
-  const hasBearerConfig = Boolean(env.CARGO_CLOUD_TOKEN && env.CARGO_CLOUD_TOKEN.length > 0);
+  const hasBearerConfig = Boolean(env.CLOUDBUILD_TOKEN && env.CLOUDBUILD_TOKEN.length > 0);
   const hasAccessConfig = Boolean(env.ACCESS_TEAM_DOMAIN && env.ACCESS_AUD);
 
   if (!hasBearerConfig && !hasAccessConfig) {
     return {
       ok: false,
       status: 503,
-      reason: "authentication is not configured on this cargo-cloud Worker",
+      reason: "authentication is not configured on this cloudbuild Worker",
     };
-  }
-
-  if (hasBearerConfig && env.CARGO_CLOUD_TOKEN) {
-    const header = request.headers.get("Authorization");
-    if (header?.startsWith("Bearer ")) {
-      const provided = header.slice("Bearer ".length);
-      if (constantTimeEqual(provided, env.CARGO_CLOUD_TOKEN)) {
-        return { ok: true, method: "bearer" };
-      }
-    }
   }
 
   if (hasAccessConfig && env.ACCESS_TEAM_DOMAIN && env.ACCESS_AUD) {
@@ -63,6 +53,16 @@ export async function authorizeRequest(
       const valid = await verifyAccessJwt(jwt, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD);
       if (valid) {
         return { ok: true, method: "access" };
+      }
+    }
+  }
+
+  if (hasBearerConfig && env.CLOUDBUILD_TOKEN) {
+    const header = request.headers.get("Authorization");
+    if (header?.startsWith("Bearer ")) {
+      const provided = header.slice("Bearer ".length);
+      if (constantTimeEqual(provided, env.CLOUDBUILD_TOKEN)) {
+        return { ok: true, method: "bearer" };
       }
     }
   }

@@ -3,24 +3,25 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use cargo_cloud::client::{RemoteExecRequest, RpcClient, run_remote_cargo, run_remote_exec};
-use cargo_cloud::config::{Config, HostConfig, load_project_cloud_config};
-use cargo_cloud::server::{ServeOptions, serve_forever};
-use cargo_cloud::shim::{
+use clap::{Parser, Subcommand};
+use cloudbuild_protocol::{HostName, RelPath};
+
+use crate::client::{RemoteExecRequest, RpcClient, run_remote_cargo, run_remote_exec};
+use crate::config::{Config, HostConfig, load_project_cloud_config};
+use crate::server::{ServeOptions, serve_forever};
+use crate::shim::{
     RouteDecision, classify_cargo_args, default_shim_dir, install_shim, run_local_cargo,
     shim_binary_name, uninstall_shim,
 };
-use cargo_cloud_protocol::{HostName, RelPath};
-use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "cargo-cloud",
+    name = "cloudbuild",
     version,
-    about = "Run Cargo builds remotely on your own servers or Cloudflare Containers"
+    about = "Run Cargo and other workspace builds remotely on your own servers or Cloudflare Containers"
 )]
 struct Cli {
-    /// Target host name (overrides default host and CARGO_CLOUD_HOST).
+    /// Target host name (overrides default host and CLOUDBUILD_HOST).
     #[arg(long, global = true)]
     host: Option<String>,
 
@@ -28,7 +29,7 @@ struct Cli {
     #[arg(long, global = true)]
     local: bool,
 
-    /// Fetch produced artifacts from target/ back to the local workspace.
+    /// Fetch produced artifacts from target/ or output dirs back to the local workspace.
     #[arg(long, global = true)]
     fetch: bool,
 
@@ -38,30 +39,30 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start a cargo-cloud WebSocket + JSON-RPC build server.
+    /// Start a cloudbuild WebSocket + JSON-RPC (+ Bazel HTTP cache) build server.
     Serve {
         /// Address to listen on.
-        #[arg(long, default_value = "127.0.0.1:7420", env = "CARGO_CLOUD_LISTEN")]
+        #[arg(long, default_value = "127.0.0.1:7420", env = "CLOUDBUILD_LISTEN")]
         listen: SocketAddr,
 
         /// Directory for CAS blobs and remote workspaces.
-        #[arg(long, env = "CARGO_CLOUD_STATE_DIR")]
+        #[arg(long, env = "CLOUDBUILD_STATE_DIR")]
         state_dir: Option<PathBuf>,
 
-        /// Bearer authentication token required for /ws upgrades.
-        #[arg(long, env = "CARGO_CLOUD_TOKEN")]
+        /// Bearer authentication token required for /ws, /cas, and /ac requests.
+        #[arg(long, env = "CLOUDBUILD_TOKEN")]
         token: Option<String>,
 
-        /// Allow unauthenticated /ws connections (only for loopback or trusted container networks).
-        #[arg(long, env = "CARGO_CLOUD_ALLOW_UNAUTHENTICATED")]
+        /// Allow unauthenticated connections (only for loopback or trusted container networks).
+        #[arg(long, env = "CLOUDBUILD_ALLOW_UNAUTHENTICATED")]
         allow_unauthenticated: bool,
 
         /// Run builds inside the specified Docker image instead of natively on this host.
-        #[arg(long, env = "CARGO_CLOUD_DOCKER_IMAGE")]
+        #[arg(long, env = "CLOUDBUILD_DOCKER_IMAGE")]
         docker: Option<String>,
 
         /// Advertise runner kind as `cloudflare` (set inside Cloudflare Containers).
-        #[arg(long, env = "CARGO_CLOUD_CLOUDFLARE")]
+        #[arg(long, env = "CLOUDBUILD_CLOUDFLARE")]
         cloudflare: bool,
     },
 
@@ -74,13 +75,13 @@ enum Commands {
     /// Check connectivity and inspect remote host capabilities.
     Ping,
 
-    /// Manage the transparent `cargo` PATH shim (~/.cargo-cloud/shims/cargo).
+    /// Manage the transparent `cargo` PATH shim (~/.cloudbuild/shims/cargo).
     Shim {
         #[command(subcommand)]
         action: ShimAction,
     },
 
-    /// Run any tool/build command remotely (e.g. `cargo cloud exec --artifact-dir dist -- bun run build`).
+    /// Run any tool/build command remotely (e.g. `cloudbuild exec --artifact-dir dist -- bun run build`).
     Exec {
         /// Directories preserved on the remote host across syncs (e.g. `node_modules`).
         #[arg(long = "preserve-dir")]
@@ -131,9 +132,9 @@ enum HostAction {
 
 #[derive(Debug, Subcommand)]
 enum ShimAction {
-    /// Install ~/.cargo-cloud/shims/cargo so plain `cargo build/check/test` runs remotely.
+    /// Install ~/.cloudbuild/shims/cargo so plain `cargo build/check/test` runs remotely.
     Install,
-    /// Remove ~/.cargo-cloud/shims/cargo.
+    /// Remove ~/.cloudbuild/shims/cargo.
     Uninstall,
     /// Show whether the cargo shim is installed and active on PATH.
     Status,
@@ -147,8 +148,7 @@ fn is_invoked_as_cargo_shim(arg0: &str) -> bool {
     stem.eq_ignore_ascii_case("cargo")
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+pub async fn entrypoint() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -160,7 +160,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
-            eprintln!("cargo-cloud: {err:#}");
+            eprintln!("cloudbuild: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -169,7 +169,7 @@ async fn main() -> ExitCode {
 async fn run() -> Result<i32> {
     let raw_args: Vec<String> = std::env::args().collect();
 
-    // 1. Transparent PATH shim mode: invoked as `cargo` via ~/.cargo-cloud/shims/cargo.
+    // 1. Transparent PATH shim mode: invoked as `cargo` via ~/.cloudbuild/shims/cargo.
     if let Some(arg0) = raw_args.first()
         && is_invoked_as_cargo_shim(arg0)
     {
@@ -303,7 +303,6 @@ async fn run_shim_mode(args: &[String]) -> Result<i32> {
 
     let cfg = Config::load()?;
     let Ok((_name, host)) = cfg.resolve_host(None, proj.as_ref()) else {
-        // No remote host configured on this machine yet: fall back cleanly to local cargo.
         return run_local_cargo(args);
     };
 
@@ -335,7 +334,6 @@ fn handle_host_action(action: HostAction) -> Result<i32> {
                 image,
                 instance,
             };
-            // Validate URL format at the boundary before persisting.
             host_cfg.ws_url()?;
             cfg.hosts.insert(host_name.clone(), host_cfg);
             if default || cfg.default_host.is_none() {
@@ -422,5 +420,5 @@ fn default_state_dir() -> Result<PathBuf> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .context("HOME / USERPROFILE not set")?;
-    Ok(PathBuf::from(home).join(".cargo-cloud").join("server"))
+    Ok(PathBuf::from(home).join(".cloudbuild").join("server"))
 }

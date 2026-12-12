@@ -1,12 +1,12 @@
-# Agent instructions for cargo-cloud
+# Agent instructions for cloudbuild
 
 ## Layout
 
-- `crates/cargo-cloud-protocol/`: Pure typed JSON-RPC 2.0 + binary WebSocket framing (zero I/O).
-- `crates/cargo-cloud-sync/`: Deterministic workspace scanner, BLAKE3 CAS manifest, diffing, path safety.
-- `crates/cargo-cloud/`: Single binary CLI, PATH shim, WebSocket client, and `serve` daemon.
-- `workers/cargo-cloud-worker/`: Cloudflare Worker + Durable Object + Container router (`workers_dev: false`).
-- `docs/rfds/`: Architecture RFDs (start with `RFD0001-cargo-cloud.md`).
+- `crates/cloudbuild-protocol/`: Pure typed JSON-RPC 2.0 + binary WebSocket framing (zero I/O).
+- `crates/cloudbuild-sync/`: Deterministic workspace scanner, BLAKE3 CAS manifest, diffing, path safety.
+- `crates/cloudbuild/`: Unified `cloudbuild` CLI/server + `cargo-cloud` Cargo subcommand & PATH shim.
+- `workers/cloudbuild-worker/`: Cloudflare Worker + `BuildBox` Durable Object + Container router (`workers_dev: false`).
+- `docs/rfds/`: Architecture RFDs (start with `RFD0001-cloudbuild.md`).
 
 ## Builds and checks
 
@@ -17,4 +17,5 @@
 ## Cloudflare Workers security
 
 - Always keep `workers_dev: false` and `preview_urls: false` in `workers/*/wrangler.jsonc`.
-- Protect deployments with a custom domain + Cloudflare Access (or fail-closed Bearer token for personal setups).
+- Never commit personal account IDs, domains, or tokens — keep local deploy configs in gitignored `wrangler.local.jsonc`.
+- Protect deployments with a custom domain + Cloudflare Access (verified before deploying).

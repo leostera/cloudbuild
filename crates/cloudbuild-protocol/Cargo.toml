@@ -1,10 +1,10 @@
 [package]
-name = "cargo-cloud-protocol"
+name = "cloudbuild-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Wire protocol types (WebSocket JSON-RPC 2.0 + binary framing) for cargo-cloud"
+description = "Wire protocol types (WebSocket JSON-RPC 2.0 + binary framing) for cloudbuild"
 
 [dependencies]
 serde = { workspace = true }

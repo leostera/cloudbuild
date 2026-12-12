@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use cargo_cloud_protocol::{Manifest, ManifestEntryKind, RelPath};
+use cloudbuild_protocol::{Manifest, ManifestEntryKind, RelPath};
 
 use crate::cas::CasStore;
 use crate::scan::hash_file;

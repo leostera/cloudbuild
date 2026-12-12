@@ -5,6 +5,8 @@
 /workers/*/dist
 /workers/*/.wrangler
 /workers/*/.cloudflare
+/workers/*/wrangler.local.jsonc
+/workers/*/.dev.vars
 /.wrangler
 /.cloudflare
 *.log

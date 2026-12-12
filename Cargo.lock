@@ -185,49 +185,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "cargo-cloud"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "blake3",
- "cargo-cloud-protocol",
- "cargo-cloud-sync",
- "clap",
- "futures-util",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "cargo-cloud-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "cargo-cloud-sync"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "cargo-cloud-protocol",
- "ignore",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -282,6 +239,49 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
+name = "cloudbuild"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "blake3",
+ "clap",
+ "cloudbuild-protocol",
+ "cloudbuild-sync",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "cloudbuild-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "cloudbuild-sync"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cloudbuild-protocol",
+ "ignore",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "colorchoice"

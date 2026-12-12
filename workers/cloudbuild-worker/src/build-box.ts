@@ -54,8 +54,8 @@ export interface WorkerEnv extends AuthEnv {
   DEFAULT_INSTANCE_TYPE?: string;
 }
 
-const SNAPSHOT_KEY = "cargo-cloud:snapshot";
-const IMAGE_KEY = "cargo-cloud:image";
+const SNAPSHOT_KEY = "cloudbuild:snapshot";
+const IMAGE_KEY = "cloudbuild:image";
 
 /**
  * Per-workspace Durable Object managing a Cloudflare Container running `cargo-cloud serve`.
@@ -83,9 +83,9 @@ export class BuildBox extends DurableObject<WorkerEnv> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const imageName = request.headers.get("X-Cargo-Cloud-Image") || DEFAULT_IMAGE_NAME;
+    const imageName = request.headers.get("X-Cloudbuild-Image") || DEFAULT_IMAGE_NAME;
     const instance = parseInstanceSize(
-      request.headers.get("X-Cargo-Cloud-Instance") ?? this.env.DEFAULT_INSTANCE_TYPE ?? null,
+      request.headers.get("X-Cloudbuild-Instance") ?? this.env.DEFAULT_INSTANCE_TYPE ?? null,
     );
 
     this.starting ??= this.startAndWaitForPort(imageName, instance).finally(() => {
