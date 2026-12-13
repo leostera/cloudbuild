@@ -23,7 +23,8 @@ use crate::client::{
 };
 use crate::config::{
     AgentConfig, CacheConfig, CacheTargetConfig, CacheTargetKind, Config, DEFAULT_LOCAL_CACHE_GB,
-    DEFAULT_RBE_LISTEN, DEFAULT_RELAY_LISTEN, HostConfig, RbeConfig, load_project_cloud_config,
+    DEFAULT_RBE_LISTEN, DEFAULT_RELAY_LISTEN, HostConfig, PathBinding, RbeConfig,
+    load_project_cloud_config, normalize_binding_path,
 };
 use crate::local_mesh::{
     DEFAULT_LOCAL_CONTROL_LISTEN, DirectPeerProbe, serve_local_control_forever,
@@ -106,12 +107,42 @@ struct Cli {
 }
 
 impl Cli {
+    fn is_virtual_cloud_host(&self, cfg: &Config) -> bool {
+        self.host.as_deref().is_some_and(|h| {
+            h.eq_ignore_ascii_case("cloud")
+                && !cfg
+                    .hosts
+                    .keys()
+                    .any(|k| k.as_str().eq_ignore_ascii_case("cloud"))
+        })
+    }
+
+    fn effective_host_override<'a>(
+        &'a self,
+        cfg: &Config,
+        binding: Option<&'a PathBinding>,
+    ) -> Option<&'a str> {
+        if let Some(h) = self.host.as_deref()
+            && !self.is_virtual_cloud_host(cfg)
+        {
+            return Some(h);
+        }
+        binding.and_then(|b| b.host.as_ref().map(|h| h.as_str()))
+    }
+
     fn route_constraints(
         &self,
+        cfg: &Config,
+        binding: Option<&PathBinding>,
         project_cfg: Option<&crate::config::ProjectCloudConfig>,
     ) -> Result<RouteConstraints> {
-        let cloud_only = self.cloud
-            || (self.node.is_none() && project_cfg.and_then(|p| p.cloud).unwrap_or(false));
+        let explicit_cloud = self.cloud || self.is_virtual_cloud_host(cfg);
+        let bound_cloud = binding.map(|b| b.cloud).unwrap_or(false);
+        let proj_cloud = project_cfg.and_then(|p| p.cloud).unwrap_or(false);
+        let cloud_only = explicit_cloud
+            || (self.node.is_none()
+                && (bound_cloud
+                    || (binding.and_then(|b| b.node.as_ref()).is_none() && proj_cloud)));
         if cloud_only && self.no_container {
             anyhow::bail!("--cloud cannot be combined with --no-container");
         }
@@ -119,7 +150,9 @@ impl Cli {
             if cloud_only {
                 None
             } else {
-                project_cfg.and_then(|p| p.node.as_deref())
+                binding
+                    .and_then(|b| b.node.as_deref())
+                    .or_else(|| project_cfg.and_then(|p| p.node.as_deref()))
             }
         });
         let node = node_str.map(NodeId::parse).transpose()?;
@@ -130,6 +163,16 @@ impl Cli {
             .filter(|s| !s.trim().is_empty())
             .map(CapabilityTag::parse)
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(b) = binding {
+            for t in &b.tags {
+                if !t.trim().is_empty() {
+                    let tag = CapabilityTag::parse(t)?;
+                    if !require_tags.contains(&tag) {
+                        require_tags.push(tag);
+                    }
+                }
+            }
+        }
         if let Some(proj) = project_cfg {
             for t in &proj.tags {
                 if !t.trim().is_empty() {
@@ -150,10 +193,12 @@ impl Cli {
         let os_str = self
             .os
             .as_deref()
+            .or_else(|| binding.and_then(|b| b.os.as_deref()))
             .or_else(|| project_cfg.and_then(|p| p.os.as_deref()));
         let arch_str = self
             .arch
             .as_deref()
+            .or_else(|| binding.and_then(|b| b.arch.as_deref()))
             .or_else(|| project_cfg.and_then(|p| p.arch.as_deref()));
         let os = os_str.map(str::parse::<OsKind>).transpose()?;
         let arch = arch_str.map(str::parse::<ArchKind>).transpose()?;
@@ -196,6 +241,12 @@ enum Commands {
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
+    },
+
+    /// Bind a directory prefix to a host, cloud container, or node (`bind --host cloud <path>`, `bind ls`, `bind rm <path>`).
+    Bind {
+        /// `ls`, `rm <path>`, or `<path>` to bind using `--host`, `--cloud`, `--node`, `--os`, `--arch`, `--tag`.
+        args: Vec<String>,
     },
 
     /// View or edit configuration (`ls`, `get`, `set`, `unset`, `path`). Defaults to `ls`.
@@ -578,8 +629,25 @@ async fn run() -> Result<i32> {
     let cli = Cli::parse_from(cli_args);
     let json = cli.json;
     let cwd_for_cfg = std::env::current_dir().unwrap_or_default();
+    let cfg_for_route = Config::load().unwrap_or_default();
+    let binding_for_route = cfg_for_route.resolve_binding(&cwd_for_cfg).cloned();
     let project_cfg = load_project_cloud_config(&cwd_for_cfg);
-    let constraints = cli.route_constraints(project_cfg.as_ref())?;
+    let constraints = cli.route_constraints(
+        &cfg_for_route,
+        binding_for_route.as_ref(),
+        project_cfg.as_ref(),
+    )?;
+    let effective_host = cli
+        .effective_host_override(&cfg_for_route, binding_for_route.as_ref())
+        .map(ToOwned::to_owned);
+    let bind_opts = BindFlags {
+        host: cli.host.clone(),
+        cloud: cli.cloud,
+        node: cli.node.clone(),
+        os: cli.os.clone(),
+        arch: cli.arch.clone(),
+        tags: cli.require_tags.clone(),
+    };
 
     match cli.command {
         Commands::Serve {
@@ -616,6 +684,7 @@ async fn run() -> Result<i32> {
                 handle_node_info(cli.host.as_deref(), &node_id, cli.fresh, json).await
             }
         },
+        Commands::Bind { args } => handle_bind_action(&bind_opts, &args, json),
         Commands::Config { action } => {
             handle_config_action(action.unwrap_or(ConfigAction::Ls), json)
         }
@@ -702,7 +771,7 @@ async fn run() -> Result<i32> {
                 let cwd = std::env::current_dir()?;
                 let cfg = Config::load()?;
                 let proj = load_project_cloud_config(&cwd);
-                let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
+                let (_name, host) = cfg.resolve_host(effective_host.as_deref(), proj.as_ref())?;
                 let fetch = cli.fetch
                     || matches!(
                         classify_cargo_args(&cargo_args),
@@ -738,7 +807,7 @@ async fn run() -> Result<i32> {
             let cwd = std::env::current_dir()?;
             let cfg = Config::load()?;
             let proj = load_project_cloud_config(&cwd);
-            let (_name, host) = cfg.resolve_host(cli.host.as_deref(), proj.as_ref())?;
+            let (_name, host) = cfg.resolve_host(effective_host.as_deref(), proj.as_ref())?;
             let preserve_dirs: Vec<RelPath> = preserve_dirs
                 .iter()
                 .map(RelPath::parse)
@@ -2563,6 +2632,216 @@ fn config_unset_key(cfg: &mut Config, key: &str) -> Result<()> {
     Ok(())
 }
 
+struct BindFlags {
+    host: Option<String>,
+    cloud: bool,
+    node: Option<String>,
+    os: Option<String>,
+    arch: Option<String>,
+    tags: Vec<String>,
+}
+
+fn format_binding_target(b: &PathBinding) -> String {
+    let mut parts = Vec::new();
+    if b.cloud {
+        parts.push("cloud (cloudflare-container)".to_owned());
+    }
+    if let Some(h) = &b.host {
+        parts.push(format!("host:{h}"));
+    }
+    if let Some(n) = &b.node {
+        parts.push(format!("node:{n}"));
+    }
+    if let Some(o) = &b.os {
+        parts.push(format!("os:{o}"));
+    }
+    if let Some(a) = &b.arch {
+        parts.push(format!("arch:{a}"));
+    }
+    for t in &b.tags {
+        parts.push(format!("tag:{t}"));
+    }
+    if parts.is_empty() {
+        "-".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn handle_bind_action(flags: &BindFlags, args: &[String], json: bool) -> Result<i32> {
+    let term = Term::stdout();
+    let mut cfg = Config::load()?;
+
+    // `cloudbuild bind` or `cloudbuild bind ls` -> list all bindings.
+    let is_list = args.is_empty() || (args.len() == 1 && matches!(args[0].as_str(), "ls" | "list"));
+    let has_target_flags = flags.cloud
+        || flags.host.is_some()
+        || flags.node.is_some()
+        || flags.os.is_some()
+        || flags.arch.is_some()
+        || !flags.tags.is_empty();
+
+    if is_list && !has_target_flags {
+        if json {
+            #[derive(Serialize)]
+            struct BindListOut<'a> {
+                ok: bool,
+                bindings: &'a [PathBinding],
+            }
+            print_json(&BindListOut {
+                ok: true,
+                bindings: &cfg.bindings,
+            })?;
+            return Ok(0);
+        }
+        if cfg.bindings.is_empty() {
+            println!(
+                "{}",
+                term.dim("No path bindings configured. Example: cloudbuild bind --host cloud ~/Developer/work/stratus")
+            );
+            return Ok(0);
+        }
+        let rows: Vec<Vec<String>> = cfg
+            .bindings
+            .iter()
+            .map(|b| {
+                vec![
+                    term.bold(&b.path.display().to_string()),
+                    term.cyan(&format_binding_target(b)),
+                ]
+            })
+            .collect();
+        term.table(&["PATH", "TARGET"], &rows);
+        return Ok(0);
+    }
+
+    // `cloudbuild bind rm <path>` (or `remove` / `unset`)
+    if let Some(first) = args.first()
+        && matches!(first.as_str(), "rm" | "remove" | "unset")
+    {
+        let target_path = args
+            .get(1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let norm = normalize_binding_path(&target_path);
+        let removed = cfg.remove_binding(&target_path);
+        if removed {
+            cfg.save()?;
+        }
+        if json {
+            #[derive(Serialize)]
+            struct BindRmOut {
+                ok: bool,
+                removed: bool,
+                path: String,
+            }
+            print_json(&BindRmOut {
+                ok: removed,
+                removed,
+                path: norm.display().to_string(),
+            })?;
+        } else if removed {
+            println!(
+                "{} unbound {}",
+                term.green("✓"),
+                term.bold(&norm.display().to_string())
+            );
+        } else {
+            println!(
+                "{} no binding found for {}",
+                term.yellow("·"),
+                norm.display()
+            );
+        }
+        return Ok(if removed { 0 } else { 1 });
+    }
+
+    // `cloudbuild bind [--host cloud | --cloud | --host <name> | --node <node> | --os <os> ...] [path]`
+    if !has_target_flags {
+        anyhow::bail!(
+            "specify a target to bind (e.g. `cloudbuild bind --host cloud <path>`, `--node <node>`, or `--os linux`)"
+        );
+    }
+    let raw_path = args
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    // Resolve `--host cloud` as Cloudflare Containers when no custom host named `cloud` exists.
+    let mut cloud = flags.cloud;
+    let mut bound_host: Option<HostName> = None;
+    if let Some(h) = &flags.host {
+        if h.eq_ignore_ascii_case("cloud")
+            && !cfg
+                .hosts
+                .keys()
+                .any(|k| k.as_str().eq_ignore_ascii_case("cloud"))
+        {
+            cloud = true;
+        } else {
+            let parsed = HostName::parse(h)?;
+            if !cfg.hosts.contains_key(&parsed) {
+                anyhow::bail!(
+                    "unknown host `{h}` (use `--host cloud` for Cloudflare Containers, or add a host with `cloudbuild host add`)"
+                );
+            }
+            bound_host = Some(parsed);
+        }
+    }
+
+    // Validate optional constraints before saving.
+    if let Some(n) = &flags.node {
+        NodeId::parse(n)?;
+    }
+    if let Some(o) = &flags.os {
+        o.parse::<OsKind>()?;
+    }
+    if let Some(a) = &flags.arch {
+        a.parse::<ArchKind>()?;
+    }
+    for t in &flags.tags {
+        if !t.trim().is_empty() {
+            CapabilityTag::parse(t)?;
+        }
+    }
+
+    let binding = PathBinding {
+        path: normalize_binding_path(&raw_path),
+        host: bound_host,
+        cloud,
+        node: flags.node.clone(),
+        os: flags.os.clone(),
+        arch: flags.arch.clone(),
+        tags: flags
+            .tags
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .collect(),
+    };
+    let display_path = binding.path.display().to_string();
+    let display_target = format_binding_target(&binding);
+    cfg.upsert_binding(binding.clone());
+    cfg.save()?;
+
+    if json {
+        #[derive(Serialize)]
+        struct BindSetOut {
+            ok: bool,
+            binding: PathBinding,
+        }
+        print_json(&BindSetOut { ok: true, binding })?;
+    } else {
+        println!(
+            "{} bound {} -> {}",
+            term.green("✓"),
+            term.bold(&display_path),
+            term.cyan(&display_target)
+        );
+    }
+    Ok(0)
+}
+
 fn handle_config_action(action: ConfigAction, json: bool) -> Result<i32> {
     let term = Term::stdout();
     match action {
@@ -3212,6 +3491,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "status",
     "daemon",
     "agent",
+    "bind",
     "config",
     "host",
     "hosts",

@@ -58,6 +58,57 @@ pub struct Config {
     pub cache: Option<CacheConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<SyncConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<PathBinding>,
+}
+
+/// Local directory-prefix routing rule stored in `~/.config/cloudbuild/config.toml`
+/// (created via `cloudbuild bind ...`), keeping project git trees completely clean.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PathBinding {
+    /// Directory prefix on this machine (matches `cwd` and all subdirectories).
+    pub path: PathBuf,
+    /// Optional named host from `[hosts]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostName>,
+    /// Route strictly to Cloudflare Containers (never personal Macs or self-hosted LAN peers).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloud: bool,
+    /// Optional pinned mesh node (e.g. `linux_01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Optional OS constraint (`linux`, `macos`, `windows`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Optional arch constraint (`x86_64`, `aarch64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// Optional required tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+pub fn normalize_binding_path(raw: &Path) -> PathBuf {
+    let expanded = if let Some(s) = raw.to_str()
+        && (s == "~" || s.starts_with("~/"))
+        && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+    {
+        if s == "~" {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(&s[2..])
+        }
+    } else {
+        raw.to_path_buf()
+    };
+
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().unwrap_or_default().join(expanded)
+    };
+
+    fs::canonicalize(&abs).unwrap_or(abs)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -467,6 +518,40 @@ impl Config {
 
         Ok((chosen_name, host))
     }
+
+    /// Find the most specific (longest prefix) path binding matching `cwd`.
+    pub fn resolve_binding(&self, cwd: &Path) -> Option<&PathBinding> {
+        if self.bindings.is_empty() {
+            return None;
+        }
+        let norm_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        self.bindings
+            .iter()
+            .filter(|b| {
+                let b_norm = fs::canonicalize(&b.path).unwrap_or_else(|_| b.path.clone());
+                norm_cwd.starts_with(&b_norm)
+            })
+            .max_by_key(|b| b.path.components().count())
+    }
+
+    /// Insert or replace a binding for the same normalized path.
+    pub fn upsert_binding(&mut self, mut binding: PathBinding) {
+        binding.path = normalize_binding_path(&binding.path);
+        if let Some(existing) = self.bindings.iter_mut().find(|b| b.path == binding.path) {
+            *existing = binding;
+        } else {
+            self.bindings.push(binding);
+        }
+        self.bindings.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
+    /// Remove any binding for `path` (normalized). Returns `true` if a binding was removed.
+    pub fn remove_binding(&mut self, path: &Path) -> bool {
+        let norm = normalize_binding_path(path);
+        let before = self.bindings.len();
+        self.bindings.retain(|b| b.path != norm && b.path != path);
+        self.bindings.len() != before
+    }
 }
 
 /// Read optional project cloudbuild config from the nearest `.cloudbuild.toml`
@@ -522,5 +607,40 @@ mod tests {
             "wss://build.example.com/ws"
         );
         assert!(mk("ftp://bad").ws_url().is_err());
+    }
+
+    #[test]
+    fn resolves_longest_matching_path_binding() {
+        let mut cfg = Config::default();
+        cfg.upsert_binding(PathBinding {
+            path: PathBuf::from("/tmp/work"),
+            os: Some("linux".to_owned()),
+            ..Default::default()
+        });
+        cfg.upsert_binding(PathBinding {
+            path: PathBuf::from("/tmp/work/stratus"),
+            cloud: true,
+            ..Default::default()
+        });
+
+        let hit_stratus = cfg
+            .resolve_binding(Path::new("/tmp/work/stratus/packages/web"))
+            .expect("should match stratus");
+        assert!(hit_stratus.cloud);
+        assert!(hit_stratus.os.is_none());
+
+        let hit_work = cfg
+            .resolve_binding(Path::new("/tmp/work/other"))
+            .expect("should match parent work");
+        assert!(!hit_work.cloud);
+        assert_eq!(hit_work.os.as_deref(), Some("linux"));
+
+        assert!(cfg.resolve_binding(Path::new("/tmp/personal")).is_none());
+
+        assert!(cfg.remove_binding(Path::new("/tmp/work/stratus")));
+        let fallback = cfg
+            .resolve_binding(Path::new("/tmp/work/stratus/packages/web"))
+            .expect("should now fall back to /tmp/work");
+        assert_eq!(fallback.os.as_deref(), Some("linux"));
     }
 }
