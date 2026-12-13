@@ -56,6 +56,16 @@ pub struct Config {
     pub relay: Option<RelayConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncConfig {
+    /// Prefer native `rsync -az` over SSH for LAN folder sync & artifact fetches when passwordless
+    /// SSH to the target node is available (falls back automatically to LAN bulk LZ4 HTTP).
+    #[serde(default)]
+    pub ssh: bool,
 }
 
 /// Peer storage / CAS server configuration (RFD 0005: "I can save files guys").

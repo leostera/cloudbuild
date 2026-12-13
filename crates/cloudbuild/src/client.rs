@@ -14,28 +14,36 @@ use cloudbuild_protocol::{
 };
 use cloudbuild_sync::{find_workspace_root, scan_workspace};
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use crate::config::HostConfig;
+use crate::config::{Config, HostConfig};
 use crate::local_mesh::{
     TransferRecord, emit_local_event_bg, emit_local_transfer, emit_local_transfer_bg,
     try_local_direct_route,
 };
+
+#[derive(Debug, Clone)]
+struct DirectHttpPeer {
+    node_id: String,
+    base_url: String,
+    token: String,
+}
 
 pub struct RpcClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_id: u64,
     next_stream_id: u32,
     routed_to: Option<String>,
+    direct_peer: Option<DirectHttpPeer>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,11 +102,21 @@ impl RpcClient {
                     &hit.node_id,
                     format!("direct LAN session ({}ms)", hit.latency_ms),
                 );
+                let base_url = hit
+                    .ws_url
+                    .trim_end_matches("/direct/ws")
+                    .replacen("ws://", "http://", 1)
+                    .replacen("wss://", "https://", 1);
                 return Ok(Self {
                     ws,
                     next_id: 1,
                     next_stream_id: 1,
                     routed_to: Some(format!("direct:{} ({}ms LAN)", hit.node_id, hit.latency_ms)),
+                    direct_peer: Some(DirectHttpPeer {
+                        node_id: hit.node_id,
+                        base_url,
+                        token,
+                    }),
                 });
             }
         }
@@ -213,7 +231,12 @@ impl RpcClient {
             next_id: 1,
             next_stream_id: 1,
             routed_to,
+            direct_peer: None,
         })
+    }
+
+    fn direct_peer(&self) -> Option<&DirectHttpPeer> {
+        self.direct_peer.as_ref()
     }
 
     pub fn routed_to(&self) -> Option<&str> {
@@ -639,13 +662,6 @@ pub async fn run_remote_exec(
         eprintln!("cloudbuild: routed to {target}");
     }
 
-    let diff = rpc
-        .workspace_diff(&WorkspaceDiffParams {
-            workspace_id: scanned.workspace_id.clone(),
-            manifest: scanned.manifest.clone(),
-        })
-        .await?;
-
     let target_peer_name = routed_to
         .as_deref()
         .map(|s| {
@@ -658,49 +674,119 @@ pub async fn run_remote_exec(
         })
         .unwrap_or_else(|| "remote".to_owned());
 
-    let uploaded_blobs = diff.missing_blobs.len();
-    if uploaded_blobs > 0 {
-        let total_sync_bytes: u64 = diff
-            .missing_blobs
-            .iter()
-            .filter_map(|h| scanned.hash_to_path.get(h))
-            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-            .sum();
-        let xfer_id = format!(
-            "sync-{}-{}",
-            scanned.workspace_id.as_str(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
-        let label = format!("{} ({uploaded_blobs} files)", scanned.workspace_id.as_str());
-        let xfer_started = std::time::Instant::now();
-        emit_local_transfer_bg(TransferRecord {
-            id: xfer_id.clone(),
-            ts_epoch_ms: 0,
-            from: "local".to_owned(),
-            to: target_peer_name.clone(),
-            kind: "sync".to_owned(),
-            label: label.clone(),
-            bytes: 0,
-            total_bytes: Some(total_sync_bytes),
-            duration_ms: 0,
-            status: "active".to_owned(),
+    let direct_peer = rpc.direct_peer().cloned();
+    let ssh_sync_enabled = std::env::var("CLOUDBUILD_SSH_SYNC")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or_else(|_| {
+            Config::load()
+                .ok()
+                .and_then(|c| c.sync)
+                .map(|s| s.ssh)
+                .unwrap_or(false)
         });
 
-        let mut sent_bytes: u64 = 0;
-        let mut last_emit = std::time::Instant::now();
-        for hash in &diff.missing_blobs {
-            let local_path = scanned
-                .hash_to_path
-                .get(hash)
-                .with_context(|| format!("missing local file for hash {hash}"))?;
-            let flen = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
-            rpc.put_blob(*hash, local_path).await?;
-            sent_bytes = sent_bytes.saturating_add(flen);
-            if last_emit.elapsed() >= std::time::Duration::from_millis(250) {
-                last_emit = std::time::Instant::now();
+    let mut uploaded_blobs = 0usize;
+    let mut ssh_remote_src: Option<String> = None;
+
+    // LAN Fast-Path 1: optional native `rsync -az` over SSH (when `sync.ssh = true` & passwordless SSH works).
+    if ssh_sync_enabled
+        && let Some(peer) = &direct_peer
+        && let Some((remote_src, xfer_bytes, elapsed_ms)) =
+            try_ssh_rsync_push(peer, &scanned.workspace_id, &ws_root, &req.preserve_dirs).await
+    {
+        ssh_remote_src = Some(remote_src);
+        emit_local_transfer(TransferRecord {
+            id: format!(
+                "rsync-up-{}-{}",
+                scanned.workspace_id.as_str(),
+                now_epoch_ms_client()
+            ),
+            ts_epoch_ms: 0,
+            from: "local".to_owned(),
+            to: peer.node_id.clone(),
+            kind: "rsync-ssh".to_owned(),
+            label: format!("{} (rsync/ssh)", scanned.workspace_id.as_str()),
+            bytes: xfer_bytes,
+            total_bytes: Some(xfer_bytes),
+            duration_ms: elapsed_ms,
+            status: "done".to_owned(),
+        })
+        .await;
+    }
+
+    if ssh_remote_src.is_none() {
+        let diff = rpc
+            .workspace_diff(&WorkspaceDiffParams {
+                workspace_id: scanned.workspace_id.clone(),
+                manifest: scanned.manifest.clone(),
+            })
+            .await?;
+
+        uploaded_blobs = diff.missing_blobs.len();
+        if uploaded_blobs > 0 {
+            let total_sync_bytes: u64 = diff
+                .missing_blobs
+                .iter()
+                .filter_map(|h| scanned.hash_to_path.get(h))
+                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            let xfer_id = format!(
+                "sync-{}-{}",
+                scanned.workspace_id.as_str(),
+                now_epoch_ms_client()
+            );
+            let xfer_started = std::time::Instant::now();
+
+            // LAN Fast-Path 2 (AUTOMATIC): single LZ4-compressed HTTP bulk upload (eliminates per-file RTTs!).
+            let bulk_uploaded = if let Some(peer) = &direct_peer
+                && (uploaded_blobs >= 2 || total_sync_bytes >= 32 * 1024)
+            {
+                let label = format!(
+                    "{} ({uploaded_blobs} files, lz4)",
+                    scanned.workspace_id.as_str()
+                );
+                emit_local_transfer_bg(TransferRecord {
+                    id: xfer_id.clone(),
+                    ts_epoch_ms: 0,
+                    from: "local".to_owned(),
+                    to: peer.node_id.clone(),
+                    kind: "sync-lz4".to_owned(),
+                    label: label.clone(),
+                    bytes: 0,
+                    total_bytes: Some(total_sync_bytes),
+                    duration_ms: 0,
+                    status: "active".to_owned(),
+                });
+                match try_direct_bulk_upload(peer, &diff.missing_blobs, &scanned.hash_to_path).await
+                {
+                    Ok(wire_bytes) => {
+                        emit_local_transfer(TransferRecord {
+                            id: xfer_id.clone(),
+                            ts_epoch_ms: 0,
+                            from: "local".to_owned(),
+                            to: peer.node_id.clone(),
+                            kind: "sync-lz4".to_owned(),
+                            label: format!(
+                                "{} ({uploaded_blobs} files, {} wire)",
+                                scanned.workspace_id.as_str(),
+                                fmt_bytes_short(wire_bytes)
+                            ),
+                            bytes: total_sync_bytes,
+                            total_bytes: Some(total_sync_bytes),
+                            duration_ms: xfer_started.elapsed().as_millis() as u64,
+                            status: "done".to_owned(),
+                        })
+                        .await;
+                        true
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+
+            if !bulk_uploaded {
+                let label = format!("{} ({uploaded_blobs} files)", scanned.workspace_id.as_str());
                 emit_local_transfer_bg(TransferRecord {
                     id: xfer_id.clone(),
                     ts_epoch_ms: 0,
@@ -708,35 +794,62 @@ pub async fn run_remote_exec(
                     to: target_peer_name.clone(),
                     kind: "sync".to_owned(),
                     label: label.clone(),
+                    bytes: 0,
+                    total_bytes: Some(total_sync_bytes),
+                    duration_ms: 0,
+                    status: "active".to_owned(),
+                });
+
+                let mut sent_bytes: u64 = 0;
+                let mut last_emit = std::time::Instant::now();
+                for hash in &diff.missing_blobs {
+                    let local_path = scanned
+                        .hash_to_path
+                        .get(hash)
+                        .with_context(|| format!("missing local file for hash {hash}"))?;
+                    let flen = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+                    rpc.put_blob(*hash, local_path).await?;
+                    sent_bytes = sent_bytes.saturating_add(flen);
+                    if last_emit.elapsed() >= std::time::Duration::from_millis(250) {
+                        last_emit = std::time::Instant::now();
+                        emit_local_transfer_bg(TransferRecord {
+                            id: xfer_id.clone(),
+                            ts_epoch_ms: 0,
+                            from: "local".to_owned(),
+                            to: target_peer_name.clone(),
+                            kind: "sync".to_owned(),
+                            label: label.clone(),
+                            bytes: sent_bytes,
+                            total_bytes: Some(total_sync_bytes),
+                            duration_ms: xfer_started.elapsed().as_millis() as u64,
+                            status: "active".to_owned(),
+                        });
+                    }
+                }
+                emit_local_transfer(TransferRecord {
+                    id: xfer_id,
+                    ts_epoch_ms: 0,
+                    from: "local".to_owned(),
+                    to: target_peer_name.clone(),
+                    kind: "sync".to_owned(),
+                    label,
                     bytes: sent_bytes,
                     total_bytes: Some(total_sync_bytes),
                     duration_ms: xfer_started.elapsed().as_millis() as u64,
-                    status: "active".to_owned(),
-                });
+                    status: "done".to_owned(),
+                })
+                .await;
             }
         }
-        emit_local_transfer(TransferRecord {
-            id: xfer_id,
-            ts_epoch_ms: 0,
-            from: "local".to_owned(),
-            to: target_peer_name.clone(),
-            kind: "sync".to_owned(),
-            label,
-            bytes: sent_bytes,
-            total_bytes: Some(total_sync_bytes),
-            duration_ms: xfer_started.elapsed().as_millis() as u64,
-            status: "done".to_owned(),
-        })
-        .await;
-    }
 
-    let _applied = rpc
-        .workspace_apply(&WorkspaceApplyParams {
-            workspace_id: scanned.workspace_id.clone(),
-            manifest: scanned.manifest,
-            preserve_dirs: req.preserve_dirs,
-        })
-        .await?;
+        let _applied = rpc
+            .workspace_apply(&WorkspaceApplyParams {
+                workspace_id: scanned.workspace_id.clone(),
+                manifest: scanned.manifest,
+                preserve_dirs: req.preserve_dirs,
+            })
+            .await?;
+    }
 
     let color = if req.capture_output {
         ColorMode::Never
@@ -757,6 +870,7 @@ pub async fn run_remote_exec(
     let mut captured_stderr = String::new();
     let capture = req.capture_output;
 
+    let requested_artifact_dirs = req.artifact_dirs.clone();
     let exec_result = rpc
         .exec_run(
             &ExecRunParams {
@@ -797,50 +911,128 @@ pub async fn run_remote_exec(
         let xfer_id = format!(
             "art-{}-{}",
             scanned.workspace_id.as_str(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
-        let label = format!(
-            "{} ({} artifacts)",
-            scanned.workspace_id.as_str(),
-            exec_result.artifacts.len()
+            now_epoch_ms_client()
         );
         let xfer_started = std::time::Instant::now();
-        emit_local_transfer_bg(TransferRecord {
-            id: xfer_id.clone(),
-            ts_epoch_ms: 0,
-            from: target_peer_name.clone(),
-            to: "local".to_owned(),
-            kind: "artifact".to_owned(),
-            label: label.clone(),
-            bytes: 0,
-            total_bytes: Some(total_art_bytes),
-            duration_ms: 0,
-            status: "active".to_owned(),
-        });
-        let mut recvd_bytes: u64 = 0;
-        for art in &exec_result.artifacts {
-            let dest = art.path.join_under(&ws_root);
-            rpc.download_artifact(&scanned.workspace_id, &art.path, &dest)
-                .await?;
-            recvd_bytes = recvd_bytes.saturating_add(art.len);
-            fetched_artifacts.push(art.path.clone());
+
+        let mut downloaded_fast = false;
+        if let (Some(peer), Some(remote_src)) = (&direct_peer, &ssh_remote_src)
+            && !requested_artifact_dirs.is_empty()
+            && let Some(elapsed_ms) =
+                try_ssh_rsync_pull(peer, remote_src, &ws_root, &requested_artifact_dirs).await
+        {
+            for art in &exec_result.artifacts {
+                fetched_artifacts.push(art.path.clone());
+            }
+            emit_local_transfer(TransferRecord {
+                id: xfer_id.clone(),
+                ts_epoch_ms: 0,
+                from: peer.node_id.clone(),
+                to: "local".to_owned(),
+                kind: "rsync-ssh".to_owned(),
+                label: format!(
+                    "{} ({} artifacts, rsync/ssh)",
+                    scanned.workspace_id.as_str(),
+                    exec_result.artifacts.len()
+                ),
+                bytes: total_art_bytes,
+                total_bytes: Some(total_art_bytes),
+                duration_ms: elapsed_ms,
+                status: "done".to_owned(),
+            })
+            .await;
+            downloaded_fast = true;
         }
-        emit_local_transfer(TransferRecord {
-            id: xfer_id,
-            ts_epoch_ms: 0,
-            from: target_peer_name,
-            to: "local".to_owned(),
-            kind: "artifact".to_owned(),
-            label,
-            bytes: recvd_bytes,
-            total_bytes: Some(total_art_bytes),
-            duration_ms: xfer_started.elapsed().as_millis() as u64,
-            status: "done".to_owned(),
-        })
-        .await;
+
+        if !downloaded_fast && let Some(peer) = &direct_peer {
+            let art_paths: Vec<RelPath> = exec_result
+                .artifacts
+                .iter()
+                .map(|a| a.path.clone())
+                .collect();
+            let label = format!(
+                "{} ({} artifacts, lz4)",
+                scanned.workspace_id.as_str(),
+                art_paths.len()
+            );
+            emit_local_transfer_bg(TransferRecord {
+                id: xfer_id.clone(),
+                ts_epoch_ms: 0,
+                from: peer.node_id.clone(),
+                to: "local".to_owned(),
+                kind: "artifact-lz4".to_owned(),
+                label: label.clone(),
+                bytes: 0,
+                total_bytes: Some(total_art_bytes),
+                duration_ms: 0,
+                status: "active".to_owned(),
+            });
+            if let Ok((written_paths, raw_bytes, wire_bytes)) =
+                try_direct_bulk_download(peer, &scanned.workspace_id, &art_paths, &ws_root).await
+            {
+                fetched_artifacts = written_paths;
+                emit_local_transfer(TransferRecord {
+                    id: xfer_id.clone(),
+                    ts_epoch_ms: 0,
+                    from: peer.node_id.clone(),
+                    to: "local".to_owned(),
+                    kind: "artifact-lz4".to_owned(),
+                    label: format!(
+                        "{} ({} artifacts, {} wire)",
+                        scanned.workspace_id.as_str(),
+                        fetched_artifacts.len(),
+                        fmt_bytes_short(wire_bytes)
+                    ),
+                    bytes: raw_bytes,
+                    total_bytes: Some(total_art_bytes),
+                    duration_ms: xfer_started.elapsed().as_millis() as u64,
+                    status: "done".to_owned(),
+                })
+                .await;
+                downloaded_fast = true;
+            }
+        }
+
+        if !downloaded_fast {
+            let label = format!(
+                "{} ({} artifacts)",
+                scanned.workspace_id.as_str(),
+                exec_result.artifacts.len()
+            );
+            emit_local_transfer_bg(TransferRecord {
+                id: xfer_id.clone(),
+                ts_epoch_ms: 0,
+                from: target_peer_name.clone(),
+                to: "local".to_owned(),
+                kind: "artifact".to_owned(),
+                label: label.clone(),
+                bytes: 0,
+                total_bytes: Some(total_art_bytes),
+                duration_ms: 0,
+                status: "active".to_owned(),
+            });
+            let mut recvd_bytes: u64 = 0;
+            for art in &exec_result.artifacts {
+                let dest = art.path.join_under(&ws_root);
+                rpc.download_artifact(&scanned.workspace_id, &art.path, &dest)
+                    .await?;
+                recvd_bytes = recvd_bytes.saturating_add(art.len);
+                fetched_artifacts.push(art.path.clone());
+            }
+            emit_local_transfer(TransferRecord {
+                id: xfer_id,
+                ts_epoch_ms: 0,
+                from: target_peer_name,
+                to: "local".to_owned(),
+                kind: "artifact".to_owned(),
+                label,
+                bytes: recvd_bytes,
+                total_bytes: Some(total_art_bytes),
+                duration_ms: xfer_started.elapsed().as_millis() as u64,
+                status: "done".to_owned(),
+            })
+            .await;
+        }
     }
 
     rpc.close().await;
@@ -975,4 +1167,320 @@ pub async fn fetch_mesh_nodes(host: &HostConfig) -> Result<NodesListResponse> {
         bail!("GET {url} returned HTTP {status}: {}", body.trim());
     }
     serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON from {url}"))
+}
+
+fn now_epoch_ms_client() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn fmt_bytes_short(b: u64) -> String {
+    if b >= 1024 * 1024 {
+        format!("{:.1}MB", b as f64 / (1024.0 * 1024.0))
+    } else if b >= 1024 {
+        format!("{:.1}KB", b as f64 / 1024.0)
+    } else {
+        format!("{b}B")
+    }
+}
+
+async fn direct_http_call(
+    peer: &DirectHttpPeer,
+    method: hyper::Method,
+    path: &str,
+    content_type: Option<&str>,
+    body: Bytes,
+) -> Result<Bytes> {
+    let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
+    let uri: hyper::Uri = url.parse().with_context(|| format!("invalid URL {url}"))?;
+    let host_str = uri
+        .host()
+        .ok_or_else(|| anyhow!("missing host in {url}"))?
+        .to_owned();
+    let is_https = uri.scheme_str() == Some("https");
+    let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .unwrap_or_else(|| format!("{host_str}:{port}"));
+    let pq = uri.path_and_query().map(|x| x.as_str()).unwrap_or(path);
+
+    let mut req_builder = hyper::Request::builder()
+        .method(method)
+        .uri(pq)
+        .header(hyper::header::HOST, &authority)
+        .header(
+            hyper::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", peer.token))?,
+        );
+    if let Some(ct) = content_type {
+        req_builder = req_builder.header(hyper::header::CONTENT_TYPE, ct);
+    }
+    let req = req_builder.body(Full::new(body))?;
+
+    let tcp = TcpStream::connect((host_str.as_str(), port))
+        .await
+        .with_context(|| format!("connecting to LAN peer {host_str}:{port}"))?;
+    let resp = if is_https {
+        let connector = native_tls::TlsConnector::new()?;
+        let connector = tokio_native_tls::TlsConnector::from(connector);
+        let tls = connector.connect(&host_str, tcp).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await?
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await?
+    };
+
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    if !status.is_success() {
+        bail!(
+            "LAN peer {url} returned HTTP {status}: {}",
+            String::from_utf8_lossy(&bytes).trim()
+        );
+    }
+    Ok(bytes)
+}
+
+async fn try_direct_bulk_upload(
+    peer: &DirectHttpPeer,
+    missing_blobs: &[ContentHash],
+    hash_to_path: &BTreeMap<ContentHash, std::path::PathBuf>,
+) -> Result<u64> {
+    let pairs: Vec<(ContentHash, std::path::PathBuf)> = missing_blobs
+        .iter()
+        .map(|h| {
+            hash_to_path
+                .get(h)
+                .map(|p| (*h, p.clone()))
+                .ok_or_else(|| anyhow!("missing local file for hash {h}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let compressed = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        for (hash, path) in pairs {
+            let data = std::fs::read(&path)
+                .with_context(|| format!("reading {} for LAN bulk sync", path.display()))?;
+            enc.write_all(hash.as_bytes())?;
+            enc.write_all(&(data.len() as u64).to_le_bytes())?;
+            enc.write_all(&data)?;
+        }
+        Ok(enc.finish()?)
+    })
+    .await??;
+
+    let wire_len = compressed.len() as u64;
+    let _ = direct_http_call(
+        peer,
+        hyper::Method::POST,
+        "/direct/blobs",
+        Some("application/x-cloudbuild-blobs-lz4"),
+        Bytes::from(compressed),
+    )
+    .await?;
+    Ok(wire_len)
+}
+
+async fn try_direct_bulk_download(
+    peer: &DirectHttpPeer,
+    workspace_id: &WorkspaceId,
+    paths: &[RelPath],
+    ws_root: &Path,
+) -> Result<(Vec<RelPath>, u64, u64)> {
+    #[derive(Serialize)]
+    struct Req<'a> {
+        workspace_id: &'a str,
+        paths: Vec<&'a str>,
+    }
+    let body = serde_json::to_vec(&Req {
+        workspace_id: workspace_id.as_str(),
+        paths: paths.iter().map(RelPath::as_str).collect(),
+    })?;
+
+    let compressed = direct_http_call(
+        peer,
+        hyper::Method::POST,
+        "/direct/artifacts",
+        Some("application/json"),
+        Bytes::from(body),
+    )
+    .await?;
+    let wire_bytes = compressed.len() as u64;
+    let root = ws_root.to_path_buf();
+
+    let (written, raw_bytes) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<RelPath>, u64)> {
+            let mut dec = lz4_flex::frame::FrameDecoder::new(std::io::Cursor::new(compressed));
+            let mut written = Vec::new();
+            let mut total_raw = 0u64;
+            let mut plen_buf = [0u8; 4];
+            let mut flen_buf = [0u8; 8];
+            loop {
+                match dec.read(&mut plen_buf[..1])? {
+                    0 => break,
+                    _ => dec.read_exact(&mut plen_buf[1..])?,
+                }
+                let plen = u32::from_le_bytes(plen_buf) as usize;
+                let mut pbuf = vec![0u8; plen];
+                dec.read_exact(&mut pbuf)?;
+                let path_str = String::from_utf8(pbuf)?;
+                let rel = RelPath::parse(&path_str)?;
+                dec.read_exact(&mut flen_buf)?;
+                let flen = u64::from_le_bytes(flen_buf);
+                let mut fbuf = vec![0u8; flen as usize];
+                dec.read_exact(&mut fbuf)?;
+                let dest = rel.join_under(&root);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&dest, &fbuf)?;
+                total_raw = total_raw.saturating_add(flen);
+                written.push(rel);
+            }
+            Ok((written, total_raw))
+        })
+        .await??;
+
+    Ok((written, raw_bytes, wire_bytes))
+}
+
+async fn try_ssh_rsync_push(
+    peer: &DirectHttpPeer,
+    workspace_id: &WorkspaceId,
+    ws_root: &Path,
+    preserve_dirs: &[RelPath],
+) -> Option<(String, u64, u64)> {
+    #[derive(Deserialize)]
+    struct DirectInfo {
+        workspaces_dir: String,
+    }
+    let info_bytes = direct_http_call(peer, hyper::Method::GET, "/direct/info", None, Bytes::new())
+        .await
+        .ok()?;
+    let info: DirectInfo = serde_json::from_slice(&info_bytes).ok()?;
+    let remote_src = format!(
+        "{}/{}/src",
+        info.workspaces_dir.trim_end_matches('/'),
+        workspace_id.as_str()
+    );
+    let ssh_host = peer.node_id.clone();
+    let local_src = format!("{}/", ws_root.display());
+    let preserve: Vec<String> = preserve_dirs
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    let remote_src_clone = remote_src.clone();
+
+    let started = std::time::Instant::now();
+    let ok = tokio::task::spawn_blocking(move || -> Option<u64> {
+        let mk = std::process::Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=2",
+                &ssh_host,
+                &format!("mkdir -p '{}'", remote_src_clone.replace('\'', "'\\''")),
+            ])
+            .status()
+            .ok()?;
+        if !mk.success() {
+            return None;
+        }
+        let mut cmd = std::process::Command::new("rsync");
+        cmd.args([
+            "-az",
+            "--delete",
+            "--stats",
+            "-e",
+            "ssh -o BatchMode=yes -o ConnectTimeout=2",
+            "--exclude",
+            ".git",
+            "--exclude",
+            "target",
+        ]);
+        for p in &preserve {
+            cmd.args(["--exclude", p]);
+        }
+        cmd.arg(&local_src)
+            .arg(format!("{ssh_host}:{remote_src_clone}/"));
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let bytes = parse_rsync_transferred_bytes(&stdout).unwrap_or(0);
+        Some(bytes)
+    })
+    .await
+    .ok()
+    .flatten()?;
+
+    Some((remote_src, ok, started.elapsed().as_millis() as u64))
+}
+
+async fn try_ssh_rsync_pull(
+    peer: &DirectHttpPeer,
+    remote_src: &str,
+    ws_root: &Path,
+    artifact_dirs: &[RelPath],
+) -> Option<u64> {
+    let ssh_host = peer.node_id.clone();
+    let remote_base = remote_src.to_owned();
+    let root = ws_root.to_path_buf();
+    let dirs: Vec<String> = artifact_dirs
+        .iter()
+        .map(|d| d.as_str().to_owned())
+        .collect();
+    let started = std::time::Instant::now();
+    let ok = tokio::task::spawn_blocking(move || -> bool {
+        for d in dirs {
+            let local_dest = root.join(&d);
+            if std::fs::create_dir_all(&local_dest).is_err() {
+                return false;
+            }
+            let status = std::process::Command::new("rsync")
+                .args([
+                    "-az",
+                    "-e",
+                    "ssh -o BatchMode=yes -o ConnectTimeout=2",
+                    &format!("{ssh_host}:{remote_base}/{d}/"),
+                    &format!("{}/", local_dest.display()),
+                ])
+                .status();
+            if !matches!(status, Ok(s) if s.success()) {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .ok()?;
+    if ok {
+        Some(started.elapsed().as_millis() as u64)
+    } else {
+        None
+    }
+}
+
+fn parse_rsync_transferred_bytes(stats: &str) -> Option<u64> {
+    for line in stats.lines() {
+        if let Some(rest) = line.strip_prefix("Total transferred file size:") {
+            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
 }

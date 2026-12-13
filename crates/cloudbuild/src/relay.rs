@@ -14,8 +14,8 @@ use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
-use cloudbuild_protocol::NodeId;
+use axum::routing::{any, get, post};
+use cloudbuild_protocol::{ContentHash, NodeId, RelPath, WorkspaceId};
 use cloudbuild_rbe::{
     CacheTier, CacheWritePolicy, CasStore, DiskCasStore, HttpR2Cas, HttpR2CasConfig,
     TieredCasStore, sha256_hex,
@@ -130,6 +130,9 @@ fn build_relay_router(state: RelayState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/direct/ws", get(handle_direct_ws))
+        .route("/direct/info", get(handle_direct_info))
+        .route("/direct/blobs", post(handle_direct_blobs_put))
+        .route("/direct/artifacts", post(handle_direct_artifacts_get))
         .route(
             "/cas/{hash}",
             get(handle_cas_get)
@@ -291,6 +294,208 @@ async fn handle_direct_ws(
             .insert(HeaderName::from_static("x-cloudbuild-routed-to"), val);
     }
     resp
+}
+
+fn require_direct_auth(
+    state: &RelayState,
+    headers: &HeaderMap,
+) -> std::result::Result<Arc<ServerState>, Response> {
+    let expected_tok = state
+        .cfg
+        .inbound_token
+        .clone()
+        .or_else(|| state.cfg.upstream.as_ref().and_then(|u| u.resolved_token()));
+    let Some(expected) = expected_tok.filter(|s| !s.is_empty()) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct LAN transfer requires a configured mesh or relay token",
+        )
+            .into_response());
+    };
+    if !check_inbound_auth(headers, Some(&expected)) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response());
+    }
+    state.cfg.compute_state.clone().ok_or_else(|| {
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            "direct compute is not enabled on this peer",
+        )
+            .into_response()
+    })
+}
+
+/// Authenticated LAN peer metadata (`workspaces_dir`) for optional SSH `rsync` fast-path.
+async fn handle_direct_info(State(state): State<RelayState>, headers: HeaderMap) -> Response {
+    let compute = match require_direct_auth(&state, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    #[derive(Serialize)]
+    struct DirectInfo {
+        node_id: String,
+        workspaces_dir: String,
+    }
+    (
+        StatusCode::OK,
+        axum::Json(DirectInfo {
+            node_id: state.cfg.node_id.as_str().to_owned(),
+            workspaces_dir: compute.workspaces_dir().display().to_string(),
+        }),
+    )
+        .into_response()
+}
+
+/// Bulk LZ4-compressed CAS blob upload (`POST /direct/blobs`).
+///
+/// Wire format (inside an LZ4 frame): repeated `[32-byte blake3 hash][u64 le len][len raw bytes]`.
+/// Eliminates per-file WebSocket RTTs on LAN while preserving full BLAKE3 integrity verification!
+async fn handle_direct_blobs_put(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let compute = match require_direct_auth(&state, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let wire_len = body.len() as u64;
+    let res = tokio::task::spawn_blocking(move || -> Result<(usize, u64)> {
+        use std::io::Read;
+        let mut decoder = lz4_flex::frame::FrameDecoder::new(std::io::Cursor::new(body));
+        let mut count = 0usize;
+        let mut raw_bytes = 0u64;
+        let mut hash_buf = [0u8; 32];
+        let mut len_buf = [0u8; 8];
+        loop {
+            match decoder.read(&mut hash_buf[..1])? {
+                0 => break,
+                _ => {
+                    decoder.read_exact(&mut hash_buf[1..])?;
+                }
+            }
+            decoder.read_exact(&mut len_buf)?;
+            let blob_len = u64::from_le_bytes(len_buf);
+            if blob_len > 256 * 1024 * 1024 {
+                anyhow::bail!("blob exceeds 256 MiB per-file limit");
+            }
+            let mut data = vec![0u8; blob_len as usize];
+            decoder.read_exact(&mut data)?;
+            let expected = ContentHash::from_bytes(hash_buf);
+            compute.put_verified_blob(expected, &data)?;
+            count += 1;
+            raw_bytes = raw_bytes.saturating_add(blob_len);
+        }
+        Ok((count, raw_bytes))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((stored, raw_bytes))) => {
+            #[derive(Serialize)]
+            struct BulkResp {
+                ok: bool,
+                stored: usize,
+                raw_bytes: u64,
+                wire_bytes: u64,
+            }
+            (
+                StatusCode::OK,
+                axum::Json(BulkResp {
+                    ok: true,
+                    stored,
+                    raw_bytes,
+                    wire_bytes: wire_len,
+                }),
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, format!("{err:#}")).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
+}
+
+/// Bulk LZ4-compressed artifact download (`POST /direct/artifacts`).
+///
+/// Request JSON: `{ "workspace_id": "...", "paths": ["dist/a.js", ...] }`.
+/// Response body (LZ4 frame): repeated `[u32 le path_len][utf8 path][u64 le file_len][raw bytes]`.
+async fn handle_direct_artifacts_get(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let compute = match require_direct_auth(&state, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    #[derive(Deserialize)]
+    struct BulkArtifactsReq {
+        workspace_id: String,
+        paths: Vec<String>,
+    }
+    let req: BulkArtifactsReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid json: {err}")).into_response();
+        }
+    };
+    let ws_id = match WorkspaceId::parse(&req.workspace_id) {
+        Ok(w) => w,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid workspace_id: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let mut validated_paths = Vec::with_capacity(req.paths.len());
+    for raw in &req.paths {
+        match RelPath::parse(raw) {
+            Ok(p) => validated_paths.push(p),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid path `{raw}`: {err}"),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let ws_src = compute.workspace_src_dir(&ws_id);
+    let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        use std::io::Write;
+        let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        for rel in &validated_paths {
+            let full = rel.join_under(&ws_src);
+            if !full.is_file() {
+                continue;
+            }
+            let data = std::fs::read(&full)?;
+            let path_bytes = rel.as_str().as_bytes();
+            enc.write_all(&(path_bytes.len() as u32).to_le_bytes())?;
+            enc.write_all(path_bytes)?;
+            enc.write_all(&(data.len() as u64).to_le_bytes())?;
+            enc.write_all(&data)?;
+        }
+        let out = enc.finish()?;
+        Ok(out)
+    })
+    .await;
+
+    match encoded {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-cloudbuild-artifacts-lz4",
+            )],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
 }
 
 fn guard_auth_and_hops(

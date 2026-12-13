@@ -112,11 +112,23 @@ impl ServerState {
         out
     }
 
+    /// Verify BLAKE3 hash and store a blob directly in this server's CAS (used by LAN bulk sync).
+    pub fn put_verified_blob(&self, expected: ContentHash, bytes: &[u8]) -> Result<()> {
+        self.cas
+            .put_bytes(expected, bytes)
+            .map_err(|e| anyhow::anyhow!("CAS verification failed for {expected}: {e}"))
+    }
+
+    /// Root directory where materialized remote workspaces live (`<state_dir>/workspaces`).
+    pub fn workspaces_dir(&self) -> &Path {
+        &self.workspaces_dir
+    }
+
     fn workspace_dir(&self, id: &WorkspaceId) -> PathBuf {
         self.workspaces_dir.join(id.as_str())
     }
 
-    fn workspace_src_dir(&self, id: &WorkspaceId) -> PathBuf {
+    pub fn workspace_src_dir(&self, id: &WorkspaceId) -> PathBuf {
         self.workspace_dir(id).join("src")
     }
 

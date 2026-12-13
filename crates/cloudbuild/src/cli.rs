@@ -2100,6 +2100,14 @@ fn config_list_entries(cfg: &Config) -> Vec<(&'static str, String)> {
         ("cache.local_disk", cache.local_disk.to_string()),
         ("cache.local_max_gb", cache.local_max_gb.to_string()),
         ("cache.write_policy", write_policy.to_owned()),
+        (
+            "sync.ssh",
+            cfg.sync
+                .as_ref()
+                .map(|s| s.ssh)
+                .unwrap_or(false)
+                .to_string(),
+        ),
     ]
 }
 
@@ -2196,6 +2204,13 @@ fn config_get_key(cfg: &Config, key: &str) -> Result<Option<String>> {
                 crate::config::CacheWritePolicyConfig::LocalOnly => "local_only",
             }
             .to_owned(),
+        ),
+        "sync.ssh" => Some(
+            cfg.sync
+                .as_ref()
+                .map(|s| s.ssh)
+                .unwrap_or(false)
+                .to_string(),
         ),
         _ => anyhow::bail!("unknown config key `{key}` (run `cloudbuild config ls` to list keys)"),
     };
@@ -2359,6 +2374,11 @@ fn config_set_key(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
                 .get_or_insert_with(CacheConfig::default)
                 .write_policy = wp;
         }
+        "sync.ssh" => {
+            cfg.sync
+                .get_or_insert_with(crate::config::SyncConfig::default)
+                .ssh = parse_bool_value(value)?;
+        }
         _ => anyhow::bail!("unknown config key `{key}` (run `cloudbuild config ls` to list keys)"),
     }
     Ok(())
@@ -2489,6 +2509,11 @@ fn config_unset_key(cfg: &mut Config, key: &str) -> Result<()> {
         "cache.write_policy" => {
             if let Some(c) = &mut cfg.cache {
                 c.write_policy = crate::config::CacheWritePolicyConfig::PrimaryPlusAsync;
+            }
+        }
+        "sync.ssh" => {
+            if let Some(s) = &mut cfg.sync {
+                s.ssh = false;
             }
         }
         _ => anyhow::bail!("unknown config key `{key}` (run `cloudbuild config ls` to list keys)"),
