@@ -1109,10 +1109,45 @@ fn build_exec_command(
         .env("CARGO_TERM_COLOR", color_val)
         .env("CLOUDBUILD", "local")
         .env("CARGO_CLOUD", "local");
+    #[cfg(target_os = "macos")]
+    if !params.env.contains_key("DEVELOPER_DIR")
+        && std::env::var_os("DEVELOPER_DIR").is_none()
+        && let Some(dev_dir) = detect_macos_developer_dir()
+    {
+        cmd.env("DEVELOPER_DIR", dev_dir);
+    }
     for (k, v) in &params.env {
         cmd.env(k, v);
     }
     cmd
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_developer_dir() -> Option<&'static str> {
+    static DEV_DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DEV_DIR
+        .get_or_init(|| {
+            if let Ok(out) = std::process::Command::new("xcode-select")
+                .arg("-p")
+                .output()
+                && out.status.success()
+            {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !p.is_empty() && Path::new(&p).is_dir() {
+                    return Some(p);
+                }
+            }
+            for fallback in [
+                "/Applications/Xcode.app/Contents/Developer",
+                "/Library/Developer/CommandLineTools",
+            ] {
+                if Path::new(fallback).is_dir() {
+                    return Some(fallback.to_owned());
+                }
+            }
+            None
+        })
+        .as_deref()
 }
 
 /// Ensure JS dependencies (`node_modules/`) are installed on the remote host using `bun install`
