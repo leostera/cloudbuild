@@ -1030,8 +1030,8 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut DashApp) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Brand + 5 view tabs
-            Constraint::Length(4), // Grafana KPI strip + sparkline
-            Constraint::Min(12),   // Active view body
+            Constraint::Length(3), // Compact Grafana KPI strip
+            Constraint::Min(12),   // Active view body (vertically stacked!)
             Constraint::Length(1), // Footer keybinds
         ])
         .split(area);
@@ -1144,15 +1144,22 @@ fn draw_top_bar(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
 }
 
 fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(23),
-            Constraint::Percentage(25),
-            Constraint::Percentage(27),
-        ])
-        .split(area);
+    let cols = if area.width >= 110 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Percentage(22),
+                Constraint::Percentage(22),
+                Constraint::Percentage(22),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(area)
+    };
 
     let online = app.nodes.iter().filter(|n| n.online).count();
     let offline = app.nodes.len().saturating_sub(online);
@@ -1162,34 +1169,71 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .iter()
         .filter(|c| c.status == "running")
         .count();
-    let kpi1 = Paragraph::new(vec![
-        Line::from(vec![
+
+    let total_cache_ops = app.cache_hits + app.cache_stores;
+    let hit_pct = (app.cache_hits * 100)
+        .checked_div(total_cache_ops)
+        .map(|p| format!(" ({p}%)"))
+        .unwrap_or_default();
+
+    if cols.len() == 2 {
+        let active_jobs = app.active_jobs_total();
+        let max_slots = app.max_slots_total().max(1);
+        let left = Paragraph::new(Line::from(vec![
             Span::styled(
                 format!(" {online} online"),
                 Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" · {offline} off"), Style::default().fg(MUTED)),
+            Span::styled(format!(" · {offline} off · "), Style::default().fg(MUTED)),
+            Span::styled(format!("{lan} LAN"), Style::default().fg(CYAN)),
             Span::styled(
-                format!(" · {lan} LAN"),
+                format!(" · ☁ {cloud_run} · {active_jobs}/{max_slots} jobs"),
+                Style::default().fg(if active_jobs > 0 { YELLOW } else { TEXT_SUB }),
+            ),
+        ]))
+        .block(rounded_block(" Mesh ", false));
+        f.render_widget(left, cols[0]);
+
+        let right = Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!(" {} hits{hit_pct}", app.cache_hits),
+                Style::default().fg(GREEN),
+            ),
+            Span::styled(" · ", Style::default().fg(MUTED)),
+            Span::styled(
+                format_bytes(app.total_transferred_bytes),
                 Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
             ),
-        ]),
-        Line::from(vec![
-            Span::styled(" ☁ cloud: ", Style::default().fg(MUTED)),
-            Span::styled(
-                format!("{cloud_run} running / {} warm", app.containers.len()),
-                Style::default().fg(if cloud_run > 0 { ACCENT } else { TEXT_SUB }),
-            ),
-        ]),
-    ])
-    .block(rounded_block(" Fleet Health ", false));
+            Span::styled(" xfer", Style::default().fg(MUTED)),
+        ]))
+        .block(rounded_block(" Cache & I/O ", false));
+        f.render_widget(right, cols[1]);
+        return;
+    }
+
+    let kpi1 = Paragraph::new(Line::from(vec![
+        Span::styled(
+            format!(" {online} online"),
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" · {offline} off · "), Style::default().fg(MUTED)),
+        Span::styled(
+            format!("{lan} LAN"),
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · ☁ {cloud_run}/{}", app.containers.len()),
+            Style::default().fg(if cloud_run > 0 { ACCENT } else { MUTED }),
+        ),
+    ]))
+    .block(rounded_block(" Fleet ", false));
     f.render_widget(kpi1, cols[0]);
 
     let active_jobs = app.active_jobs_total();
     let max_slots = app.max_slots_total().max(1);
     let ratio = (active_jobs as f64 / max_slots as f64).clamp(0.0, 1.0);
     let gauge = Gauge::default()
-        .block(rounded_block(" Compute Slots ", false))
+        .block(rounded_block(" Slots ", false))
         .gauge_style(
             Style::default()
                 .fg(if active_jobs > 0 { ACCENT } else { GREEN })
@@ -1197,61 +1241,31 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         )
         .ratio(ratio)
         .label(Span::styled(
-            format!("{active_jobs}/{max_slots} active jobs"),
+            format!("{active_jobs}/{max_slots} jobs"),
             Style::default().fg(TEXT_HI).add_modifier(Modifier::BOLD),
         ));
     f.render_widget(gauge, cols[1]);
 
-    let total_cache_ops = app.cache_hits + app.cache_stores;
-    let hit_pct = (app.cache_hits * 100)
-        .checked_div(total_cache_ops)
-        .map(|p| format!(" ({p}%)"))
-        .unwrap_or_default();
-    let active_xfers = app
-        .transfers
-        .iter()
-        .filter(|t| t.status == "active")
-        .count();
-    let kpi3 = Paragraph::new(vec![
-        Line::from(vec![
-            Span::styled(" Cache: ", Style::default().fg(MUTED)),
-            Span::styled(
-                format!("{} hits{hit_pct}", app.cache_hits),
-                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" · {} put", app.cache_stores),
-                Style::default().fg(TEXT_SUB),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(" Xfer:  ", Style::default().fg(MUTED)),
-            Span::styled(
-                format_bytes(app.total_transferred_bytes),
-                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-            ),
-            if active_xfers > 0 {
-                Span::styled(
-                    format!(" ({active_xfers} active)"),
-                    Style::default().fg(YELLOW),
-                )
-            } else {
-                Span::styled(
-                    format!(" · {} LAN", app.lan_routes),
-                    Style::default().fg(MUTED),
-                )
-            },
-        ]),
-    ])
-    .block(rounded_block(" Cache & Network ", false));
+    let kpi3 = Paragraph::new(Line::from(vec![
+        Span::styled(
+            format!(" {} hits{hit_pct}", app.cache_hits),
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", Style::default().fg(MUTED)),
+        Span::styled(
+            format_bytes(app.total_transferred_bytes),
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ),
+    ]))
+    .block(rounded_block(" Cache & Xfer ", false));
     f.render_widget(kpi3, cols[2]);
 
     let data: Vec<u64> = app.throughput_spark.iter().copied().collect();
     let peak = data.iter().copied().max().unwrap_or(0);
     let title = if peak > 0 {
-        format!(" Throughput (peak {}/s) ", format_bytes(peak * 1024))
+        format!(" I/O ({}/s) ", format_bytes(peak * 1024))
     } else {
-        " Throughput Sparkline (60s) ".to_owned()
+        " I/O 60s ".to_owned()
     };
     let spark = Sparkline::default()
         .block(rounded_block(title, false))
@@ -1261,49 +1275,60 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
     f.render_widget(spark, cols[3]);
 }
 
-/// Overview: Live Grafana charts (Load + Throughput) + Fleet + Transfers + Live Stream.
+/// Overview: Clean vertical stack of full-width panels (no squished wide boxes!).
 fn draw_overview(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
-    let rows = Layout::default()
+    let fleet_height = (app.total_fleet_rows() as u16 + 3).clamp(6, 11);
+
+    let stack = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(34), // Live Braille graphs strip!
-            Constraint::Percentage(34), // Fleet table + Inspector/Cache
-            Constraint::Percentage(32), // Live Stream + Data Transfers
+            Constraint::Percentage(30), // 1. Live Graphs (full-width or 2-up on ultrawide)
+            Constraint::Length(fleet_height), // 2. Full-width Mesh Fleet table
+            Constraint::Percentage(24), // 3. Full-width Data Transfers (from -> to)
+            Constraint::Min(6),         // 4. Full-width Live Stream
         ])
         .split(area);
 
-    let graph_row = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(35),
-            Constraint::Percentage(35),
-            Constraint::Percentage(30),
-        ])
-        .split(rows[0]);
-    draw_load_chart(f, app, graph_row[0]);
-    draw_throughput_chart(f, app, graph_row[1]);
-    draw_latency_chart(f, app, graph_row[2]);
+    if area.width >= 130 {
+        let graphs = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(stack[0]);
+        draw_load_chart(f, app, graphs[0]);
+        draw_throughput_chart(f, app, graphs[1]);
+    } else {
+        draw_load_chart(f, app, stack[0]);
+    }
 
-    let mid = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-        .split(rows[1]);
-    app.fleet_rect = mid[0];
-    draw_nodes_table(f, app, mid[0], app.focus == FocusPane::Fleet);
-    draw_cache_tiers(f, app, mid[1]);
+    app.fleet_rect = stack[1];
+    draw_nodes_table(f, app, stack[1], app.focus == FocusPane::Fleet);
 
-    let bot = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(rows[2]);
-    app.events_rect = bot[0];
-    draw_event_stream(f, app, bot[0], app.focus == FocusPane::Events);
-    app.transfers_rect = bot[1];
-    draw_transfers_panel(f, app, bot[1], app.focus == FocusPane::Transfers);
+    app.transfers_rect = stack[2];
+    draw_transfers_panel(f, app, stack[2], app.focus == FocusPane::Transfers);
+
+    app.events_rect = stack[3];
+    draw_event_stream(f, app, stack[3], app.focus == FocusPane::Events);
 }
 
-/// `[2] Metrics`: Full-screen 2x2 Grafana high-res Braille chart grid!
+/// `[2] Metrics`: Grafana Braille graph wall (stacks 4-tall vertically on narrow terminals, 2x2 on wide).
 fn draw_metrics_tab(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    if area.width < 110 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+            ])
+            .split(area);
+        draw_load_chart(f, app, rows[0]);
+        draw_ram_chart(f, app, rows[1]);
+        draw_throughput_chart(f, app, rows[2]);
+        draw_latency_chart(f, app, rows[3]);
+        return;
+    }
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -1324,50 +1349,70 @@ fn draw_metrics_tab(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
     draw_latency_chart(f, app, bot[1]);
 }
 
-/// `[3] Fleet`: Fleet table + Selected Node live Braille graph + Hardware Inspector.
+/// `[3] Fleet`: Vertically stacked Fleet table + Live Node Telemetry graph + Inspector & Cache.
 fn draw_fleet_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(area);
-    app.fleet_rect = cols[0];
-    draw_nodes_table(f, app, cols[0], true);
-
-    let right = Layout::default()
+    let fleet_height = (app.total_fleet_rows() as u16 + 3).clamp(7, 13);
+    let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-        .split(cols[1]);
-    draw_selected_node_chart(f, app, right[0]);
-    draw_selected_inspector(f, app, right[1]);
+        .constraints([
+            Constraint::Length(fleet_height),
+            Constraint::Percentage(40),
+            Constraint::Min(8),
+        ])
+        .split(area);
+
+    app.fleet_rect = rows[0];
+    draw_nodes_table(f, app, rows[0], true);
+    draw_selected_node_chart(f, app, rows[1]);
+
+    if area.width >= 110 {
+        let bot = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(rows[2]);
+        draw_selected_inspector(f, app, bot[0]);
+        draw_cache_tiers(f, app, bot[1]);
+    } else {
+        draw_selected_inspector(f, app, rows[2]);
+    }
 }
 
-/// `[4] Transfers`: Throughput Braille Graph + Tiered Cache BarChart + Full Transfers ledger.
+/// `[4] Transfers`: Vertically stacked Throughput graph + Cache Waterfall/BarChart + Transfers ledger.
 fn draw_transfers_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .constraints([
+            Constraint::Percentage(30),
+            Constraint::Length(9),
+            Constraint::Min(8),
+        ])
         .split(area);
 
-    let top = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(rows[0]);
-    draw_throughput_chart(f, app, top[0]);
-    draw_cache_barchart(f, app, top[1]);
+    draw_throughput_chart(f, app, rows[0]);
+    if area.width >= 110 {
+        let mid = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[1]);
+        draw_cache_tiers(f, app, mid[0]);
+        draw_cache_barchart(f, app, mid[1]);
+    } else {
+        draw_cache_tiers(f, app, rows[1]);
+    }
 
-    app.transfers_rect = rows[1];
-    draw_transfers_panel(f, app, rows[1], true);
+    app.transfers_rect = rows[2];
+    draw_transfers_panel(f, app, rows[2], true);
 }
 
-/// `[5] Logs`: Full-height SSE Event Stream + Recent Jobs.
+/// `[5] Logs`: Vertically stacked Live SSE Event Stream + Recent Jobs.
 fn draw_logs_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
         .split(area);
-    app.events_rect = cols[0];
-    draw_event_stream(f, app, cols[0], true);
-    draw_jobs_panel(f, app, cols[1]);
+    app.events_rect = rows[0];
+    draw_event_stream(f, app, rows[0], true);
+    draw_jobs_panel(f, app, rows[1]);
 }
 
 // ============================================================================
