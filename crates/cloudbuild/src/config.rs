@@ -367,6 +367,13 @@ pub struct ProjectCloudConfig {
     pub enabled: Option<bool>,
     pub image: Option<String>,
     pub instance: Option<String>,
+    /// Route strictly to Cloudflare Containers (never self-hosted Macs/LAN peers).
+    pub cloud: Option<bool>,
+    pub node: Option<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 pub fn config_path() -> Result<PathBuf> {
@@ -462,10 +469,18 @@ impl Config {
     }
 }
 
-/// Read optional `[cloud]` settings from the nearest `.cargo/config.toml` above `cwd`.
+/// Read optional project cloudbuild config from the nearest `.cloudbuild.toml`
+/// (or `[cloud]` section in `.cargo/config.toml`) walking up from `cwd`.
 pub fn load_project_cloud_config(cwd: &Path) -> Option<ProjectCloudConfig> {
     let mut cur = Some(cwd);
     while let Some(dir) = cur {
+        let cb_toml = dir.join(".cloudbuild.toml");
+        if cb_toml.is_file()
+            && let Ok(text) = fs::read_to_string(&cb_toml)
+            && let Ok(parsed) = toml::from_str::<ProjectCloudConfig>(&text)
+        {
+            return Some(parsed);
+        }
         let candidate = dir.join(".cargo").join("config.toml");
         if candidate.is_file()
             && let Ok(text) = fs::read_to_string(&candidate)

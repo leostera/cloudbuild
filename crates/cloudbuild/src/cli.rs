@@ -89,6 +89,10 @@ struct Cli {
     #[arg(long = "min-ram-mb", global = true)]
     min_ram_mb: Option<u64>,
 
+    /// Force execution on Cloudflare Containers only (never routes to personal Macs or LAN peers).
+    #[arg(long, global = true)]
+    cloud: bool,
+
     /// Disable automatic Cloudflare Container fallback when no mesh agent matches.
     #[arg(long = "no-container", global = true)]
     no_container: bool,
@@ -102,20 +106,57 @@ struct Cli {
 }
 
 impl Cli {
-    fn route_constraints(&self) -> Result<RouteConstraints> {
-        let node = self.node.as_deref().map(NodeId::parse).transpose()?;
-        let require_tags = self
+    fn route_constraints(
+        &self,
+        project_cfg: Option<&crate::config::ProjectCloudConfig>,
+    ) -> Result<RouteConstraints> {
+        let cloud_only = self.cloud
+            || (self.node.is_none() && project_cfg.and_then(|p| p.cloud).unwrap_or(false));
+        if cloud_only && self.no_container {
+            anyhow::bail!("--cloud cannot be combined with --no-container");
+        }
+        let node_str = self.node.as_deref().or_else(|| {
+            if cloud_only {
+                None
+            } else {
+                project_cfg.and_then(|p| p.node.as_deref())
+            }
+        });
+        let node = node_str.map(NodeId::parse).transpose()?;
+
+        let mut require_tags = self
             .require_tags
             .iter()
             .filter(|s| !s.trim().is_empty())
             .map(CapabilityTag::parse)
             .collect::<Result<Vec<_>, _>>()?;
-        let os = self.os.as_deref().map(str::parse::<OsKind>).transpose()?;
-        let arch = self
+        if let Some(proj) = project_cfg {
+            for t in &proj.tags {
+                if !t.trim().is_empty() {
+                    let tag = CapabilityTag::parse(t)?;
+                    if !require_tags.contains(&tag) {
+                        require_tags.push(tag);
+                    }
+                }
+            }
+        }
+        if cloud_only {
+            let container_tag = CapabilityTag::parse("container")?;
+            if !require_tags.contains(&container_tag) {
+                require_tags.push(container_tag);
+            }
+        }
+
+        let os_str = self
+            .os
+            .as_deref()
+            .or_else(|| project_cfg.and_then(|p| p.os.as_deref()));
+        let arch_str = self
             .arch
             .as_deref()
-            .map(str::parse::<ArchKind>)
-            .transpose()?;
+            .or_else(|| project_cfg.and_then(|p| p.arch.as_deref()));
+        let os = os_str.map(str::parse::<OsKind>).transpose()?;
+        let arch = arch_str.map(str::parse::<ArchKind>).transpose()?;
         Ok(RouteConstraints {
             node,
             require_tags,
@@ -536,7 +577,9 @@ async fn run() -> Result<i32> {
 
     let cli = Cli::parse_from(cli_args);
     let json = cli.json;
-    let constraints = cli.route_constraints()?;
+    let cwd_for_cfg = std::env::current_dir().unwrap_or_default();
+    let project_cfg = load_project_cloud_config(&cwd_for_cfg);
+    let constraints = cli.route_constraints(project_cfg.as_ref())?;
 
     match cli.command {
         Commands::Serve {
