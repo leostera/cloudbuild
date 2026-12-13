@@ -28,7 +28,7 @@ use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Axis, Bar, BarChart, BarGroup, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, Gauge,
-    GraphType, LegendPosition, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
+    GraphType, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 use serde::Serialize;
 use tokio::net::TcpStream;
@@ -395,11 +395,17 @@ impl DashApp {
         }
     }
 
-    fn record_transfer_bytes(&mut self, tr: &TransferRecord, delta: u64) {
+    fn record_transfer_bytes(&mut self, tr: &TransferRecord, delta: u64, is_update: bool) {
         if delta == 0 {
             return;
         }
         self.total_transferred_bytes = self.total_transferred_bytes.saturating_add(delta);
+        // Only plot live traffic on the per-second throughput curve (avoid giant fake startup spike
+        // from replaying historical transfers that completed minutes ago).
+        let age_ms = now_ms().saturating_sub(tr.ts_epoch_ms);
+        if !is_update && age_ms > 5_000 {
+            return;
+        }
         if tr.kind == "cache" {
             self.cache_bytes_bucket = self.cache_bytes_bucket.saturating_add(delta);
         } else if tr.from == "local" {
@@ -413,11 +419,11 @@ impl DashApp {
         if let Some(pos) = self.transfers.iter().position(|t| t.id == tr.id) {
             let prev_bytes = self.transfers[pos].bytes;
             if tr.bytes > prev_bytes {
-                self.record_transfer_bytes(&tr, tr.bytes - prev_bytes);
+                self.record_transfer_bytes(&tr, tr.bytes - prev_bytes, true);
             }
             self.transfers[pos] = tr;
         } else {
-            self.record_transfer_bytes(&tr, tr.bytes);
+            self.record_transfer_bytes(&tr, tr.bytes, false);
             if self.transfers.len() >= MAX_DISPLAY_TRANSFERS {
                 self.transfers.pop_back();
             }
@@ -454,12 +460,11 @@ impl DashApp {
                 self.table_state.select(Some((cur + step) % len));
             }
             (ActiveTab::Logs, _) | (ActiveTab::Overview, FocusPane::Events) => {
-                let max = self.events.len().saturating_sub(1);
-                self.event_scroll = (self.event_scroll + step).min(max);
+                // Tail-ordered (latest at bottom): down moves closer to live bottom (scroll -> 0)
+                self.event_scroll = self.event_scroll.saturating_sub(step);
             }
             (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
-                let max = self.transfers.len().saturating_sub(1);
-                self.transfer_scroll = (self.transfer_scroll + step).min(max);
+                self.transfer_scroll = self.transfer_scroll.saturating_sub(step);
             }
             (ActiveTab::Metrics, _) => {
                 let len = self.total_fleet_rows();
@@ -487,10 +492,13 @@ impl DashApp {
                 self.table_state.select(Some(next));
             }
             (ActiveTab::Logs, _) | (ActiveTab::Overview, FocusPane::Events) => {
-                self.event_scroll = self.event_scroll.saturating_sub(step);
+                // Tail-ordered (latest at bottom): up scrolls back into older history
+                let max = self.events.len().saturating_sub(1);
+                self.event_scroll = (self.event_scroll + step).min(max);
             }
             (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
-                self.transfer_scroll = self.transfer_scroll.saturating_sub(step);
+                let max = self.transfers.len().saturating_sub(1);
+                self.transfer_scroll = (self.transfer_scroll + step).min(max);
             }
             (ActiveTab::Metrics, _) => {
                 let len = self.total_fleet_rows();
@@ -515,10 +523,10 @@ impl DashApp {
                 }
             }
             (ActiveTab::Logs, _) | (ActiveTab::Overview, FocusPane::Events) => {
-                self.event_scroll = 0;
+                self.event_scroll = self.events.len().saturating_sub(1);
             }
             (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
-                self.transfer_scroll = 0;
+                self.transfer_scroll = self.transfers.len().saturating_sub(1);
             }
             (ActiveTab::Metrics, _) => {}
         }
@@ -533,10 +541,10 @@ impl DashApp {
                 }
             }
             (ActiveTab::Logs, _) | (ActiveTab::Overview, FocusPane::Events) => {
-                self.event_scroll = self.events.len().saturating_sub(1);
+                self.event_scroll = 0;
             }
             (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
-                self.transfer_scroll = self.transfers.len().saturating_sub(1);
+                self.transfer_scroll = 0;
             }
             (ActiveTab::Metrics, _) => {}
         }
@@ -1222,7 +1230,7 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
             Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" · ☁ {cloud_run}/{}", app.containers.len()),
+            format!(" · cloud {cloud_run}/{}", app.containers.len()),
             Style::default().fg(if cloud_run > 0 { ACCENT } else { MUTED }),
         ),
     ]))
@@ -1275,37 +1283,75 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
     f.render_widget(spark, cols[3]);
 }
 
-/// Overview: Clean vertical stack of full-width panels (no squished wide boxes!).
+/// Overview: 3-column Grafana vertical-stack layout (Compute & Fleet | Network & Cache | Live Activity).
 fn draw_overview(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
-    let fleet_height = (app.total_fleet_rows() as u16 + 3).clamp(6, 11);
+    if area.width >= 120 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Percentage(33),
+                Constraint::Percentage(33),
+            ])
+            .split(area);
 
+        // Column 1: Compute & Fleet (Load + RAM % + Fleet table)
+        let fleet_h = (app.total_fleet_rows() as u16 + 3).clamp(6, 12);
+        let col1 = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(36),
+                Constraint::Percentage(32),
+                Constraint::Min(fleet_h),
+            ])
+            .split(cols[0]);
+        draw_load_chart(f, app, col1[0]);
+        draw_ram_chart(f, app, col1[1]);
+        app.fleet_rect = col1[2];
+        draw_nodes_table(f, app, col1[2], app.focus == FocusPane::Fleet);
+
+        // Column 2: Network & Cache (I/O + RTT Latency + Tiered Cache Waterfall)
+        let cache_h = (app.tiers.len() as u16 + 2).clamp(6, 10);
+        let col2 = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(36),
+                Constraint::Percentage(36),
+                Constraint::Min(cache_h),
+            ])
+            .split(cols[1]);
+        draw_throughput_chart(f, app, col2[0]);
+        draw_latency_chart(f, app, col2[1]);
+        draw_cache_tiers(f, app, col2[2]);
+
+        // Column 3: Live Activity (Data Transfers + Live Stream — both latest at bottom!)
+        let col3 = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(cols[2]);
+        app.transfers_rect = col3[0];
+        draw_transfers_panel(f, app, col3[0], app.focus == FocusPane::Transfers);
+        app.events_rect = col3[1];
+        draw_event_stream(f, app, col3[1], app.focus == FocusPane::Events);
+        return;
+    }
+
+    // Narrow fallback: clean single vertical stack
+    let fleet_height = (app.total_fleet_rows() as u16 + 3).clamp(6, 10);
     let stack = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(30), // 1. Live Graphs (full-width or 2-up on ultrawide)
-            Constraint::Length(fleet_height), // 2. Full-width Mesh Fleet table
-            Constraint::Percentage(24), // 3. Full-width Data Transfers (from -> to)
-            Constraint::Min(6),         // 4. Full-width Live Stream
+            Constraint::Percentage(28),
+            Constraint::Length(fleet_height),
+            Constraint::Percentage(24),
+            Constraint::Min(6),
         ])
         .split(area);
-
-    if area.width >= 130 {
-        let graphs = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(stack[0]);
-        draw_load_chart(f, app, graphs[0]);
-        draw_throughput_chart(f, app, graphs[1]);
-    } else {
-        draw_load_chart(f, app, stack[0]);
-    }
-
+    draw_load_chart(f, app, stack[0]);
     app.fleet_rect = stack[1];
     draw_nodes_table(f, app, stack[1], app.focus == FocusPane::Fleet);
-
     app.transfers_rect = stack[2];
     draw_transfers_panel(f, app, stack[2], app.focus == FocusPane::Transfers);
-
     app.events_rect = stack[3];
     draw_event_stream(f, app, stack[3], app.focus == FocusPane::Events);
 }
@@ -1425,6 +1471,23 @@ struct PlotSeries {
     pts: Vec<(f64, f64)>,
 }
 
+fn chart_block_with_legend(title: impl Into<String>, legend: &[(String, Color)]) -> Block<'static> {
+    let mut b = rounded_block(title, false);
+    if !legend.is_empty() {
+        let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+        for (i, (lbl, color)) in legend.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled("  ", Style::default().fg(MUTED)));
+            }
+            spans.push(Span::styled("● ", Style::default().fg(*color)));
+            spans.push(Span::styled(lbl.clone(), Style::default().fg(TEXT_SUB)));
+        }
+        spans.push(Span::raw(" "));
+        b = b.title_bottom(Line::from(spans));
+    }
+    b
+}
+
 fn draw_load_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
     let series_owned: Vec<PlotSeries> = app
         .node_load_series
@@ -1435,6 +1498,10 @@ fn draw_load_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
             color: SERIES_COLORS[i % SERIES_COLORS.len()],
             pts: s.as_xy(),
         })
+        .collect();
+    let legend: Vec<(String, Color)> = series_owned
+        .iter()
+        .map(|s| (s.label.clone(), s.color))
         .collect();
 
     let max_y = app
@@ -1449,7 +1516,6 @@ fn draw_load_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .iter()
         .map(|s| {
             Dataset::default()
-                .name(s.label.as_str())
                 .marker(symbols::Marker::Braille)
                 .graph_type(GraphType::Line)
                 .style(Style::default().fg(s.color))
@@ -1458,7 +1524,7 @@ fn draw_load_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .collect();
 
     let chart = Chart::new(datasets)
-        .block(rounded_block(" Cluster Load (1m avg · 60s) ", false))
+        .block(chart_block_with_legend(" Cluster Load (1m) ", &legend))
         .x_axis(time_x_axis())
         .y_axis(
             Axis::default()
@@ -1470,8 +1536,7 @@ fn draw_load_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                     Line::from(format!("{max_y:.0}")),
                 ]),
         )
-        .legend_position(Some(LegendPosition::TopLeft))
-        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+        .legend_position(None);
     f.render_widget(chart, area);
 }
 
@@ -1486,12 +1551,15 @@ fn draw_ram_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
             pts: s.as_xy(),
         })
         .collect();
+    let legend: Vec<(String, Color)> = series_owned
+        .iter()
+        .map(|s| (s.label.clone(), s.color))
+        .collect();
 
     let datasets: Vec<Dataset> = series_owned
         .iter()
         .map(|s| {
             Dataset::default()
-                .name(s.label.as_str())
                 .marker(symbols::Marker::Braille)
                 .graph_type(GraphType::Line)
                 .style(Style::default().fg(s.color))
@@ -1500,7 +1568,7 @@ fn draw_ram_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .collect();
 
     let chart = Chart::new(datasets)
-        .block(rounded_block(" Memory Utilization (% · 60s) ", false))
+        .block(chart_block_with_legend(" Memory Utilization (%) ", &legend))
         .x_axis(time_x_axis())
         .y_axis(
             Axis::default()
@@ -1508,8 +1576,7 @@ fn draw_ram_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                 .bounds([0.0, 100.0])
                 .labels([Line::from("0%"), Line::from("50%"), Line::from("100%")]),
         )
-        .legend_position(Some(LegendPosition::TopLeft))
-        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+        .legend_position(None);
     f.render_widget(chart, area);
 }
 
@@ -1526,34 +1593,42 @@ fn draw_throughput_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) 
         .max(64.0)
         * 1.15;
 
-    let up_lbl = format!(
-        "↑ Up {}/s",
-        format_bytes((app.up_kib_series.last() * 1024.0) as u64)
-    );
-    let dn_lbl = format!(
-        "↓ Down {}/s",
-        format_bytes((app.down_kib_series.last() * 1024.0) as u64)
-    );
-    let ca_lbl = format!(
-        "⚡ Cache {}/s",
-        format_bytes((app.cache_kib_series.last() * 1024.0) as u64)
-    );
+    let legend = vec![
+        (
+            format!(
+                "↑ {}",
+                format_bytes((app.up_kib_series.last() * 1024.0) as u64)
+            ),
+            CYAN,
+        ),
+        (
+            format!(
+                "↓ {}",
+                format_bytes((app.down_kib_series.last() * 1024.0) as u64)
+            ),
+            MAGENTA,
+        ),
+        (
+            format!(
+                "cache {}",
+                format_bytes((app.cache_kib_series.last() * 1024.0) as u64)
+            ),
+            GREEN,
+        ),
+    ];
 
     let datasets = vec![
         Dataset::default()
-            .name(up_lbl)
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
             .style(Style::default().fg(CYAN))
             .data(&up_pts),
         Dataset::default()
-            .name(dn_lbl)
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
             .style(Style::default().fg(MAGENTA))
             .data(&down_pts),
         Dataset::default()
-            .name(ca_lbl)
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
             .style(Style::default().fg(GREEN))
@@ -1561,7 +1636,7 @@ fn draw_throughput_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) 
     ];
 
     let chart = Chart::new(datasets)
-        .block(rounded_block(" Network & Cache I/O (60s) ", false))
+        .block(chart_block_with_legend(" Network & Cache I/O ", &legend))
         .x_axis(time_x_axis())
         .y_axis(
             Axis::default()
@@ -1573,8 +1648,7 @@ fn draw_throughput_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) 
                     Line::from(format_bytes((max_y * 1024.0) as u64)),
                 ]),
         )
-        .legend_position(Some(LegendPosition::TopLeft))
-        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+        .legend_position(None);
     f.render_widget(chart, area);
 }
 
@@ -1597,6 +1671,10 @@ fn draw_latency_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
             pts: app.hub_rtt_series.as_xy(),
         });
     }
+    let legend: Vec<(String, Color)> = series_owned
+        .iter()
+        .map(|s| (s.label.clone(), s.color))
+        .collect();
 
     let max_y = app
         .peer_rtt_series
@@ -1610,7 +1688,6 @@ fn draw_latency_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .iter()
         .map(|s| {
             Dataset::default()
-                .name(s.label.as_str())
                 .marker(symbols::Marker::Braille)
                 .graph_type(GraphType::Line)
                 .style(Style::default().fg(s.color))
@@ -1619,7 +1696,7 @@ fn draw_latency_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .collect();
 
     let chart = Chart::new(datasets)
-        .block(rounded_block(" Mesh RTT Latency (ms · 60s) ", false))
+        .block(chart_block_with_legend(" Mesh RTT Latency (ms) ", &legend))
         .x_axis(time_x_axis())
         .y_axis(
             Axis::default()
@@ -1631,8 +1708,7 @@ fn draw_latency_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                     Line::from(format!("{max_y:.0}ms")),
                 ]),
         )
-        .legend_position(Some(LegendPosition::TopLeft))
-        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+        .legend_position(None);
     f.render_widget(chart, area);
 }
 
@@ -1685,15 +1761,15 @@ fn draw_selected_node_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rec
             .unwrap_or(0.0)
     );
 
+    let legend = vec![(load_lbl, ACCENT), (ram_lbl, CYAN)];
+
     let datasets = vec![
         Dataset::default()
-            .name(load_lbl)
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
             .style(Style::default().fg(ACCENT))
             .data(&load_pts),
         Dataset::default()
-            .name(ram_lbl)
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
             .style(Style::default().fg(CYAN))
@@ -1701,7 +1777,10 @@ fn draw_selected_node_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rec
     ];
 
     let chart = Chart::new(datasets)
-        .block(rounded_block(format!(" Live Telemetry · {id} "), false))
+        .block(chart_block_with_legend(
+            format!(" Live Telemetry · {id} "),
+            &legend,
+        ))
         .x_axis(time_x_axis())
         .y_axis(
             Axis::default()
@@ -1713,8 +1792,7 @@ fn draw_selected_node_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rec
                     Line::from(format!("{max_y:.0}")),
                 ]),
         )
-        .legend_position(Some(LegendPosition::TopLeft))
-        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+        .legend_position(None);
     f.render_widget(chart, area);
 }
 
@@ -1777,18 +1855,27 @@ fn time_x_axis() -> Axis<'static> {
 // ============================================================================
 
 fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, focused: bool) {
-    let header_cells = [
-        "NODE",
-        "STATUS",
-        "LATENCY",
-        "PLATFORM",
-        "SLOTS",
-        "RAM",
-        "LOAD",
-        "ROLES / TAGS",
-    ]
-    .into_iter()
-    .map(|h| Cell::from(h).style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)));
+    let compact = area.width < 88;
+    let header_cells: Vec<Cell> = if compact {
+        ["NODE", "STATUS", "LATENCY", "SLOTS", "RAM", "LOAD"]
+            .into_iter()
+            .map(|h| Cell::from(h).style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)))
+            .collect()
+    } else {
+        [
+            "NODE",
+            "STATUS",
+            "LATENCY",
+            "PLATFORM",
+            "SLOTS",
+            "RAM",
+            "LOAD",
+            "ROLES / TAGS",
+        ]
+        .into_iter()
+        .map(|h| Cell::from(h).style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)))
+        .collect()
+    };
     let header = Row::new(header_cells).height(1);
 
     let mut rows: Vec<Row> = app
@@ -1821,23 +1908,32 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, f
                 ("hub".to_owned(), Style::default().fg(MUTED))
             };
 
-            let active = n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
-            let max_c = n.capabilities.max_concurrency.max(1);
-            let filled = (active as usize).min(max_c as usize);
-            let empty = (max_c as usize).saturating_sub(filled);
-            let slots = format!(
-                "{}{} {active}/{max_c}",
-                "█".repeat(filled),
-                "░".repeat(empty)
-            );
-            let slots_style = if active > 0 {
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD)
+            let (slots, slots_style) = if !n.online {
+                ("-".to_owned(), Style::default().fg(MUTED))
             } else {
-                Style::default().fg(MUTED)
+                let active = n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
+                let max_c = n.capabilities.max_concurrency.max(1);
+                let text = if compact {
+                    format!("{active}/{max_c}")
+                } else {
+                    let filled = (active as usize).min(max_c as usize);
+                    let empty = (max_c as usize).saturating_sub(filled);
+                    format!(
+                        "{}{} {active}/{max_c}",
+                        "█".repeat(filled),
+                        "░".repeat(empty)
+                    )
+                };
+                let style = if active > 0 {
+                    Style::default().fg(YELLOW).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(MUTED)
+                };
+                (text, style)
             };
 
             let ram = match &n.telemetry {
-                Some(t) if n.capabilities.total_memory_mb > 0 => format!(
+                Some(t) if n.online && n.capabilities.total_memory_mb > 0 => format!(
                     "{:.0}/{:.0}G",
                     t.free_memory_mb as f64 / 1024.0,
                     n.capabilities.total_memory_mb as f64 / 1024.0
@@ -1862,41 +1958,52 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, f
                 _ => ("-".to_owned(), Style::default().fg(MUTED)),
             };
 
-            let mut roles = Vec::new();
-            if n.capabilities.storage.is_some() {
-                roles.push("storage".to_owned());
-            }
-            if n.capabilities.relay.is_some() {
-                roles.push("relay".to_owned());
-            }
-            for t in n.capabilities.tags.iter().take(3) {
-                if !roles.iter().any(|r| r == t.as_str()) {
-                    roles.push(t.as_str().to_owned());
-                }
-            }
-            let roles_str = if roles.is_empty() {
-                "-".to_owned()
-            } else {
-                roles.join(", ")
-            };
-
             let name_style = if n.online {
                 Style::default().fg(TEXT_HI).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(MUTED)
             };
 
-            Row::new(vec![
-                Cell::from(n.node_id.as_str()).style(name_style),
-                Cell::from(status_text).style(status_style),
-                Cell::from(lat_text).style(lat_style),
-                Cell::from(format!("{}/{}", n.capabilities.os, n.capabilities.arch))
-                    .style(Style::default().fg(TEXT_SUB)),
-                Cell::from(slots).style(slots_style),
-                Cell::from(ram).style(Style::default().fg(TEXT_SUB)),
-                Cell::from(load).style(load_style),
-                Cell::from(roles_str).style(Style::default().fg(MUTED)),
-            ])
+            if compact {
+                Row::new(vec![
+                    Cell::from(n.node_id.as_str()).style(name_style),
+                    Cell::from(status_text).style(status_style),
+                    Cell::from(lat_text).style(lat_style),
+                    Cell::from(slots).style(slots_style),
+                    Cell::from(ram).style(Style::default().fg(TEXT_SUB)),
+                    Cell::from(load).style(load_style),
+                ])
+            } else {
+                let mut roles = Vec::new();
+                if n.capabilities.storage.is_some() {
+                    roles.push("storage".to_owned());
+                }
+                if n.capabilities.relay.is_some() {
+                    roles.push("relay".to_owned());
+                }
+                for t in n.capabilities.tags.iter().take(3) {
+                    if !roles.iter().any(|r| r == t.as_str()) {
+                        roles.push(t.as_str().to_owned());
+                    }
+                }
+                let roles_str = if roles.is_empty() {
+                    "-".to_owned()
+                } else {
+                    roles.join(", ")
+                };
+
+                Row::new(vec![
+                    Cell::from(n.node_id.as_str()).style(name_style),
+                    Cell::from(status_text).style(status_style),
+                    Cell::from(lat_text).style(lat_style),
+                    Cell::from(format!("{}/{}", n.capabilities.os, n.capabilities.arch))
+                        .style(Style::default().fg(TEXT_SUB)),
+                    Cell::from(slots).style(slots_style),
+                    Cell::from(ram).style(Style::default().fg(TEXT_SUB)),
+                    Cell::from(load).style(load_style),
+                    Cell::from(roles_str).style(Style::default().fg(MUTED)),
+                ])
+            }
         })
         .collect();
 
@@ -1915,26 +2022,39 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, f
             None => "cloud".to_owned(),
         };
         let slots = if is_running {
-            format!("█ {}/1", c.active_sessions)
+            format!("{}/1", c.active_sessions)
         } else {
-            "░ 0/1".to_owned()
+            "0/1".to_owned()
         };
-        rows.push(Row::new(vec![
-            Cell::from(format!("☁ {}", c.workspace_id))
-                .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Cell::from(st_text).style(st_style),
-            Cell::from(lat).style(Style::default().fg(MUTED)),
-            Cell::from("linux/x86_64").style(Style::default().fg(TEXT_SUB)),
-            Cell::from(slots).style(if is_running {
-                Style::default().fg(YELLOW)
-            } else {
-                Style::default().fg(MUTED)
-            }),
-            Cell::from("cf").style(Style::default().fg(MUTED)),
-            Cell::from("-").style(Style::default().fg(MUTED)),
-            Cell::from(format!("cloudflare-container ({} jobs)", c.total_jobs))
-                .style(Style::default().fg(MUTED)),
-        ]));
+        let slot_style = if is_running {
+            Style::default().fg(YELLOW)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        if compact {
+            rows.push(Row::new(vec![
+                Cell::from(format!("cf:{}", c.workspace_id))
+                    .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Cell::from(st_text).style(st_style),
+                Cell::from(lat).style(Style::default().fg(MUTED)),
+                Cell::from(slots).style(slot_style),
+                Cell::from("cf").style(Style::default().fg(MUTED)),
+                Cell::from("-").style(Style::default().fg(MUTED)),
+            ]));
+        } else {
+            rows.push(Row::new(vec![
+                Cell::from(format!("cf:{}", c.workspace_id))
+                    .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Cell::from(st_text).style(st_style),
+                Cell::from(lat).style(Style::default().fg(MUTED)),
+                Cell::from("linux/x86_64").style(Style::default().fg(TEXT_SUB)),
+                Cell::from(slots).style(slot_style),
+                Cell::from("cf").style(Style::default().fg(MUTED)),
+                Cell::from("-").style(Style::default().fg(MUTED)),
+                Cell::from(format!("cloudflare-container ({} jobs)", c.total_jobs))
+                    .style(Style::default().fg(MUTED)),
+            ]));
+        }
     }
 
     let title = if app.containers.is_empty() {
@@ -1947,9 +2067,17 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, f
         )
     };
 
-    let table = Table::new(
-        rows,
-        [
+    let widths: Vec<Constraint> = if compact {
+        vec![
+            Constraint::Length(12),
+            Constraint::Length(9),
+            Constraint::Length(9),
+            Constraint::Length(5),
+            Constraint::Length(8),
+            Constraint::Min(5),
+        ]
+    } else {
+        vec![
             Constraint::Length(13),
             Constraint::Length(10),
             Constraint::Length(10),
@@ -1958,12 +2086,14 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, f
             Constraint::Length(8),
             Constraint::Length(6),
             Constraint::Min(12),
-        ],
-    )
-    .header(header)
-    .block(rounded_block(title, focused))
-    .row_highlight_style(Style::default().bg(ROW_HI_BG).add_modifier(Modifier::BOLD))
-    .highlight_symbol("▸ ");
+        ]
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(rounded_block(title, focused))
+        .row_highlight_style(Style::default().bg(ROW_HI_BG).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▸ ");
 
     f.render_stateful_widget(table, area, &mut app.table_state);
 }
@@ -2180,10 +2310,16 @@ fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, f
             Style::default().fg(MUTED),
         ))]
     } else {
-        app.transfers
+        // Tail-ordered: oldest at top -> latest at bottom!
+        let mut window: Vec<&TransferRecord> = app
+            .transfers
             .iter()
             .skip(app.transfer_scroll)
             .take(max_lines)
+            .collect();
+        window.reverse();
+        window
+            .into_iter()
             .map(|tr| {
                 let (icon, icon_color) = match tr.status.as_str() {
                     "active" => ("▶", YELLOW),
@@ -2245,10 +2381,15 @@ fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, f
             .collect()
     };
 
-    let title = if active_count > 0 {
-        format!(" Data Transfers · {active_count} active ")
+    let scroll_hint = if app.transfer_scroll > 0 {
+        format!(" ↑{} ", app.transfer_scroll)
     } else {
-        format!(" Data Transfers ({}) ", app.transfers.len())
+        String::new()
+    };
+    let title = if active_count > 0 {
+        format!(" Data Transfers · {active_count} active{scroll_hint} ")
+    } else {
+        format!(" Data Transfers ({}){scroll_hint} ", app.transfers.len())
     };
 
     let p = Paragraph::new(lines).block(rounded_block(title, focused));
@@ -2270,10 +2411,15 @@ fn draw_event_stream(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, focu
             Style::default().fg(MUTED),
         ))]
     } else {
-        filtered
+        // Tail-ordered: oldest at top -> latest at bottom!
+        let mut window: Vec<&MeshEvent> = filtered
             .into_iter()
             .skip(app.event_scroll)
             .take(max_lines)
+            .collect();
+        window.reverse();
+        window
+            .into_iter()
             .map(|ev| {
                 let ts = format_hms(ev.ts_epoch_ms);
                 let (tag, color) = match ev.kind.as_str() {
@@ -2296,7 +2442,7 @@ fn draw_event_stream(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, focu
                         format!("[{tag}] "),
                         Style::default().fg(color).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("{:<11} ", ev.source), Style::default().fg(TEXT_HI)),
+                    Span::styled(format!("{:<10} ", ev.source), Style::default().fg(TEXT_HI)),
                     Span::styled(ev.message.clone(), Style::default().fg(msg_color)),
                 ])
             })
