@@ -204,7 +204,8 @@ impl ActionExecutor for MeshActionExecutor {
         let input_fetch_start = SystemTime::now();
 
         // Retry transiently when a burst (e.g. `bazel --jobs=32`) momentarily saturates peer slots.
-        const CONNECT_BACKOFF_MS: [u64; 6] = [250, 500, 1_000, 1_500, 2_000, 2_500];
+        const CONNECT_BACKOFF_MS: [u64; 9] =
+            [250, 500, 1_000, 1_500, 2_000, 2_500, 3_000, 3_000, 3_000];
         let mut rpc_opt = None;
         let mut last_err = None;
         for (attempt, delay_ms) in CONNECT_BACKOFF_MS

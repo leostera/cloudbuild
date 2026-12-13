@@ -1138,13 +1138,32 @@ fn build_exec_command(
         .env("CLOUDBUILD", "local")
         .env("CARGO_CLOUD", "local");
     #[cfg(target_os = "macos")]
-    if !params.env.contains_key("DEVELOPER_DIR")
-        && std::env::var_os("DEVELOPER_DIR").is_none()
-        && let Some(dev_dir) = detect_macos_developer_dir()
     {
-        cmd.env("DEVELOPER_DIR", dev_dir);
+        if params
+            .env
+            .get("DEVELOPER_DIR")
+            .is_none_or(|v| v.trim().is_empty())
+            && std::env::var_os("DEVELOPER_DIR").is_none()
+            && let Some(dev_dir) = detect_macos_developer_dir()
+        {
+            cmd.env("DEVELOPER_DIR", dev_dir);
+        }
+        if params
+            .env
+            .get("SDKROOT")
+            .is_none_or(|v| v.trim().is_empty())
+            && std::env::var_os("SDKROOT").is_none()
+            && let Some(sdkroot) = detect_macos_sdkroot()
+        {
+            cmd.env("SDKROOT", sdkroot);
+        }
     }
     for (k, v) in &params.env {
+        // Don't clobber auto-populated macOS Xcode/SDK env vars with empty strings.
+        #[cfg(target_os = "macos")]
+        if (k == "DEVELOPER_DIR" || k == "SDKROOT") && v.trim().is_empty() {
+            continue;
+        }
         cmd.env(k, v);
     }
     cmd
@@ -1168,6 +1187,34 @@ fn detect_macos_developer_dir() -> Option<&'static str> {
             for fallback in [
                 "/Applications/Xcode.app/Contents/Developer",
                 "/Library/Developer/CommandLineTools",
+            ] {
+                if Path::new(fallback).is_dir() {
+                    return Some(fallback.to_owned());
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_sdkroot() -> Option<&'static str> {
+    static SDKROOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SDKROOT
+        .get_or_init(|| {
+            if let Ok(out) = std::process::Command::new("xcrun")
+                .args(["--sdk", "macosx", "--show-sdk-path"])
+                .output()
+                && out.status.success()
+            {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !p.is_empty() && Path::new(&p).is_dir() {
+                    return Some(p);
+                }
+            }
+            for fallback in [
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
             ] {
                 if Path::new(fallback).is_dir() {
                     return Some(fallback.to_owned());
