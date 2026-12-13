@@ -1,13 +1,17 @@
-//! `cloudbuild dash` — Real-time streaming Build Mesh TUI (ratatui + crossterm)
-//! and `--json` live NDJSON event + transfer stream.
+//! `cloudbuild dash` — Real-time Build Mesh TUI app (`ratatui` + `crossterm`)
+//! with multi-tab views, mouse support, live throughput sparklines, data transfer
+//! visualizer (`from ──▶ to`), tiered cache gauges, cloud containers, and live SSE stream.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IsTerminal};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use cloudbuild_protocol::{CloudContainerSummary, NodeSummary};
-use crossterm::event::{self, Event as CEvent, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -17,10 +21,14 @@ use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::TokioIo;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Sparkline, Table, TableState,
+    Tabs, Wrap,
+};
 use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -32,13 +40,80 @@ use crate::local_mesh::{
     TransferRecord, fetch_recent_jobs, try_local_cache, try_local_events, try_local_jobs,
     try_local_nodes, try_local_transfers,
 };
-use crate::relay::{ResolvedCacheTierInfo, build_tiered_cas};
+use crate::relay::{ResolvedCacheTierInfo, build_tiered_cas, probe_http_health};
 
-const MAX_DISPLAY_EVENTS: usize = 300;
-const MAX_DISPLAY_TRANSFERS: usize = 120;
+const MAX_DISPLAY_EVENTS: usize = 400;
+const MAX_DISPLAY_TRANSFERS: usize = 160;
+const SPARKLINE_BUCKETS: usize = 60;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const EVENT_FILTERS: &[&str] = &["all", "cache", "route", "job", "node", "system"];
+
+// Cohesive warm-slate + Cloudflare-orange + crisp-cyan palette
+const ACCENT: Color = Color::Rgb(249, 115, 22);
+const CYAN: Color = Color::Rgb(56, 189, 248);
+const GREEN: Color = Color::Rgb(74, 222, 128);
+const YELLOW: Color = Color::Rgb(250, 204, 21);
+const MAGENTA: Color = Color::Rgb(192, 132, 252);
+const RED: Color = Color::Rgb(248, 113, 113);
+const MUTED: Color = Color::Rgb(113, 113, 122);
+const BORDER_DIM: Color = Color::Rgb(63, 63, 70);
+const ROW_HI_BG: Color = Color::Rgb(39, 39, 46);
+const TEXT_HI: Color = Color::Rgb(244, 244, 245);
+const TEXT_SUB: Color = Color::Rgb(180, 180, 190);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Overview,
+    Fleet,
+    Transfers,
+    Logs,
+}
+
+impl ActiveTab {
+    fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Fleet => 1,
+            Self::Transfers => 2,
+            Self::Logs => 3,
+        }
+    }
+
+    fn from_index(i: usize) -> Self {
+        match i % 4 {
+            0 => Self::Overview,
+            1 => Self::Fleet,
+            2 => Self::Transfers,
+            _ => Self::Logs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusPane {
+    Fleet,
+    Events,
+    Transfers,
+}
+
+impl FocusPane {
+    fn next(self) -> Self {
+        match self {
+            Self::Fleet => Self::Events,
+            Self::Events => Self::Transfers,
+            Self::Transfers => Self::Fleet,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Fleet => Self::Transfers,
+            Self::Events => Self::Fleet,
+            Self::Transfers => Self::Events,
+        }
+    }
+}
 
 enum DashMsg {
     Snapshot {
@@ -59,6 +134,10 @@ enum DashMsg {
 struct DashApp {
     host_label: String,
     self_node_id: Option<String>,
+    tab: ActiveTab,
+    focus: FocusPane,
+    show_help: bool,
+    paused: bool,
     nodes: Vec<NodeSummary>,
     containers: Vec<CloudContainerSummary>,
     direct_peers: BTreeMap<String, DirectPeerProbe>,
@@ -67,8 +146,14 @@ struct DashApp {
     events: VecDeque<MeshEvent>,
     transfers: VecDeque<TransferRecord>,
     table_state: TableState,
+    event_scroll: usize,
+    transfer_scroll: usize,
     filter_idx: usize,
     tick: usize,
+    last_bucket_tick: Instant,
+    bytes_in_bucket: u64,
+    throughput_history: VecDeque<u64>, // KiB/s per second bucket
+    jobs_history: VecDeque<u64>,       // active jobs per second bucket
     rbe_up: bool,
     control_up: bool,
     upstream_rtt_ms: Option<u64>,
@@ -76,15 +161,30 @@ struct DashApp {
     cache_stores: u64,
     lan_routes: u64,
     total_transferred_bytes: u64,
+    // Hit rects updated during draw for mouse click navigation
+    tab_bar_rect: Rect,
+    fleet_rect: Rect,
+    events_rect: Rect,
+    transfers_rect: Rect,
 }
 
 impl DashApp {
     fn new(host_label: String, self_node_id: Option<String>) -> Self {
         let mut table_state = TableState::default();
         table_state.select(Some(0));
+        let mut throughput_history = VecDeque::with_capacity(SPARKLINE_BUCKETS);
+        let mut jobs_history = VecDeque::with_capacity(SPARKLINE_BUCKETS);
+        for _ in 0..SPARKLINE_BUCKETS {
+            throughput_history.push_back(0);
+            jobs_history.push_back(0);
+        }
         Self {
             host_label,
             self_node_id,
+            tab: ActiveTab::Overview,
+            focus: FocusPane::Fleet,
+            show_help: false,
+            paused: false,
             nodes: Vec::new(),
             containers: Vec::new(),
             direct_peers: BTreeMap::new(),
@@ -93,8 +193,14 @@ impl DashApp {
             events: VecDeque::new(),
             transfers: VecDeque::new(),
             table_state,
+            event_scroll: 0,
+            transfer_scroll: 0,
             filter_idx: 0,
             tick: 0,
+            last_bucket_tick: Instant::now(),
+            bytes_in_bucket: 0,
+            throughput_history,
+            jobs_history,
             rbe_up: false,
             control_up: false,
             upstream_rtt_ms: None,
@@ -102,11 +208,55 @@ impl DashApp {
             cache_stores: 0,
             lan_routes: 0,
             total_transferred_bytes: 0,
+            tab_bar_rect: Rect::default(),
+            fleet_rect: Rect::default(),
+            events_rect: Rect::default(),
+            transfers_rect: Rect::default(),
         }
     }
 
     fn total_fleet_rows(&self) -> usize {
         self.nodes.len() + self.containers.len()
+    }
+
+    fn active_jobs_total(&self) -> u32 {
+        self.nodes
+            .iter()
+            .filter(|n| n.online)
+            .map(|n| n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0))
+            .sum::<u32>()
+            + self
+                .containers
+                .iter()
+                .map(|c| c.active_sessions)
+                .sum::<u32>()
+    }
+
+    fn max_slots_total(&self) -> u32 {
+        self.nodes
+            .iter()
+            .filter(|n| n.online)
+            .map(|n| n.capabilities.max_concurrency)
+            .sum::<u32>()
+            + self.containers.len() as u32
+    }
+
+    fn tick_sparklines(&mut self) {
+        if self.last_bucket_tick.elapsed() >= Duration::from_secs(1) {
+            self.last_bucket_tick = Instant::now();
+            let kib = self.bytes_in_bucket / 1024;
+            self.bytes_in_bucket = 0;
+            if self.throughput_history.len() >= SPARKLINE_BUCKETS {
+                self.throughput_history.pop_front();
+            }
+            self.throughput_history.push_back(kib);
+
+            let jobs = self.active_jobs_total() as u64;
+            if self.jobs_history.len() >= SPARKLINE_BUCKETS {
+                self.jobs_history.pop_front();
+            }
+            self.jobs_history.push_back(jobs);
+        }
     }
 
     fn push_event(&mut self, ev: MeshEvent) {
@@ -123,23 +273,30 @@ impl DashApp {
             self.events.pop_back();
         }
         self.events.push_front(ev);
+        if self.paused && self.event_scroll < self.events.len().saturating_sub(1) {
+            self.event_scroll += 1;
+        }
     }
 
     fn upsert_transfer(&mut self, tr: TransferRecord) {
         if let Some(pos) = self.transfers.iter().position(|t| t.id == tr.id) {
             let prev_bytes = self.transfers[pos].bytes;
             if tr.bytes > prev_bytes {
-                self.total_transferred_bytes = self
-                    .total_transferred_bytes
-                    .saturating_add(tr.bytes - prev_bytes);
+                let delta = tr.bytes - prev_bytes;
+                self.total_transferred_bytes = self.total_transferred_bytes.saturating_add(delta);
+                self.bytes_in_bucket = self.bytes_in_bucket.saturating_add(delta);
             }
             self.transfers[pos] = tr;
         } else {
             self.total_transferred_bytes = self.total_transferred_bytes.saturating_add(tr.bytes);
+            self.bytes_in_bucket = self.bytes_in_bucket.saturating_add(tr.bytes);
             if self.transfers.len() >= MAX_DISPLAY_TRANSFERS {
                 self.transfers.pop_back();
             }
             self.transfers.push_front(tr);
+            if self.paused && self.transfer_scroll < self.transfers.len().saturating_sub(1) {
+                self.transfer_scroll += 1;
+            }
         }
     }
 
@@ -152,25 +309,88 @@ impl DashApp {
             self.table_state
                 .select(Some(cur.min(len.saturating_sub(1))));
         }
+        self.event_scroll = self.event_scroll.min(self.events.len().saturating_sub(1));
+        self.transfer_scroll = self
+            .transfer_scroll
+            .min(self.transfers.len().saturating_sub(1));
     }
 
-    fn select_next(&mut self) {
-        let len = self.total_fleet_rows();
-        if len == 0 {
-            return;
+    fn move_down(&mut self, step: usize) {
+        match (self.tab, self.focus) {
+            (ActiveTab::Fleet, _) | (ActiveTab::Overview, FocusPane::Fleet) => {
+                let len = self.total_fleet_rows();
+                if len == 0 {
+                    return;
+                }
+                let cur = self.table_state.selected().unwrap_or(0);
+                self.table_state.select(Some((cur + step) % len));
+            }
+            (ActiveTab::Logs, _) | (ActiveTab::Overview, FocusPane::Events) => {
+                let max = self.events.len().saturating_sub(1);
+                self.event_scroll = (self.event_scroll + step).min(max);
+            }
+            (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
+                let max = self.transfers.len().saturating_sub(1);
+                self.transfer_scroll = (self.transfer_scroll + step).min(max);
+            }
         }
-        let cur = self.table_state.selected().unwrap_or(0);
-        self.table_state.select(Some((cur + 1) % len));
     }
 
-    fn select_prev(&mut self) {
-        let len = self.total_fleet_rows();
-        if len == 0 {
-            return;
+    fn move_up(&mut self, step: usize) {
+        match (self.tab, self.focus) {
+            (ActiveTab::Fleet, _) | (ActiveTab::Overview, FocusPane::Fleet) => {
+                let len = self.total_fleet_rows();
+                if len == 0 {
+                    return;
+                }
+                let cur = self.table_state.selected().unwrap_or(0);
+                let next = if cur >= step {
+                    cur - step
+                } else {
+                    len.saturating_sub(1)
+                };
+                self.table_state.select(Some(next));
+            }
+            (ActiveTab::Logs, _) | (ActiveTab::Overview, FocusPane::Events) => {
+                self.event_scroll = self.event_scroll.saturating_sub(step);
+            }
+            (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
+                self.transfer_scroll = self.transfer_scroll.saturating_sub(step);
+            }
         }
-        let cur = self.table_state.selected().unwrap_or(0);
-        let prev = if cur == 0 { len - 1 } else { cur - 1 };
-        self.table_state.select(Some(prev));
+    }
+
+    fn jump_top(&mut self) {
+        match (self.tab, self.focus) {
+            (ActiveTab::Fleet, _) | (ActiveTab::Overview, FocusPane::Fleet) => {
+                if self.total_fleet_rows() > 0 {
+                    self.table_state.select(Some(0));
+                }
+            }
+            (ActiveTab::Logs, _) | (ActiveTab::Overview, FocusPane::Events) => {
+                self.event_scroll = 0;
+            }
+            (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
+                self.transfer_scroll = 0;
+            }
+        }
+    }
+
+    fn jump_bottom(&mut self) {
+        match (self.tab, self.focus) {
+            (ActiveTab::Fleet, _) | (ActiveTab::Overview, FocusPane::Fleet) => {
+                let len = self.total_fleet_rows();
+                if len > 0 {
+                    self.table_state.select(Some(len - 1));
+                }
+            }
+            (ActiveTab::Logs, _) | (ActiveTab::Overview, FocusPane::Events) => {
+                self.event_scroll = self.events.len().saturating_sub(1);
+            }
+            (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
+                self.transfer_scroll = self.transfers.len().saturating_sub(1);
+            }
+        }
     }
 
     fn active_filter(&self) -> &'static str {
@@ -179,6 +399,19 @@ impl DashApp {
 
     fn cycle_filter(&mut self) {
         self.filter_idx = (self.filter_idx + 1) % EVENT_FILTERS.len();
+        self.event_scroll = 0;
+    }
+
+    fn selected_node_probe_target(&self) -> Option<(String, String)> {
+        let idx = self.table_state.selected()?;
+        let n = self.nodes.get(idx)?;
+        let url = n
+            .capabilities
+            .storage
+            .as_ref()
+            .map(|s| s.url.clone())
+            .or_else(|| n.capabilities.relay.as_ref().map(|r| r.url.clone()))?;
+        Some((n.node_id.as_str().to_owned(), url))
     }
 }
 
@@ -188,7 +421,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen);
+        let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
     }
 }
 
@@ -206,7 +439,6 @@ async fn poll_snapshot(cfg: &Config, host: &HostConfig, force_hub: bool) -> Dash
         .map(|r| r.listen.as_str())
         .unwrap_or(DEFAULT_RBE_LISTEN);
 
-    // Query local hot loopback endpoints concurrently (takes <2ms total when daemon is up!).
     let (rbe_up, local_nodes, local_cache, local_jobs, local_xfers) = if !force_hub {
         tokio::join!(
             check_tcp_open(rbe_addr),
@@ -254,7 +486,7 @@ async fn poll_snapshot(cfg: &Config, host: &HostConfig, force_hub: bool) -> Dash
         control_up = true;
         j
     } else {
-        fetch_recent_jobs(host, 15).await.unwrap_or_default()
+        fetch_recent_jobs(host, 20).await.unwrap_or_default()
     };
 
     let transfers = local_xfers.unwrap_or_default();
@@ -272,10 +504,7 @@ async fn poll_snapshot(cfg: &Config, host: &HostConfig, force_hub: bool) -> Dash
     }
 }
 
-/// Subscribe to the local daemon's live SSE event & transfer stream (`127.0.0.1:8981/local/events/stream`).
-/// Reconnects automatically if the daemon restarts.
 async fn spawn_sse_listener(tx: mpsc::UnboundedSender<DashMsg>) {
-    // Load initial recent ring buffers first.
     if let Some(history) = try_local_events().await {
         for ev in history {
             let _ = tx.send(DashMsg::Event(ev));
@@ -356,10 +585,18 @@ pub async fn run_dash(
         return run_dash_ndjson(cfg, host).await;
     }
 
+    // Install panic hook so terminal is restored even on unexpected panic.
+    let orig_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen);
+        orig_hook(info);
+    }));
+
     let (tx, mut rx) = mpsc::unbounded_channel::<DashMsg>();
     let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel::<bool>();
 
-    // Fast 250ms loopback poller (reads hot local daemon cache in <2ms, or hub on `r`).
     let tx_poll = tx.clone();
     let cfg_poll = cfg.clone();
     let host_poll = host.clone();
@@ -383,18 +620,18 @@ pub async fn run_dash(
         }
     });
 
-    // Background real-time SSE event + transfer stream listener.
+    let tx_ping = tx.clone();
     let sse_task = tokio::spawn(spawn_sse_listener(tx));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let _guard = TerminalGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let host_label = format!("{} ({})", host_name, host.url);
+    let host_label = format!("{} · {}", host_name, host.url);
     let self_node_id = cfg
         .agent
         .as_ref()
@@ -403,9 +640,9 @@ pub async fn run_dash(
     app.push_event(MeshEvent {
         ts_epoch_ms: now_ms(),
         kind: "system".to_owned(),
-        level: "info".to_owned(),
+        level: "ok".to_owned(),
         source: "dash".to_owned(),
-        message: "streaming live mesh telemetry, cloud containers & transfers (4Hz)".to_owned(),
+        message: "mission control online · press ? for keybindings · click tabs or rows".to_owned(),
     });
 
     loop {
@@ -439,33 +676,128 @@ pub async fn run_dash(
                 DashMsg::Transfer(tr) => app.upsert_transfer(tr),
             }
         }
+        app.tick_sparklines();
 
         terminal.draw(|f| draw_ui(f, &mut app))?;
 
-        if event::poll(Duration::from_millis(80))?
-            && let CEvent::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Down | KeyCode::Char('j') => app.select_next(),
-                KeyCode::Up | KeyCode::Char('k') => app.select_prev(),
-                KeyCode::Char('f') => app.cycle_filter(),
-                KeyCode::Char('c') => {
-                    app.events.clear();
-                    app.transfers.clear();
+        if event::poll(Duration::from_millis(60))? {
+            match event::read()? {
+                CEvent::Key(key) if key.kind == KeyEventKind::Press => {
+                    if app.show_help {
+                        match key.code {
+                            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
+                                app.show_help = false;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match key.code {
+                            KeyCode::Char('q') | KeyCode::Esc => break,
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                break;
+                            }
+                            KeyCode::Char('?') => app.show_help = true,
+                            KeyCode::Char('1') => app.tab = ActiveTab::Overview,
+                            KeyCode::Char('2') => app.tab = ActiveTab::Fleet,
+                            KeyCode::Char('3') => app.tab = ActiveTab::Transfers,
+                            KeyCode::Char('4') => app.tab = ActiveTab::Logs,
+                            KeyCode::Tab => app.focus = app.focus.next(),
+                            KeyCode::BackTab => app.focus = app.focus.prev(),
+                            KeyCode::Down | KeyCode::Char('j') => app.move_down(1),
+                            KeyCode::Up | KeyCode::Char('k') => app.move_up(1),
+                            KeyCode::PageDown => app.move_down(8),
+                            KeyCode::PageUp => app.move_up(8),
+                            KeyCode::Char('g') | KeyCode::Home => app.jump_top(),
+                            KeyCode::Char('G') | KeyCode::End => app.jump_bottom(),
+                            KeyCode::Char(' ') => app.paused = !app.paused,
+                            KeyCode::Char('f') => app.cycle_filter(),
+                            KeyCode::Char('c') => {
+                                app.events.clear();
+                                app.transfers.clear();
+                                app.event_scroll = 0;
+                                app.transfer_scroll = 0;
+                            }
+                            KeyCode::Char('r') => {
+                                let _ = refresh_tx.send(true);
+                                app.push_event(MeshEvent {
+                                    ts_epoch_ms: now_ms(),
+                                    kind: "system".to_owned(),
+                                    level: "info".to_owned(),
+                                    source: "dash".to_owned(),
+                                    message: "forced live hub & peer probe".to_owned(),
+                                });
+                            }
+                            KeyCode::Char('p') => {
+                                if let Some((node_id, url)) = app.selected_node_probe_target() {
+                                    let tx_p = tx_ping.clone();
+                                    tokio::spawn(async move {
+                                        let health =
+                                            format!("{}/healthz", url.trim_end_matches('/'));
+                                        let res = probe_http_health(&health, None, 1500).await;
+                                        let (level, msg) = match res {
+                                            Some(ms) => {
+                                                ("ok", format!("LAN probe {url} -> {ms}ms"))
+                                            }
+                                            None => {
+                                                ("warn", format!("LAN probe {url} -> unreachable"))
+                                            }
+                                        };
+                                        let _ = tx_p.send(DashMsg::Event(MeshEvent {
+                                            ts_epoch_ms: now_ms(),
+                                            kind: "route".to_owned(),
+                                            level: level.to_owned(),
+                                            source: node_id,
+                                            message: msg,
+                                        }));
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                KeyCode::Char('r') => {
-                    let _ = refresh_tx.send(true);
-                    app.push_event(MeshEvent {
-                        ts_epoch_ms: now_ms(),
-                        kind: "system".to_owned(),
-                        level: "info".to_owned(),
-                        source: "dash".to_owned(),
-                        message: "forced live hub refresh".to_owned(),
-                    });
-                }
+                CEvent::Mouse(m) if !app.show_help => match m.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let col = m.column;
+                        let row = m.row;
+                        if point_in(app.tab_bar_rect, col, row) {
+                            let rel_x = col.saturating_sub(app.tab_bar_rect.x);
+                            let idx = (rel_x / 18).min(3) as usize;
+                            app.tab = ActiveTab::from_index(idx);
+                        } else if point_in(app.fleet_rect, col, row) {
+                            app.focus = FocusPane::Fleet;
+                            let inner_y = row.saturating_sub(app.fleet_rect.y + 2) as usize;
+                            if inner_y < app.total_fleet_rows() {
+                                app.table_state.select(Some(inner_y));
+                            }
+                        } else if point_in(app.events_rect, col, row) {
+                            app.focus = FocusPane::Events;
+                        } else if point_in(app.transfers_rect, col, row) {
+                            app.focus = FocusPane::Transfers;
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if point_in(app.fleet_rect, m.column, m.row) {
+                            app.focus = FocusPane::Fleet;
+                        } else if point_in(app.events_rect, m.column, m.row) {
+                            app.focus = FocusPane::Events;
+                        } else if point_in(app.transfers_rect, m.column, m.row) {
+                            app.focus = FocusPane::Transfers;
+                        }
+                        app.move_down(2);
+                    }
+                    MouseEventKind::ScrollUp => {
+                        if point_in(app.fleet_rect, m.column, m.row) {
+                            app.focus = FocusPane::Fleet;
+                        } else if point_in(app.events_rect, m.column, m.row) {
+                            app.focus = FocusPane::Events;
+                        } else if point_in(app.transfers_rect, m.column, m.row) {
+                            app.focus = FocusPane::Transfers;
+                        }
+                        app.move_up(2);
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -540,152 +872,311 @@ async fn run_dash_ndjson(cfg: Config, host: HostConfig) -> Result<i32> {
 
 fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut DashApp) {
     let area = f.area();
+    app.fleet_rect = Rect::default();
+    app.events_rect = Rect::default();
+    app.transfers_rect = Rect::default();
+
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Percentage(50),
-            Constraint::Min(9),
-            Constraint::Length(1),
+            Constraint::Length(3), // Top header + tabs
+            Constraint::Length(4), // Telemetry KPI strip + live throughput sparkline
+            Constraint::Min(10),   // Main view body
+            Constraint::Length(1), // Status / keybinds footer
         ])
         .split(area);
 
-    draw_header(f, app, root[0]);
+    draw_top_bar(f, app, root[0]);
+    draw_telemetry_strip(f, app, root[1]);
 
-    let mid = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-        .split(root[1]);
-    draw_nodes_table(f, app, mid[0]);
-
-    let right_col = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
-        .split(mid[1]);
-    draw_selected_node(f, app, right_col[0]);
-    draw_cache_tiers(f, app, right_col[1]);
-
-    let bot = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-        .split(root[2]);
-    draw_event_stream(f, app, bot[0]);
-
-    let bot_right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(bot[1]);
-    draw_transfers_panel(f, app, bot_right[0]);
-    draw_jobs_panel(f, app, bot_right[1]);
+    match app.tab {
+        ActiveTab::Overview => draw_overview(f, app, root[2]),
+        ActiveTab::Fleet => draw_fleet_tab(f, app, root[2]),
+        ActiveTab::Transfers => draw_transfers_tab(f, app, root[2]),
+        ActiveTab::Logs => draw_logs_tab(f, app, root[2]),
+    }
 
     draw_footer(f, app, root[3]);
+
+    if app.show_help {
+        draw_help_modal(f, area);
+    }
 }
 
-fn draw_header(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
-    let spinner = SPINNER_FRAMES[app.tick % SPINNER_FRAMES.len()];
+fn draw_top_bar(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(40), Constraint::Length(56)])
+        .split(area);
+
+    app.tab_bar_rect = cols[1];
+
+    let spinner = if app.paused {
+        "⏸"
+    } else {
+        SPINNER_FRAMES[app.tick % SPINNER_FRAMES.len()]
+    };
+    let rbe_dot = if app.rbe_up {
+        Span::styled("RBE ●", Style::default().fg(GREEN))
+    } else {
+        Span::styled("RBE ○", Style::default().fg(MUTED))
+    };
+    let lan_dot = if app.control_up {
+        Span::styled("LAN ●", Style::default().fg(CYAN))
+    } else {
+        Span::styled("LAN ○", Style::default().fg(MUTED))
+    };
+    let paused_pill = if app.paused {
+        Span::styled(
+            " PAUSED ",
+            Style::default()
+                .bg(YELLOW)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::raw("")
+    };
+
+    let brand = Paragraph::new(Line::from(vec![
+        Span::styled(
+            format!(" {spinner} cloudbuild "),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("│ ", Style::default().fg(BORDER_DIM)),
+        rbe_dot,
+        Span::raw("  "),
+        lan_dot,
+        Span::raw("  "),
+        paused_pill,
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(BORDER_DIM))
+            .title(Span::styled(
+                format!(" {} ", app.host_label),
+                Style::default().fg(MUTED),
+            )),
+    );
+    f.render_widget(brand, cols[0]);
+
+    let titles = [" 1 Overview ", " 2 Fleet ", " 3 Transfers ", " 4 Logs "]
+        .into_iter()
+        .map(Line::from)
+        .collect::<Vec<_>>();
+    let tabs = Tabs::new(titles)
+        .select(app.tab.index())
+        .style(Style::default().fg(MUTED))
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )
+        .divider(Span::styled("│", Style::default().fg(BORDER_DIM)))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_DIM))
+                .title(Span::styled(" Views ", Style::default().fg(MUTED))),
+        );
+    f.render_widget(tabs, cols[1]);
+}
+
+fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(26),
+            Constraint::Percentage(24),
+            Constraint::Percentage(24),
+            Constraint::Percentage(26),
+        ])
+        .split(area);
+
+    // KPI 1: Mesh Fleet + Cloud Containers
     let online = app.nodes.iter().filter(|n| n.online).count();
     let offline = app.nodes.len().saturating_sub(online);
-    let active_jobs: u32 = app
-        .nodes
-        .iter()
-        .filter(|n| n.online)
-        .map(|n| n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0))
-        .sum::<u32>()
-        + app
-            .containers
-            .iter()
-            .map(|c| c.active_sessions)
-            .sum::<u32>();
-    let lan_count = app.direct_peers.values().filter(|p| p.direct).count();
-    let cloud_running = app
+    let lan = app.direct_peers.values().filter(|p| p.direct).count();
+    let cloud_run = app
         .containers
         .iter()
         .filter(|c| c.status == "running")
         .count();
-    let cloud_total = app.containers.len();
-
-    let rbe_badge = if app.rbe_up {
-        Span::styled("RBE ●", Style::default().fg(Color::Green))
-    } else {
-        Span::styled("RBE ○", Style::default().fg(Color::DarkGray))
-    };
-    let ctrl_badge = if app.control_up {
-        Span::styled("LAN ●", Style::default().fg(Color::Cyan))
-    } else {
-        Span::styled("LAN ○", Style::default().fg(Color::DarkGray))
-    };
-    let jobs_badge = if active_jobs > 0 {
-        Span::styled(
-            format!("{active_jobs} running"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled("idle", Style::default().fg(Color::DarkGray))
-    };
-    let cloud_badge = if cloud_running > 0 {
-        Span::styled(
-            format!(" · ☁ {cloud_running}/{cloud_total}"),
-            Style::default()
-                .fg(Color::Rgb(249, 115, 22))
-                .add_modifier(Modifier::BOLD),
-        )
-    } else if cloud_total > 0 {
-        Span::styled(
-            format!(" · ☁ {cloud_total} warm"),
-            Style::default().fg(Color::Cyan),
-        )
-    } else {
-        Span::styled(" · ☁ 0", Style::default().fg(Color::DarkGray))
-    };
-
-    let line = Line::from(vec![
-        Span::styled(
-            format!(" {spinner} cloudbuild mesh "),
-            Style::default()
-                .fg(Color::Rgb(249, 115, 22))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("{online} online"),
-            Style::default().fg(Color::Green),
-        ),
-        Span::styled(
-            format!(" · {offline} off · {lan_count} LAN"),
-            Style::default().fg(Color::DarkGray),
-        ),
-        cloud_badge,
-        Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
-        jobs_badge,
-        Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
-        rbe_badge,
-        Span::raw(" "),
-        ctrl_badge,
-        Span::styled(
-            format!(
-                "  │ xfer:{} hits:{}",
-                format_bytes(app.total_transferred_bytes),
-                app.cache_hits
+    let kpi1 = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {online} online"),
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
             ),
-            Style::default().fg(Color::Gray),
-        ),
-    ]);
+            Span::styled(format!(" · {offline} off"), Style::default().fg(MUTED)),
+            Span::styled(
+                format!(" · {lan} LAN"),
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" ☁ cloud: ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!("{cloud_run} running / {} warm", app.containers.len()),
+                Style::default().fg(if cloud_run > 0 { ACCENT } else { TEXT_SUB }),
+            ),
+        ]),
+    ])
+    .block(rounded_block(" Fleet ", false));
+    f.render_widget(kpi1, cols[0]);
 
-    let header = Paragraph::new(line).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                format!(" {} ", app.host_label),
-                Style::default().fg(Color::DarkGray),
-            )),
-    );
-    f.render_widget(header, area);
+    // KPI 2: Cluster Slots Gauge
+    let active_jobs = app.active_jobs_total();
+    let max_slots = app.max_slots_total().max(1);
+    let ratio = (active_jobs as f64 / max_slots as f64).clamp(0.0, 1.0);
+    let gauge = Gauge::default()
+        .block(rounded_block(" Compute Slots ", false))
+        .gauge_style(
+            Style::default()
+                .fg(if active_jobs > 0 { ACCENT } else { GREEN })
+                .bg(Color::Rgb(32, 32, 38)),
+        )
+        .ratio(ratio)
+        .label(Span::styled(
+            format!("{active_jobs}/{max_slots} active jobs"),
+            Style::default().fg(TEXT_HI).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(gauge, cols[1]);
+
+    // KPI 3: Cache & Transfers Counters
+    let active_xfers = app
+        .transfers
+        .iter()
+        .filter(|t| t.status == "active")
+        .count();
+    let kpi3 = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled(" Cache: ", Style::default().fg(MUTED)),
+            Span::styled(
+                format!("{} hits", app.cache_hits),
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" · {} stores", app.cache_stores),
+                Style::default().fg(TEXT_SUB),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" Xfer:  ", Style::default().fg(MUTED)),
+            Span::styled(
+                format_bytes(app.total_transferred_bytes),
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
+            if active_xfers > 0 {
+                Span::styled(
+                    format!(" ({active_xfers} active)"),
+                    Style::default().fg(YELLOW),
+                )
+            } else {
+                Span::styled(
+                    format!(" ({} LAN)", app.lan_routes),
+                    Style::default().fg(MUTED),
+                )
+            },
+        ]),
+    ])
+    .block(rounded_block(" Activity ", false));
+    f.render_widget(kpi3, cols[2]);
+
+    // KPI 4: Live Throughput Sparkline (KiB/s)
+    let data: Vec<u64> = app.throughput_history.iter().copied().collect();
+    let peak = data.iter().copied().max().unwrap_or(0);
+    let title = if peak > 0 {
+        format!(" Throughput (peak {}/s) ", format_bytes(peak * 1024))
+    } else {
+        " Throughput (60s) ".to_owned()
+    };
+    let spark = Sparkline::default()
+        .block(rounded_block(&title, false))
+        .data(&data)
+        .bar_set(symbols::bar::NINE_LEVELS)
+        .style(Style::default().fg(CYAN));
+    f.render_widget(spark, cols[3]);
 }
 
-fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
+fn draw_overview(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(area);
+
+    let top = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+        .split(rows[0]);
+    app.fleet_rect = top[0];
+    draw_nodes_table(f, app, top[0], app.focus == FocusPane::Fleet);
+
+    let top_right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+        .split(top[1]);
+    draw_selected_inspector(f, app, top_right[0]);
+    draw_cache_tiers(f, app, top_right[1]);
+
+    let bot = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[1]);
+    app.events_rect = bot[0];
+    draw_event_stream(f, app, bot[0], app.focus == FocusPane::Events);
+
+    let bot_right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+        .split(bot[1]);
+    app.transfers_rect = bot_right[0];
+    draw_transfers_panel(f, app, bot_right[0], app.focus == FocusPane::Transfers);
+    draw_jobs_panel(f, app, bot_right[1]);
+}
+
+fn draw_fleet_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .split(area);
+    app.fleet_rect = cols[0];
+    draw_nodes_table(f, app, cols[0], true);
+    draw_selected_inspector(f, app, cols[1]);
+}
+
+fn draw_transfers_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(10), Constraint::Min(8)])
+        .split(area);
+
+    let top = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[0]);
+    draw_cache_tiers(f, app, top[0]);
+    draw_jobs_panel(f, app, top[1]);
+
+    app.transfers_rect = rows[1];
+    draw_transfers_panel(f, app, rows[1], true);
+}
+
+fn draw_logs_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+        .split(area);
+    app.events_rect = cols[0];
+    draw_event_stream(f, app, cols[0], true);
+    draw_jobs_panel(f, app, cols[1]);
+}
+
+fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, focused: bool) {
     let header_cells = [
         "NODE",
         "STATUS",
@@ -697,13 +1188,7 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
         "ROLES / TAGS",
     ]
     .into_iter()
-    .map(|h| {
-        Cell::from(h).style(
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-    });
+    .map(|h| Cell::from(h).style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)));
     let header = Row::new(header_cells).height(1);
 
     let mut rows: Vec<Row> = app
@@ -711,31 +1196,29 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
         .iter()
         .map(|n| {
             let (status_text, status_style) = if n.online {
-                ("● online", Style::default().fg(Color::Green))
+                ("● online", Style::default().fg(GREEN))
             } else {
-                ("○ offline", Style::default().fg(Color::DarkGray))
+                ("○ offline", Style::default().fg(MUTED))
             };
             let (lat_text, lat_style) = if !n.online {
-                ("-".to_owned(), Style::default().fg(Color::DarkGray))
+                ("-".to_owned(), Style::default().fg(MUTED))
             } else if app
                 .self_node_id
                 .as_deref()
                 .is_some_and(|me| me.eq_ignore_ascii_case(n.node_id.as_str()))
             {
-                ("local".to_owned(), Style::default().fg(Color::DarkGray))
+                ("local".to_owned(), Style::default().fg(MUTED))
             } else if let Some(p) = app.direct_peers.get(n.node_id.as_str())
                 && p.direct
             {
                 (
                     format!("{}ms lan", p.latency_ms),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
                 )
             } else if let Some(ms) = app.upstream_rtt_ms {
-                (format!("{ms}ms hub"), Style::default().fg(Color::DarkGray))
+                (format!("{ms}ms hub"), Style::default().fg(MUTED))
             } else {
-                ("hub".to_owned(), Style::default().fg(Color::DarkGray))
+                ("hub".to_owned(), Style::default().fg(MUTED))
             };
 
             let active = n.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
@@ -748,9 +1231,9 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
                 "░".repeat(empty)
             );
             let slots_style = if active > 0 {
-                Style::default().fg(Color::Yellow)
+                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(MUTED)
             };
 
             let ram = match &n.telemetry {
@@ -789,38 +1272,34 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
             };
 
             let name_style = if n.online {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(TEXT_HI).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(MUTED)
             };
 
             Row::new(vec![
                 Cell::from(n.node_id.as_str()).style(name_style),
                 Cell::from(status_text).style(status_style),
                 Cell::from(lat_text).style(lat_style),
-                Cell::from(format!("{}/{}", n.capabilities.os, n.capabilities.arch)),
+                Cell::from(format!("{}/{}", n.capabilities.os, n.capabilities.arch))
+                    .style(Style::default().fg(TEXT_SUB)),
                 Cell::from(slots).style(slots_style),
-                Cell::from(ram),
-                Cell::from(load),
-                Cell::from(roles_str),
+                Cell::from(ram).style(Style::default().fg(TEXT_SUB)),
+                Cell::from(load).style(Style::default().fg(TEXT_SUB)),
+                Cell::from(roles_str).style(Style::default().fg(MUTED)),
             ])
         })
         .collect();
 
-    // Append active / warm Cloudflare Containers right into the Fleet table!
     for c in &app.containers {
         let is_running = c.status == "running";
         let (st_text, st_style) = if is_running {
             (
                 "● running",
-                Style::default()
-                    .fg(Color::Rgb(249, 115, 22))
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )
         } else {
-            ("◐ warm", Style::default().fg(Color::Cyan))
+            ("◐ warm", Style::default().fg(CYAN))
         };
         let lat = match app.upstream_rtt_ms {
             Some(ms) => format!("{ms}ms cf"),
@@ -832,30 +1311,28 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
             "░ 0/1".to_owned()
         };
         rows.push(Row::new(vec![
-            Cell::from(format!("☁ {}", c.workspace_id)).style(
-                Style::default()
-                    .fg(Color::Rgb(249, 115, 22))
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Cell::from(format!("☁ {}", c.workspace_id))
+                .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
             Cell::from(st_text).style(st_style),
-            Cell::from(lat).style(Style::default().fg(Color::DarkGray)),
-            Cell::from("linux/x86_64"),
+            Cell::from(lat).style(Style::default().fg(MUTED)),
+            Cell::from("linux/x86_64").style(Style::default().fg(TEXT_SUB)),
             Cell::from(slots).style(if is_running {
-                Style::default().fg(Color::Yellow)
+                Style::default().fg(YELLOW)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(MUTED)
             }),
-            Cell::from("cf"),
-            Cell::from("-"),
-            Cell::from(format!("cloudflare-container ({} jobs)", c.total_jobs)),
+            Cell::from("cf").style(Style::default().fg(MUTED)),
+            Cell::from("-").style(Style::default().fg(MUTED)),
+            Cell::from(format!("cloudflare-container ({} jobs)", c.total_jobs))
+                .style(Style::default().fg(MUTED)),
         ]));
     }
 
     let title = if app.containers.is_empty() {
-        " Mesh Fleet ".to_owned()
+        format!(" Mesh Fleet ({}) ", app.nodes.len())
     } else {
         format!(
-            " Mesh Fleet ({} nodes · {} cloud containers) ",
+            " Mesh Fleet ({} nodes · {} cloud) ",
             app.nodes.len(),
             app.containers.len()
         )
@@ -875,39 +1352,42 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
         ],
     )
     .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                title,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::Rgb(39, 39, 42))
-            .add_modifier(Modifier::BOLD),
-    )
+    .block(rounded_block(&title, focused))
+    .row_highlight_style(Style::default().bg(ROW_HI_BG).add_modifier(Modifier::BOLD))
     .highlight_symbol("▸ ");
 
     f.render_stateful_widget(table, area, &mut app.table_state);
 }
 
-fn draw_selected_node(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+fn draw_selected_inspector(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
     let sel = app.table_state.selected();
     let (title, lines) = match sel {
         Some(idx) if idx < app.nodes.len() => {
             let n = &app.nodes[idx];
             let mut out = vec![Line::from(vec![
-                Span::styled("Host: ", Style::default().fg(Color::DarkGray)),
-                Span::raw(format!(
-                    "{} ({}c · {} jobs total)",
-                    n.capabilities.hostname, n.capabilities.cpu_cores, n.total_jobs
-                )),
+                Span::styled("Host:  ", Style::default().fg(MUTED)),
+                Span::styled(
+                    format!(
+                        "{} ({}c · {} jobs)",
+                        n.capabilities.hostname, n.capabilities.cpu_cores, n.total_jobs
+                    ),
+                    Style::default().fg(TEXT_HI),
+                ),
             ])];
+            if let Some(p) = app.direct_peers.get(n.node_id.as_str())
+                && p.direct
+            {
+                out.push(Line::from(vec![
+                    Span::styled("LAN:   ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        format!(
+                            "{} ({}ms · direct P2P + bulk LZ4)",
+                            p.base_url, p.latency_ms
+                        ),
+                        Style::default().fg(CYAN),
+                    ),
+                ]));
+            }
             if !n.capabilities.gpus.is_empty() {
                 let gpu_str = n
                     .capabilities
@@ -920,30 +1400,21 @@ fn draw_selected_node(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.push(Line::from(vec![
-                    Span::styled("GPU:  ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(gpu_str, Style::default().fg(Color::Magenta)),
+                    Span::styled("GPU:   ", Style::default().fg(MUTED)),
+                    Span::styled(gpu_str, Style::default().fg(MAGENTA)),
                 ]));
             }
             if let Some(sc) = &n.capabilities.storage {
                 out.push(Line::from(vec![
-                    Span::styled("CAS:  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("CAS:   ", Style::default().fg(MUTED)),
                     Span::styled(
                         format!(
-                            "{} ({:.1}/{:.0}G)",
-                            sc.url,
+                            "{:.2}/{:.0}G @ {}",
                             sc.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                            sc.max_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                            sc.max_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            sc.url
                         ),
-                        Style::default().fg(Color::Green),
-                    ),
-                ]));
-            }
-            if let Some(rc) = &n.capabilities.relay {
-                out.push(Line::from(vec![
-                    Span::styled("Relay:", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        format!(" {} -> {}", rc.url, rc.upstream),
-                        Style::default().fg(Color::Cyan),
+                        Style::default().fg(GREEN),
                     ),
                 ]));
             }
@@ -951,66 +1422,89 @@ fn draw_selected_node(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                 && !t.warm_workspaces.is_empty()
             {
                 out.push(Line::from(vec![
-                    Span::styled("Warm: ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(format!("{} workspaces", t.warm_workspaces.len())),
+                    Span::styled("Warm:  ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        format!(
+                            "{} ({})",
+                            t.warm_workspaces.len(),
+                            t.warm_workspaces
+                                .iter()
+                                .take(3)
+                                .map(|w| w.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        Style::default().fg(TEXT_SUB),
+                    ),
                 ]));
             }
             if !n.capabilities.toolchains.is_empty() {
                 out.push(Line::from(vec![
-                    Span::styled("Tools:", Style::default().fg(Color::DarkGray)),
-                    Span::raw(format!(" {}", n.capabilities.toolchains.join(", "))),
+                    Span::styled("Tools: ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        n.capabilities.toolchains.join(", "),
+                        Style::default().fg(TEXT_SUB),
+                    ),
                 ]));
             }
-            (format!(" Node: {} ", n.node_id), out)
+            if !n.capabilities.tags.is_empty() {
+                let tags = n
+                    .capabilities
+                    .tags
+                    .iter()
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push(Line::from(vec![
+                    Span::styled("Tags:  ", Style::default().fg(MUTED)),
+                    Span::styled(tags, Style::default().fg(YELLOW)),
+                ]));
+            }
+            (format!(" Inspector · {} ", n.node_id), out)
         }
         Some(idx) if idx - app.nodes.len() < app.containers.len() => {
             let c = &app.containers[idx - app.nodes.len()];
             let out = vec![
                 Line::from(vec![
-                    Span::styled("Type:      ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("Runtime:   ", Style::default().fg(MUTED)),
                     Span::styled(
                         "Cloudflare Container (BuildBox DO)",
-                        Style::default().fg(Color::Rgb(249, 115, 22)),
+                        Style::default().fg(ACCENT),
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Workspace: ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(c.workspace_id.clone()),
+                    Span::styled("Workspace: ", Style::default().fg(MUTED)),
+                    Span::styled(c.workspace_id.clone(), Style::default().fg(TEXT_HI)),
                 ]),
                 Line::from(vec![
-                    Span::styled("Status:    ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(format!(
-                        "{} ({} active, {} total jobs)",
-                        c.status, c.active_sessions, c.total_jobs
-                    )),
+                    Span::styled("Status:    ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        format!(
+                            "{} ({} active · {} jobs)",
+                            c.status, c.active_sessions, c.total_jobs
+                        ),
+                        Style::default().fg(GREEN),
+                    ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Started:   ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(c.started_at.clone()),
+                    Span::styled("Started:   ", Style::default().fg(MUTED)),
+                    Span::styled(c.started_at.clone(), Style::default().fg(TEXT_SUB)),
                 ]),
             ];
-            (format!(" Cloud Container: {} ", c.workspace_id), out)
+            (format!(" Inspector · ☁ {} ", c.workspace_id), out)
         }
         _ => (
-            " Node Inspector ".to_owned(),
+            " Inspector ".to_owned(),
             vec![Line::from(Span::styled(
-                "Waiting for mesh telemetry...",
-                Style::default().fg(Color::DarkGray),
+                "Select a node with ↑/↓ or click to inspect.",
+                Style::default().fg(MUTED),
             ))],
         ),
     };
 
-    let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                title,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-    );
+    let p = Paragraph::new(lines)
+        .wrap(Wrap { trim: true })
+        .block(rounded_block(&title, false));
     f.render_widget(p, area);
 }
 
@@ -1018,7 +1512,7 @@ fn draw_cache_tiers(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
     let lines: Vec<Line> = if app.tiers.is_empty() {
         vec![Line::from(Span::styled(
             "Probing cache tiers...",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(MUTED),
         ))]
     } else {
         app.tiers
@@ -1027,55 +1521,45 @@ fn draw_cache_tiers(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
             .map(|(i, t)| {
                 let (dot, style) = if t.reachable {
                     match t.latency_ms {
-                        Some(0) => ("● local".to_owned(), Style::default().fg(Color::Green)),
-                        Some(ms) => (format!("● {ms:>3}ms"), Style::default().fg(Color::Cyan)),
-                        None => ("● ok".to_owned(), Style::default().fg(Color::Green)),
+                        Some(0) => ("● local".to_owned(), Style::default().fg(GREEN)),
+                        Some(ms) => (format!("● {ms:>3}ms"), Style::default().fg(CYAN)),
+                        None => ("● ok".to_owned(), Style::default().fg(GREEN)),
                     }
                 } else {
-                    ("○ off".to_owned(), Style::default().fg(Color::DarkGray))
+                    ("○ off".to_owned(), Style::default().fg(MUTED))
                 };
-                let usage = match (t.used_bytes, t.max_bytes) {
-                    (Some(u), Some(m)) if m > 0 => format!(
-                        " {:.2}/{:.0}G",
-                        u as f64 / (1024.0 * 1024.0 * 1024.0),
-                        m as f64 / (1024.0 * 1024.0 * 1024.0)
-                    ),
+                let bar_and_usage = match (t.used_bytes, t.max_bytes) {
+                    (Some(u), Some(m)) if m > 0 => {
+                        let pct = ((u as f64 / m as f64) * 6.0).round().clamp(0.0, 6.0) as usize;
+                        format!(
+                            " {}{} {:.1}/{:.0}G",
+                            "▰".repeat(pct),
+                            "▱".repeat(6 - pct),
+                            u as f64 / (1024.0 * 1024.0 * 1024.0),
+                            m as f64 / (1024.0 * 1024.0 * 1024.0)
+                        )
+                    }
                     _ => String::new(),
                 };
                 Line::from(vec![
                     Span::styled(
                         format!("L{} ", i + 1),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!("{:<15} ", t.name),
-                        Style::default().fg(Color::White),
-                    ),
+                    Span::styled(format!("{:<15} ", t.name), Style::default().fg(TEXT_HI)),
                     Span::styled(dot, style),
-                    Span::styled(usage, Style::default().fg(Color::DarkGray)),
+                    Span::styled(bar_and_usage, Style::default().fg(MUTED)),
                 ])
             })
             .collect()
     };
 
-    let p = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                " Tiered Cache ",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-    );
+    let p = Paragraph::new(lines).block(rounded_block(" Tiered Cache Waterfall ", false));
     f.render_widget(p, area);
 }
 
-fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
-    let max_lines = area.height.saturating_sub(2) as usize;
+fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, focused: bool) {
+    let max_lines = area.height.saturating_sub(2).max(1) as usize;
     let active_count = app
         .transfers
         .iter()
@@ -1083,18 +1567,30 @@ fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .count();
     let lines: Vec<Line> = if app.transfers.is_empty() {
         vec![Line::from(Span::styled(
-            "No transfers yet — syncs, artifacts & cache hits appear here.",
-            Style::default().fg(Color::DarkGray),
+            "No transfers yet — syncs, artifacts & cache hits stream here.",
+            Style::default().fg(MUTED),
         ))]
     } else {
         app.transfers
             .iter()
-            .take(max_lines.max(1))
+            .skip(app.transfer_scroll)
+            .take(max_lines)
             .map(|tr| {
                 let (icon, icon_color) = match tr.status.as_str() {
-                    "active" => ("▶", Color::Yellow),
-                    "done" => ("✓", Color::Green),
-                    _ => ("✗", Color::Red),
+                    "active" => ("▶", YELLOW),
+                    "done" => ("✓", GREEN),
+                    _ => ("✗", RED),
+                };
+                let bar = if tr.status == "active"
+                    && let Some(tot) = tr.total_bytes
+                    && tot > 0
+                {
+                    let pct = ((tr.bytes as f64 / tot as f64) * 5.0)
+                        .round()
+                        .clamp(0.0, 5.0) as usize;
+                    format!("{}{} ", "█".repeat(pct), "░".repeat(5 - pct))
+                } else {
+                    String::new()
                 };
                 let size_str = match tr.total_bytes {
                     Some(tot) if tr.status == "active" && tot > 0 => {
@@ -1108,120 +1604,123 @@ fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                 } else {
                     String::new()
                 };
-                let route_color = match tr.kind.as_str() {
-                    "sync" => Color::Cyan,
-                    "artifact" => Color::Magenta,
-                    "cache" => Color::Green,
-                    _ => Color::Blue,
+                let (badge, route_color) = match tr.kind.as_str() {
+                    "sync-lz4" => ("LZ4  ", CYAN),
+                    "artifact-lz4" => ("ART  ", MAGENTA),
+                    "rsync-ssh" => ("RSYNC", ACCENT),
+                    "sync" => ("SYNC ", CYAN),
+                    "artifact" => ("ART  ", MAGENTA),
+                    "cache" => ("CACHE", GREEN),
+                    _ => ("XFER ", TEXT_SUB),
                 };
                 Line::from(vec![
                     Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
                     Span::styled(
-                        format!("{} ──▶ {} ", tr.from, tr.to),
+                        format!("[{badge}] "),
                         Style::default()
                             .fg(route_color)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("{size_str}{rate_str} "),
-                        Style::default().fg(Color::White),
+                        format!("{} ──▶ {} ", tr.from, tr.to),
+                        Style::default().fg(TEXT_HI).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(tr.label.clone(), Style::default().fg(Color::DarkGray)),
+                    Span::styled(bar, Style::default().fg(YELLOW)),
+                    Span::styled(
+                        format!("{size_str}{rate_str} "),
+                        Style::default().fg(TEXT_SUB),
+                    ),
+                    Span::styled(tr.label.clone(), Style::default().fg(MUTED)),
                 ])
             })
             .collect()
     };
 
     let title = if active_count > 0 {
-        format!(" Data Transfers ({active_count} active) ")
+        format!(" Data Transfers · {active_count} active ")
     } else {
         format!(" Data Transfers ({}) ", app.transfers.len())
     };
 
-    let p = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                title,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-    );
+    let p = Paragraph::new(lines).block(rounded_block(&title, focused));
     f.render_widget(p, area);
 }
 
-fn draw_event_stream(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+fn draw_event_stream(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, focused: bool) {
     let filter = app.active_filter();
-    let max_lines = area.height.saturating_sub(2) as usize;
-    let lines: Vec<Line> = app
+    let max_lines = area.height.saturating_sub(2).max(1) as usize;
+    let filtered: Vec<&MeshEvent> = app
         .events
         .iter()
         .filter(|e| filter == "all" || e.kind == filter)
-        .take(max_lines.max(1))
-        .map(|ev| {
-            let ts = format_hms(ev.ts_epoch_ms);
-            let (tag, color) = match ev.kind.as_str() {
-                "cache" => ("CACHE", Color::Green),
-                "route" => ("ROUTE", Color::Cyan),
-                "job" => ("JOB  ", Color::Yellow),
-                "node" => ("NODE ", Color::Magenta),
-                "rbe" => ("RBE  ", Color::Blue),
-                _ => ("SYS  ", Color::DarkGray),
-            };
-            let msg_color = match ev.level.as_str() {
-                "ok" => Color::White,
-                "warn" => Color::Yellow,
-                "err" => Color::Red,
-                _ => Color::Gray,
-            };
-            Line::from(vec![
-                Span::styled(format!("{ts} "), Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("[{tag}] "),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{:<11} ", ev.source),
-                    Style::default().fg(Color::White),
-                ),
-                Span::styled(ev.message.clone(), Style::default().fg(msg_color)),
-            ])
-        })
         .collect();
 
-    let p = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                format!(" Live Stream (filter: {filter}) "),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-    );
+    let lines: Vec<Line> = if filtered.is_empty() {
+        vec![Line::from(Span::styled(
+            format!("No `{filter}` events yet."),
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        filtered
+            .into_iter()
+            .skip(app.event_scroll)
+            .take(max_lines)
+            .map(|ev| {
+                let ts = format_hms(ev.ts_epoch_ms);
+                let (tag, color) = match ev.kind.as_str() {
+                    "cache" => ("CACHE", GREEN),
+                    "route" => ("ROUTE", CYAN),
+                    "job" => ("JOB  ", YELLOW),
+                    "node" => ("NODE ", MAGENTA),
+                    "rbe" => ("RBE  ", ACCENT),
+                    _ => ("SYS  ", MUTED),
+                };
+                let msg_color = match ev.level.as_str() {
+                    "ok" => TEXT_HI,
+                    "warn" => YELLOW,
+                    "err" => RED,
+                    _ => TEXT_SUB,
+                };
+                Line::from(vec![
+                    Span::styled(format!("{ts} "), Style::default().fg(MUTED)),
+                    Span::styled(
+                        format!("[{tag}] "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{:<11} ", ev.source), Style::default().fg(TEXT_HI)),
+                    Span::styled(ev.message.clone(), Style::default().fg(msg_color)),
+                ])
+            })
+            .collect()
+    };
+
+    let scroll_hint = if app.event_scroll > 0 {
+        format!(" ↑{} ", app.event_scroll)
+    } else {
+        String::new()
+    };
+    let title = format!(" Live Stream · filter:{filter}{scroll_hint} ");
+    let p = Paragraph::new(lines).block(rounded_block(&title, focused));
     f.render_widget(p, area);
 }
 
 fn draw_jobs_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
-    let max_lines = area.height.saturating_sub(2) as usize;
+    let max_lines = area.height.saturating_sub(2).max(1) as usize;
     let lines: Vec<Line> = if app.jobs.is_empty() {
         vec![Line::from(Span::styled(
             "No recent hub jobs yet.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(MUTED),
         ))]
     } else {
         app.jobs
             .iter()
-            .take(max_lines.max(1))
+            .take(max_lines)
             .map(|j| {
                 let (icon, color) = match j.status.as_str() {
-                    "working" | "running" | "queued" => ("●", Color::Yellow),
-                    "completed" => ("✓", Color::Green),
-                    "failed" | "cancelled" => ("✗", Color::Red),
-                    _ => ("·", Color::Gray),
+                    "working" | "running" | "queued" => ("●", YELLOW),
+                    "completed" => ("✓", GREEN),
+                    "failed" | "cancelled" => ("✗", RED),
+                    _ => ("·", MUTED),
                 };
                 let cmd = if j.command.is_empty() {
                     j.id.chars().take(12).collect::<String>()
@@ -1239,25 +1738,18 @@ fn draw_jobs_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                     .unwrap_or_default();
                 Line::from(vec![
                     Span::styled(format!("{icon} "), Style::default().fg(color)),
-                    Span::styled(format!("{node:<10} "), Style::default().fg(Color::Cyan)),
-                    Span::styled(cmd, Style::default().fg(Color::White)),
-                    Span::styled(dur, Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("{node:<10} "), Style::default().fg(CYAN)),
+                    Span::styled(cmd, Style::default().fg(TEXT_HI)),
+                    Span::styled(dur, Style::default().fg(MUTED)),
                 ])
             })
             .collect()
     };
 
-    let p = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                format!(" Recent Jobs ({}) ", app.jobs.len()),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-    );
+    let p = Paragraph::new(lines).block(rounded_block(
+        format!(" Recent Jobs ({}) ", app.jobs.len()),
+        false,
+    ));
     f.render_widget(p, area);
 }
 
@@ -1266,23 +1758,118 @@ fn draw_footer(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         .upstream_rtt_ms
         .map(|ms| format!("hub {ms}ms"))
         .unwrap_or_else(|| "hub --".to_owned());
+    let key =
+        |k: &'static str| Span::styled(k, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let dim = |s: &str| Span::styled(s.to_owned(), Style::default().fg(MUTED));
+
     let line = Line::from(vec![
-        Span::styled(" ↑/↓", Style::default().fg(Color::Yellow)),
-        Span::raw(" select  "),
-        Span::styled("r", Style::default().fg(Color::Yellow)),
-        Span::raw(" refresh  "),
-        Span::styled("f", Style::default().fg(Color::Yellow)),
-        Span::raw(format!(" filter({})  ", app.active_filter())),
-        Span::styled("c", Style::default().fg(Color::Yellow)),
-        Span::raw(" clear  "),
-        Span::styled("q", Style::default().fg(Color::Yellow)),
-        Span::raw(" quit  "),
-        Span::styled(
-            format!("│ {rtt} · 4Hz"),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::raw(" "),
+        key("1-4"),
+        dim(" tabs  "),
+        key("Tab"),
+        dim(" focus  "),
+        key("↑/↓"),
+        dim(" nav  "),
+        key("p"),
+        dim(" probe  "),
+        key("f"),
+        dim(&format!(" filter({})  ", app.active_filter())),
+        key("Space"),
+        dim(" pause  "),
+        key("r"),
+        dim(" refresh  "),
+        key("?"),
+        dim(" help  "),
+        key("q"),
+        dim(" quit  "),
+        Span::styled(format!("│ {rtt} · 4Hz"), Style::default().fg(MUTED)),
     ]);
     f.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_help_modal(f: &mut ratatui::Frame<'_>, area: Rect) {
+    let modal = centered_rect(64, 18, area);
+    f.render_widget(Clear, modal);
+    let rows = vec![
+        (
+            "1 / 2 / 3 / 4",
+            "Switch views (Overview, Fleet, Transfers, Logs)",
+        ),
+        (
+            "Tab / Shift+Tab",
+            "Move focus between Fleet, Live Stream & Transfers",
+        ),
+        (
+            "↑/↓ or j/k",
+            "Select row or scroll focused pane (Mouse wheel works!)",
+        ),
+        ("PgUp / PgDn / g / G", "Fast scroll / jump to top or bottom"),
+        ("p", "Probe selected node's direct LAN latency right now"),
+        (
+            "f",
+            "Cycle event stream filter (all/cache/route/job/node/system)",
+        ),
+        ("Space", "Pause / resume auto-scrolling"),
+        ("r", "Force immediate live refresh from MeshHub"),
+        ("c", "Clear local stream & transfer buffers"),
+        ("? / Esc / q", "Toggle help / close modal / quit"),
+    ];
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .map(|(k, desc)| {
+            Line::from(vec![
+                Span::styled(
+                    format!("  {k:<20}"),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(desc, Style::default().fg(TEXT_HI)),
+            ])
+        })
+        .collect();
+    let p = Paragraph::new(lines).alignment(Alignment::Left).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT))
+            .style(Style::default().bg(Color::Rgb(24, 24, 28)))
+            .title(Span::styled(
+                " cloudbuild dash · Keybindings ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )),
+    );
+    f.render_widget(p, modal);
+}
+
+fn rounded_block(title: impl Into<String>, focused: bool) -> Block<'static> {
+    let border_color = if focused { ACCENT } else { BORDER_DIM };
+    let title_color = if focused { ACCENT } else { TEXT_HI };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .title(Span::styled(
+            title.into(),
+            Style::default()
+                .fg(title_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width.saturating_sub(2));
+    let h = height.min(area.height.saturating_sub(2));
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn point_in(r: Rect, col: u16, row: u16) -> bool {
+    r.width > 0
+        && r.height > 0
+        && col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
 }
 
 fn format_bytes(bytes: u64) -> String {
