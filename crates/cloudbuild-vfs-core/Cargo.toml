@@ -1,0 +1,19 @@
+[package]
+name = "cloudbuild-vfs-core"
+description = "I/O-free concurrency core (Loom-verified LRU pinning, async singleflight, BLAKE3 hashes) for cloudbuild VFS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(not(loom))'.dependencies]
+parking_lot = "0.12"
+
+[target.'cfg(loom)'.dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

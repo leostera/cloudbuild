@@ -1,0 +1,238 @@
+// Prefilled shared cache: publish ordering, instant zero-blob mount, and lazy hydration
+// (src/push.rs, src/main.rs, src/vfs.rs, worker/src/index.ts).
+//
+// Teammate A pushes a tree of N packs {1..N} to R2 and then publishes the manifest m/<name>.
+// Teammate B starts with an empty local cache, pulls the published manifest, mounts immediately
+// (with 0 packs fetched), and runs a command that only opens files in packs {1..NEEDED} (a strict
+// subset of {1..N}). Teammate A may crash partway through a push before publishing.
+//
+// Properties verified:
+// 1. Referential integrity: once a manifest is published, every pack it names exists in R2.
+// 2. Zero-blob instant mount: Teammate B mounts without fetching any pack.
+// 3. Lazy minimal hydration: Teammate B never fetches packs outside {1..NEEDED}.
+// 4. Read safety: Teammate B never hits a 404/EIO when lazily opening a needed pack.
+// 5. Liveness: under weak fairness, if Teammate A does not crash permanently, the manifest is
+//    published and Teammate B completes all needed reads.
+
+const N: Int;
+const NEEDED: Int;
+// True: push publishes the manifest only after all N packs exist in R2.
+// False: bug model that publishes the manifest before all packs finish uploading.
+const PUBLISH_AFTER_BLOBS: Bool;
+// True: lazy VFS fetches only the pack containing the opened file.
+// False: eager model that downloads all N packs up front before mounting.
+const LAZY_HYDRATE: Bool;
+
+struct State {
+    // Packs present in R2.
+    r2: Set<Int>,
+    // Whether the manifest naming {1..N} has been published to R2.
+    manifest_published: Bool,
+    // Teammate B state: whether the manifest is mounted, which packs are cached locally,
+    // which needed packs have been read, and whether a missing-blob EIO occurred.
+    mounted: Bool,
+    local_cache: Set<Int>,
+    read_done: Set<Int>,
+    read_failed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            r2: {},
+            manifest_published: false,
+            mounted: false,
+            local_cache: {},
+            read_done: {},
+            read_failed: false,
+        }
+    }
+
+    // Teammate A uploads one pack p in 1..=N to R2 (idempotent).
+    action upload_pack(self) -> State {
+        any p in 1..N + 1 {
+            require !(p in self.r2);
+            Self {
+                ..self,
+                r2: self.r2 | {p},
+            }
+        }
+    }
+
+    // Teammate A publishes the manifest naming all packs {1..N}.
+    action publish_manifest(self) -> State {
+        require !self.manifest_published;
+        require !PUBLISH_AFTER_BLOBS
+        || (
+            all p in 1..N + 1 {
+                p in self.r2
+            }
+        );
+        Self {
+            ..self,
+            manifest_published: true,
+        }
+    }
+
+    // Teammate B pulls the manifest and mounts the VFS.
+    // Under lazy hydration, mounting downloads 0 packs.
+    action mount(self) -> State {
+        require self.manifest_published && !self.mounted;
+        let fetched = if LAZY_HYDRATE {
+            self.local_cache
+        } else {
+            // Eager mount downloads everything already in R2 (all N packs).
+            self.r2
+        };
+        Self {
+            ..self,
+            mounted: true,
+            local_cache: fetched,
+        }
+    }
+
+    // Teammate B's command opens a file belonging to a needed pack p in 1..=NEEDED.
+    // If p is not yet local, CloudCache lazily fetches p from R2.
+    action read_needed(self) -> State {
+        require self.mounted && !self.read_failed;
+        any p in 1..NEEDED + 1 {
+            require !(p in self.read_done);
+            if p in self.local_cache {
+                Self {
+                    ..self,
+                    read_done: self.read_done | {p},
+                }
+            } else if p in self.r2 {
+                Self {
+                    ..self,
+                    local_cache: self.local_cache | {p},
+                    read_done: self.read_done | {p},
+                }
+            } else {
+                // Missing pack in R2 -> 404 / EIO!
+                Self {
+                    ..self,
+                    read_failed: true,
+                }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.upload_pack(), self.publish_manifest(), self.mount(), self.read_needed(), }
+    }
+
+    // Every pack named by a published manifest exists in R2.
+    fn manifest_blobs_exist_in_r2(self) -> Bool {
+        !self.manifest_published
+        || (
+            all p in 1..N + 1 {
+                p in self.r2
+            }
+        )
+    }
+
+    // A teammate lazily opening a file from a published manifest never hits 404 / EIO.
+    fn no_missing_blob_read(self) -> Bool {
+        !self.read_failed
+    }
+
+    // Unused packs (> NEEDED) are never fetched by Teammate B.
+    fn unused_packs_never_fetched(self) -> Bool {
+        all p in NEEDED + 1..N + 1 {
+            !(p in self.local_cache)
+        }
+    }
+
+    // Inductive strengthening tying local_cache and read_done to the protocol state.
+    fn protocol_invariants(self) -> Bool {
+        let mount_requires_manifest = !self.mounted || self.manifest_published;
+        let cache_from_r2 = self.local_cache <= self.r2;
+        let reads_require_mount = self.mounted || (self.read_done == {} && self.local_cache == {});
+        let reads_in_cache = self.read_done <= self.local_cache;
+        let r2_in_range = all p in self.r2 {
+            p >= 1 && p <= N
+        };
+        mount_requires_manifest
+        && cache_from_r2
+        && reads_require_mount
+        && reads_in_cache
+        && r2_in_range
+    }
+
+    // Terminal state: all N packs uploaded, manifest published, mounted, and all needed reads done.
+    fn is_done(self) -> Bool {
+        self.manifest_published
+        && self.mounted
+        && (
+            all p in 1..N + 1 {
+                p in self.r2
+            }
+        )
+        && (
+            all p in 1..NEEDED + 1 {
+                p in self.read_done
+            }
+        )
+    }
+
+    // Once Teammate A starts pushing, Teammate B eventually mounts and completes all needed reads.
+    fn teammate_completes_reads() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                !s.read_failed
+            },
+            fn(s: State) {
+                all p in 1..NEEDED + 1 {
+                    p in s.read_done
+                }
+            }
+        )
+    }
+}
+
+model fixed {
+    const N = 4;
+    const NEEDED = 2;
+    const PUBLISH_AFTER_BLOBS = true;
+    const LAZY_HYDRATE = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [
+        State::manifest_blobs_exist_in_r2,
+        State::no_missing_blob_read,
+        State::unused_packs_never_fetched,
+        State::protocol_invariants,
+    ];
+    properties = [State::teammate_completes_reads];
+    fairness = [
+        weakly_fair(State::upload_pack),
+        weakly_fair(State::publish_manifest),
+        weakly_fair(State::mount),
+        weakly_fair(State::read_needed),
+    ];
+}
+
+// Bug model: publishing the manifest before all packs are in R2 causes a 404/EIO on cold read.
+model publishes_manifest_before_blobs {
+    ..fixed;
+    const PUBLISH_AFTER_BLOBS = false;
+    invariants = [
+        State::manifest_blobs_exist_in_r2,
+        State::no_missing_blob_read,
+    ];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::manifest_blobs_exist_in_r2);
+}
+
+// Bug model: eager hydration fetches unused packs (> NEEDED) on mount instead of lazily.
+model eager_mount_fetches_unused {
+    ..fixed;
+    const LAZY_HYDRATE = false;
+    invariants = [State::unused_packs_never_fetched];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::unused_packs_never_fetched);
+}

@@ -1,0 +1,221 @@
+// Bounded local LRU cache: active-read pinning and R2-backed eviction safety
+// (src/blob_store.rs, BlobStore::ensure_local & LruState::evict_over).
+//
+// The local SSD cache holds packs up to capacity CAP. Packs in R2 are durable and can always be
+// re-fetched on miss; newly written local blobs must finish uploading to R2 before they may be
+// evicted. Readers pin a pack while reading a slice from it so concurrent LRU eviction cannot
+// unlink the file out from under an in-flight read.
+//
+// Properties verified:
+// 1. Active reads never lose their pack mid-read.
+// 2. Eviction never drops a blob that has not yet been confirmed in R2 (no data loss).
+// 3. Once a burst of reads finishes (reads_remaining == 0) and uploads confirm, eviction
+//    eventually restores local_count <= CAP.
+
+const N: Int;
+const CAP: Int;
+const MAX_READS: Int;
+// True: evictor skips packs currently pinned by an in-flight reader.
+// False: bug model that deletes a pack even while a reader is mid-read.
+const PIN_ACTIVE_READS: Bool;
+// True: evictor only evicts blobs that are confirmed durable in R2.
+// False: bug model that evicts a locally written blob before R2 confirms PUT.
+const REQUIRE_R2_BEFORE_EVICT: Bool;
+
+struct State {
+    // Blobs confirmed durable in R2.
+    r2: Set<Int>,
+    // Blobs currently stored on local SSD, plus exact tracked count for SMT proof.
+    local: Set<Int>,
+    local_count: Int,
+    // Blobs currently pinned by an active read operation.
+    pinned: Set<Int>,
+    // Remaining read operations in the workload burst (models quiescence after a build finishes).
+    reads_remaining: Int,
+    // Blobs that have ever been committed and must remain recoverable from (local | r2).
+    durable_expected: Set<Int>,
+    // Set true if a reader saw its pinned blob disappear mid-read.
+    read_corrupted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        let prefilled = {1, 2, 3};
+        State {
+            r2: prefilled,
+            local: {},
+            local_count: 0,
+            pinned: {},
+            reads_remaining: MAX_READS,
+            durable_expected: prefilled,
+            read_corrupted: false,
+        }
+    }
+
+    // Start reading a pack p that exists in R2 (hydrating it into local cache if absent).
+    action begin_read(self) -> State {
+        require self.reads_remaining > 0;
+        any p in 1..N + 1 {
+            require (p in self.r2) && !(p in self.pinned);
+            let added = if p in self.local { 0 } else { 1 };
+            Self {
+                ..self,
+                local: self.local | {p},
+                local_count: self.local_count + added,
+                pinned: self.pinned | {p},
+                reads_remaining: self.reads_remaining - 1,
+            }
+        }
+    }
+
+    // Finish reading a pinned pack: verify it is still present locally, then unpin.
+    action finish_read(self) -> State {
+        any p in 1..N + 1 {
+            require p in self.pinned;
+            let lost = !(p in self.local);
+            Self {
+                ..self,
+                pinned: self.pinned - {p},
+                read_corrupted: self.read_corrupted || lost,
+            }
+        }
+    }
+
+    // Local write creates blob N in local cache (not yet confirmed in R2).
+    action local_write(self) -> State {
+        require !(N in self.local) && !(N in self.r2);
+        Self {
+            ..self,
+            local: self.local | {N},
+            local_count: self.local_count + 1,
+            durable_expected: self.durable_expected | {N},
+        }
+    }
+
+    // Background uploader confirms blob N in R2.
+    action upload_to_r2(self) -> State {
+        require (N in self.local) && !(N in self.r2);
+        Self {
+            ..self,
+            r2: self.r2 | {N},
+        }
+    }
+
+    // LRU evictor removes one eligible blob when local cache exceeds CAP.
+    action evict_one(self) -> State {
+        require self.local_count > CAP;
+        any p in 1..N + 1 {
+            require p in self.local;
+            require !PIN_ACTIVE_READS || !(p in self.pinned);
+            require !REQUIRE_R2_BEFORE_EVICT || (p in self.r2);
+            Self {
+                ..self,
+                local: self.local - {p},
+                local_count: self.local_count - 1,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.begin_read(),
+            self.finish_read(),
+            self.local_write(),
+            self.upload_to_r2(),
+            self.evict_one(),
+        }
+    }
+
+    // Every pinned read still has its pack present locally and never saw corruption.
+    fn active_reads_present_locally(self) -> Bool {
+        !self.read_corrupted && (self.pinned <= self.local)
+    }
+
+    // No committed/expected blob is ever lost from (local U r2).
+    fn evicted_always_recoverable(self) -> Bool {
+        self.durable_expected <= (self.local | self.r2)
+    }
+
+    // Inductive strengthening on domain bounds and exact local_count accounting.
+    fn state_well_formed(self) -> Bool {
+        let prefilled_in_r2 = {1, 2, 3} <= self.r2;
+        let expected_bound = self.durable_expected == {1, 2, 3}
+        || self.durable_expected == {1, 2, 3, N};
+        let r2_bound = self.r2 <= self.durable_expected;
+        let local_bound = self.local <= self.durable_expected;
+        let pinned_in_r2 = self.pinned <= self.r2;
+        let c1 = if 1 in self.local { 1 } else { 0 };
+        let c2 = if 2 in self.local { 1 } else { 0 };
+        let c3 = if 3 in self.local { 1 } else { 0 };
+        let c4 = if N in self.local { 1 } else { 0 };
+        let count_exact = self.local_count == c1 + c2 + c3 + c4;
+        prefilled_in_r2
+        && expected_bound
+        && r2_bound
+        && local_bound
+        && pinned_in_r2
+        && count_exact
+        && self.reads_remaining >= 0
+    }
+
+    fn is_done(self) -> Bool {
+        self.reads_remaining == 0
+        && self.pinned == {}
+        && self.local_count <= CAP
+        && (!(N in self.local) || (N in self.r2))
+    }
+
+    // Once the read burst drains, eviction eventually brings local_count back within CAP.
+    fn cache_reclaims_to_cap() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.reads_remaining == 0 && s.local_count > CAP
+            },
+            fn(s: State) {
+                s.local_count <= CAP
+            }
+        )
+    }
+}
+
+model fixed {
+    const N = 4;
+    const CAP = 2;
+    const MAX_READS = 4;
+    const PIN_ACTIVE_READS = true;
+    const REQUIRE_R2_BEFORE_EVICT = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [
+        State::active_reads_present_locally,
+        State::evicted_always_recoverable,
+        State::state_well_formed,
+    ];
+    properties = [State::cache_reclaims_to_cap];
+    fairness = [
+        weakly_fair(State::finish_read),
+        weakly_fair(State::upload_to_r2),
+        weakly_fair(State::evict_one),
+    ];
+}
+
+// Bug model: evicting a pack while a reader is mid-read violates active_reads_present_locally.
+model evicts_in_flight_pack {
+    ..fixed;
+    const PIN_ACTIVE_READS = false;
+    invariants = [State::active_reads_present_locally];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::active_reads_present_locally);
+}
+
+// Bug model: evicting a locally written blob before R2 confirms PUT loses data permanently.
+model evicts_unpushed_blob {
+    ..fixed;
+    const REQUIRE_R2_BEFORE_EVICT = false;
+    invariants = [State::evicted_always_recoverable];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::evicted_always_recoverable);
+}

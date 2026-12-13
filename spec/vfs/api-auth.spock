@@ -1,0 +1,160 @@
+// API authorization and fail-closed deployment invariant (worker/src/index.ts, authorize).
+//
+// A public CloudCache Worker serves its landing page on `/` and its R2-backed cache API under
+// `/api/*`. Every `/api/*` data endpoint requires valid authorization:
+//   - Bearer token mode (`CLOUDCACHE_TOKEN` set): requires matching `Authorization: Bearer <token>`.
+//   - Access mode (`AUTH_MODE = "access"`): requires a Cloudflare Access JWT that verifies against
+//     the team's keys, audience, issuer and validity window (tests/access.test.ts).
+//   - Misconfigured (neither set): MUST fail closed (503), never exposing R2.
+//
+// Properties verified:
+// 1. Unauthorized requests (missing token, wrong token, or misconfigured worker) NEVER read or
+//    write R2.
+// 2. Authorized requests succeed and can store and read blobs.
+
+// True: Worker fails closed (503) when CLOUDCACHE_TOKEN is unset and AUTH_MODE is unset.
+// False: bug model that defaults to open when someone forgets to set CLOUDCACHE_TOKEN.
+const FAIL_CLOSED: Bool;
+// True: Worker rejects missing/wrong Bearer tokens on /api/* before touching R2.
+// False: bug model that forgets to check Authorization on GET or PUT.
+const ENFORCE_BEARER: Bool;
+
+struct State {
+    // Whether the Worker has a CLOUDCACHE_TOKEN configured.
+    token_configured: Bool,
+    // Whether an authorized blob has been stored in R2.
+    r2_has_blob: Bool,
+    // Count of unauthorized requests rejected (401/503).
+    rejected: Int,
+    // Set true if any unauthorized request ever read or wrote R2.
+    unauthorized_access: Bool,
+    // Whether an authorized client completed both PUT and GET.
+    authorized_done: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            token_configured: false,
+            r2_has_blob: false,
+            rejected: 0,
+            unauthorized_access: false,
+            authorized_done: false,
+        }
+    }
+
+    // Operator configures CLOUDCACHE_TOKEN via `cf workers secrets update`.
+    action configure_token(self) -> State {
+        require !self.token_configured;
+        Self {
+            ..self,
+            token_configured: true,
+        }
+    }
+
+    // Request arrives while Worker is misconfigured (no token set yet).
+    action request_while_unconfigured(self) -> State {
+        require !self.token_configured && self.rejected < 2;
+        if FAIL_CLOSED {
+            Self {
+                ..self,
+                rejected: self.rejected + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                r2_has_blob: true,
+                unauthorized_access: true,
+            }
+        }
+    }
+
+    // Request arrives with missing or wrong Bearer token once configured.
+    action request_bad_token(self) -> State {
+        require self.token_configured && self.rejected < 2;
+        if ENFORCE_BEARER {
+            Self {
+                ..self,
+                rejected: self.rejected + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                unauthorized_access: true,
+            }
+        }
+    }
+
+    // Authorized client sends PUT /api/b/<hash> with matching Bearer token.
+    action authorized_put(self) -> State {
+        require self.token_configured && !self.r2_has_blob;
+        Self {
+            ..self,
+            r2_has_blob: true,
+        }
+    }
+
+    // Authorized client sends GET /api/b/<hash> with matching Bearer token.
+    action authorized_get(self) -> State {
+        require self.token_configured && self.r2_has_blob && !self.authorized_done;
+        Self {
+            ..self,
+            authorized_done: true,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.configure_token(),
+            self.request_while_unconfigured(),
+            self.request_bad_token(),
+            self.authorized_put(),
+            self.authorized_get(),
+        }
+    }
+
+    // No unauthorized request ever reads or writes R2.
+    fn no_unauthorized_r2_access(self) -> Bool {
+        !self.unauthorized_access
+    }
+
+    // R2 is never written while auth is unconfigured.
+    fn r2_requires_configured_auth(self) -> Bool {
+        !self.r2_has_blob || self.token_configured
+    }
+
+    fn is_done(self) -> Bool {
+        self.token_configured && self.r2_has_blob && self.authorized_done
+    }
+}
+
+model fixed {
+    const FAIL_CLOSED = true;
+    const ENFORCE_BEARER = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [
+        State::no_unauthorized_r2_access,
+        State::r2_requires_configured_auth,
+    ];
+}
+
+// Bug model: forgetting to fail closed when CLOUDCACHE_TOKEN is unset exposes R2 publicly.
+model fails_open_when_unconfigured {
+    ..fixed;
+    const FAIL_CLOSED = false;
+    invariants = [
+        State::no_unauthorized_r2_access,
+        State::r2_requires_configured_auth,
+    ];
+    expect = invariant(State::no_unauthorized_r2_access);
+}
+
+// Bug model: missing Authorization check allows bad/missing tokens to access R2.
+model skips_bearer_check {
+    ..fixed;
+    const ENFORCE_BEARER = false;
+    invariants = [State::no_unauthorized_r2_access];
+    expect = invariant(State::no_unauthorized_r2_access);
+}

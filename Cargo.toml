@@ -3,6 +3,8 @@ members = [
     "crates/cloudbuild-protocol",
     "crates/cloudbuild-sync",
     "crates/cloudbuild-rbe",
+    "crates/cloudbuild-vfs-core",
+    "crates/cloudbuild-vfs",
     "crates/cloudbuild",
 ]
 resolver = "3"

@@ -1,0 +1,281 @@
+// Ledger-mediated retention: concurrent push, /has, publish, expiry and blob collection
+// (packages/cloudcache-cli/src/server/ledger.ts, server/index.ts; RFD0003).
+//
+// One client pushes a tree that references blobs {1..N}: it asks /has, uploads what is missing
+// (beginUpload -> R2 put -> finishUpload), and publishes. Concurrently the collector expires the
+// tree's root and deletes blobs that no live root references and that are no longer fresh.
+// Time passing is modelled by `age`, which may make any blob stale at any moment.
+//
+// The ledger is a single-threaded Durable Object, so every ledger transition below is atomic; the
+// only interleaving is R2 I/O, modelled by splitting each upload and each deletion into a ledger
+// step and a separate R2 step.
+//
+// Properties verified:
+// 1. A live root only references blobs that exist in R2 (mounts never hit a missing blob).
+// 2. A blob the ledger reports live exists in R2 (so /has never lies about presence).
+// Bug models show each check fails without: the deletion wait on re-upload, and the ledger
+// check on publish.
+
+const N: Int;
+// True: beginUpload waits until an in-flight R2 delete of the same blob has completed.
+const WAIT_FOR_DELETE: Bool;
+// True: publish checks every reference is live in the ledger instead of trusting the client.
+const LEDGER_CHECKS_PUBLISH: Bool;
+
+struct State {
+    // Blobs present in R2.
+    r2: Set<Int>,
+    // Ledger blob states.
+    live: Set<Int>,
+    uploading: Set<Int>,
+    deleting: Set<Int>,
+    // Blobs seen within the grace window (uploaded, confirmed by /has, or refreshed by publish).
+    fresh: Set<Int>,
+    // Deletions issued by the collector whose R2 delete has not been applied yet.
+    pending_delete: Set<Int>,
+    // Uploads whose R2 put has been applied but whose finishUpload has not run yet.
+    put_done: Set<Int>,
+    // Whether the tree's root is live in the ledger.
+    root_live: Bool,
+    // Client view: blobs /has reported present, and blobs it uploaded itself.
+    believed: Set<Int>,
+    uploaded: Set<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            r2: {},
+            live: {},
+            uploading: {},
+            deleting: {},
+            fresh: {},
+            pending_delete: {},
+            put_done: {},
+            root_live: false,
+            believed: {},
+            uploaded: {},
+        }
+    }
+
+    // /has: live blobs are present (and refreshed); anything else is missing.
+    action has(self) -> State {
+        any p in 1..N + 1 {
+            require !(p in self.believed) && !(p in self.uploaded);
+            require p in self.live;
+            Self {
+                ..self,
+                believed: self.believed | {p},
+                fresh: self.fresh | {p},
+            }
+        }
+    }
+
+    // beginUpload: mark uploading. With WAIT_FOR_DELETE it blocks while a deletion is in flight.
+    action begin_upload(self) -> State {
+        any p in 1..N + 1 {
+            require !(p in self.believed) && !(p in self.uploaded) && !(p in self.uploading);
+            require !(p in self.live);
+            require !WAIT_FOR_DELETE || !(p in self.pending_delete);
+            Self {
+                ..self,
+                uploading: self.uploading | {p},
+            }
+        }
+    }
+
+    // The client's R2 put lands.
+    action put_r2(self) -> State {
+        any p in 1..N + 1 {
+            require p in self.uploading && !(p in self.put_done);
+            Self {
+                ..self,
+                r2: self.r2 | {p},
+                put_done: self.put_done | {p},
+            }
+        }
+    }
+
+    // finishUpload: the blob becomes live and fresh.
+    action finish_upload(self) -> State {
+        any p in 1..N + 1 {
+            require p in self.put_done;
+            Self {
+                ..self,
+                uploading: self.uploading - {p},
+                put_done: self.put_done - {p},
+                live: self.live | {p},
+                deleting: self.deleting - {p},
+                fresh: self.fresh | {p},
+                uploaded: self.uploaded | {p},
+            }
+        }
+    }
+
+    // publish: the client believes every reference is present.
+    action publish(self) -> State {
+        require !self.root_live;
+        require all p in 1..N + 1 {
+            (p in self.believed) || (p in self.uploaded)
+        };
+        if !LEDGER_CHECKS_PUBLISH
+        || (
+            all p in 1..N + 1 {
+                p in self.live
+            }
+        ) {
+            Self {
+                ..self,
+                root_live: true,
+                fresh: self.fresh | (if LEDGER_CHECKS_PUBLISH { self.live } else { {} }),
+            }
+        } else {
+            // 409: the client starts over.
+            Self {
+                ..self,
+                believed: {},
+                uploaded: {},
+            }
+        }
+    }
+
+    // Time passes: a blob leaves the grace window.
+    action age(self) -> State {
+        any p in 1..N + 1 {
+            require p in self.fresh;
+            Self {
+                ..self,
+                fresh: self.fresh - {p},
+            }
+        }
+    }
+
+    // The collector expires the root; the client may later republish.
+    action expire(self) -> State {
+        require self.root_live;
+        Self {
+            ..self,
+            root_live: false,
+            believed: {},
+            uploaded: {},
+        }
+    }
+
+    // The collector selects an unreferenced, stale, live blob: it becomes deleting in the ledger.
+    action sweep_select(self) -> State {
+        any p in 1..N + 1 {
+            require p in self.live && !(p in self.fresh) && !self.root_live;
+            Self {
+                ..self,
+                live: self.live - {p},
+                deleting: self.deleting | {p},
+                pending_delete: self.pending_delete | {p},
+            }
+        }
+    }
+
+    // The collector's R2 delete lands, then the ledger row is removed.
+    action sweep_apply(self) -> State {
+        any p in 1..N + 1 {
+            require p in self.pending_delete;
+            Self {
+                ..self,
+                r2: self.r2 - {p},
+                pending_delete: self.pending_delete - {p},
+                deleting: self.deleting - {p},
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.has(),
+            self.begin_upload(),
+            self.put_r2(),
+            self.finish_upload(),
+            self.publish(),
+            self.age(),
+            self.expire(),
+            self.sweep_select(),
+            self.sweep_apply(),
+        }
+    }
+
+    // A live root only references blobs that exist in R2.
+    fn live_roots_reference_existing_blobs(self) -> Bool {
+        !self.root_live
+        || (
+            all p in 1..N + 1 {
+                p in self.r2
+            }
+        )
+    }
+
+    // A blob the ledger reports live exists in R2.
+    fn ledger_live_implies_r2(self) -> Bool {
+        self.live <= self.r2
+    }
+
+    // Inductive strengthening.
+    fn protocol_invariants(self) -> Bool {
+        let root_refs_live = !self.root_live
+        || (
+            all p in 1..N + 1 {
+                p in self.live
+            }
+        );
+        let put_done_in_r2 = self.put_done <= self.r2;
+        let put_done_uploading = self.put_done <= self.uploading;
+        let pending_is_deleting = self.pending_delete == self.deleting;
+        let pending_not_live = all p in self.pending_delete {
+            !(p in self.live)
+        };
+        let pending_not_uploading = all p in self.pending_delete {
+            !(p in self.uploading)
+        };
+        let uploading_not_live = all p in self.uploading {
+            !(p in self.live)
+        };
+        let in_range = all p in self.r2 {
+            p >= 1 && p <= N
+        };
+        root_refs_live
+        && put_done_in_r2
+        && put_done_uploading
+        && pending_is_deleting
+        && pending_not_live
+        && pending_not_uploading
+        && uploading_not_live
+        && in_range
+    }
+}
+
+model fixed {
+    const N = 2;
+    const WAIT_FOR_DELETE = true;
+    const LEDGER_CHECKS_PUBLISH = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::live_roots_reference_existing_blobs,
+        State::ledger_live_implies_r2,
+        State::protocol_invariants,
+    ];
+}
+
+// Bug model: a re-upload that does not wait for an in-flight deletion is deleted after it lands.
+model upload_skips_deletion_wait {
+    ..fixed;
+    const WAIT_FOR_DELETE = false;
+    invariants = [State::ledger_live_implies_r2];
+    expect = invariant(State::ledger_live_implies_r2);
+}
+
+// Bug model: publishing on the client's word lets a root reference blobs that were collected
+// after /has confirmed them.
+model publish_trusts_client {
+    ..fixed;
+    const LEDGER_CHECKS_PUBLISH = false;
+    invariants = [State::live_roots_reference_existing_blobs];
+    expect = invariant(State::live_roots_reference_existing_blobs);
+}

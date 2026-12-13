@@ -1,0 +1,168 @@
+// Copy-on-write isolation across worktrees sharing one local CAS pack cache
+// (src/vfs.rs, CloudCacheFs::ensure_dirty & write).
+//
+// Two worktrees (W1 and W2) both mount trees referencing the same shared immutable pack blob
+// (original value = 1). W1 mutates the file to value = 2 (e.g., a tool writing inside a mounted
+// directory). Meanwhile, the shared pack may be evicted from the local LRU cache and re-fetched
+// from R2.
+//
+// Properties verified:
+// 1. Shared pack immutability: the shared cached pack always holds value = 1.
+// 2. Worktree isolation: W2 always reads value = 1, never seeing W1's mutation.
+// 3. Read-your-own-writes: once W1 writes value = 2, W1 always reads 2 even if the shared pack
+//    is evicted from local LRU.
+
+const COPY_ON_WRITE: Bool;
+
+struct State {
+    // Original immutable value stored in R2 (always 1).
+    r2_val: Int,
+    // Value currently stored in the shared local pack cache (0 = evicted, 1 = original, 2 = corrupted).
+    shared_cache_val: Int,
+    // Whether W1 has detached onto its own per-mount dirty file, and its dirty value (0 = none).
+    w1_dirty: Bool,
+    w1_dirty_val: Int,
+    // Whether W1 has written value 2.
+    w1_wrote: Bool,
+    // Last values observed by W1 and W2 (0 = not yet read).
+    w1_last_read: Int,
+    w2_last_read: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            r2_val: 1,
+            shared_cache_val: 1,
+            w1_dirty: false,
+            w1_dirty_val: 0,
+            w1_wrote: false,
+            w1_last_read: 0,
+            w2_last_read: 0,
+        }
+    }
+
+    // W1 writes value 2 to the file.
+    action w1_write(self) -> State {
+        require !self.w1_wrote;
+        if COPY_ON_WRITE {
+            // Detach into per-mount dirty file without touching shared_cache_val.
+            Self {
+                ..self,
+                w1_dirty: true,
+                w1_dirty_val: 2,
+                w1_wrote: true,
+                w1_last_read: 0,
+            }
+        } else {
+            // Bug: overwrite the shared cached pack blob in place.
+            Self {
+                ..self,
+                shared_cache_val: 2,
+                w1_wrote: true,
+                w1_last_read: 0,
+            }
+        }
+    }
+
+    // Local LRU evicts the shared pack (only affects shared_cache_val, never per-mount dirty).
+    action evict_shared_pack(self) -> State {
+        require self.shared_cache_val != 0;
+        Self {
+            ..self,
+            shared_cache_val: 0,
+        }
+    }
+
+    // W1 reads the file (from its dirty file if detached, else from shared cache / R2).
+    action w1_read(self) -> State {
+        if self.w1_dirty {
+            Self {
+                ..self,
+                w1_last_read: self.w1_dirty_val,
+            }
+        } else if self.shared_cache_val != 0 {
+            Self {
+                ..self,
+                w1_last_read: self.shared_cache_val,
+            }
+        } else {
+            // Hydrate from R2 into shared cache.
+            Self {
+                ..self,
+                shared_cache_val: self.r2_val,
+                w1_last_read: self.r2_val,
+            }
+        }
+    }
+
+    // W2 reads the file (always backed by the shared immutable pack / R2).
+    action w2_read(self) -> State {
+        if self.shared_cache_val != 0 {
+            Self {
+                ..self,
+                w2_last_read: self.shared_cache_val,
+            }
+        } else {
+            Self {
+                ..self,
+                shared_cache_val: self.r2_val,
+                w2_last_read: self.r2_val,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.w1_write(), self.evict_shared_pack(), self.w1_read(), self.w2_read(), }
+    }
+
+    // The shared local pack never holds corrupted bytes.
+    fn shared_pack_immutable(self) -> Bool {
+        self.shared_cache_val == 0 || self.shared_cache_val == 1
+    }
+
+    // W2 never observes W1's write.
+    fn worktree_isolation(self) -> Bool {
+        self.w2_last_read == 0 || self.w2_last_read == 1
+    }
+
+    // Once W1 writes 2, W1 always reads 2 (even after shared-pack eviction).
+    fn read_your_own_writes(self) -> Bool {
+        !self.w1_wrote || self.w1_last_read == 0 || self.w1_last_read == 2
+    }
+
+    // Inductive strengthening tying r2_val and W1's dirty state together.
+    fn cow_protocol_state(self) -> Bool {
+        self.r2_val == 1
+        && (self.w1_wrote == self.w1_dirty)
+        && (!self.w1_dirty || self.w1_dirty_val == 2)
+        && (self.w1_dirty || self.w1_dirty_val == 0)
+        && (
+            self.w1_last_read == 0 || (!self.w1_wrote && self.w1_last_read == 1)
+            || (self.w1_wrote && self.w1_last_read == 2)
+        )
+    }
+}
+
+model fixed {
+    const COPY_ON_WRITE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::shared_pack_immutable,
+        State::worktree_isolation,
+        State::read_your_own_writes,
+        State::cow_protocol_state,
+    ];
+}
+
+// Bug model: mutating the shared cached blob in place corrupts W2's reads.
+model mutates_shared_blob_in_place {
+    ..fixed;
+    const COPY_ON_WRITE = false;
+    invariants = [
+        State::shared_pack_immutable,
+        State::worktree_isolation,
+    ];
+    expect = invariant(State::shared_pack_immutable);
+}

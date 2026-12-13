@@ -1,0 +1,143 @@
+// Content-addressed integrity on a shared team Worker + R2 bucket
+// (src/blob_store.rs, BlobStore::ensure_local; worker/src/index.ts).
+//
+// In a shared team cache, any client can PUT /b/<hash> and GET /b/<hash>. A buggy client may
+// attempt to upload mismatched bytes under <hash>, or a truncated/corrupt response may arrive
+// over the network on GET.
+//
+// Properties verified:
+// 1. Worker PUT verification prevents R2 from ever storing mismatched bytes under <hash>.
+// 2. Client GET verification prevents the local LRU cache and VFS from ever admitting or
+//    serving corrupt bytes, even if the network or R2 returns bad data.
+
+// True: Worker hashes PUT bodies and rejects mismatches with 400 before writing R2.
+const VERIFY_ON_PUT: Bool;
+// True: Client verifies blake3(bytes) == hash before writing to local LRU cache and serving VFS.
+const VERIFY_ON_GET: Bool;
+
+// Content states: 0 = absent, 1 = valid bytes matching hash, 2 = corrupt/mismatched bytes.
+struct State {
+    r2: Int,
+    local_cache: Int,
+    served_to_vfs: Int,
+    rejected_puts: Int,
+    rejected_gets: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { r2: 0, local_cache: 0, served_to_vfs: 0, rejected_puts: 0, rejected_gets: 0, }
+    }
+
+    // An honest client uploads valid bytes matching the hash.
+    action put_valid(self) -> State {
+        require self.r2 == 0;
+        Self {
+            ..self,
+            r2: 1,
+        }
+    }
+
+    // A buggy or poisoned client attempts to upload mismatched bytes under the hash.
+    action put_corrupt(self) -> State {
+        require self.rejected_puts < 2;
+        if VERIFY_ON_PUT {
+            Self {
+                ..self,
+                rejected_puts: self.rejected_puts + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                r2: 2,
+            }
+        }
+    }
+
+    // Client fetches the blob from R2 (honest wire delivery).
+    action get_from_r2(self) -> State {
+        require self.r2 != 0 && self.local_cache == 0;
+        if VERIFY_ON_GET && self.r2 != 1 {
+            require self.rejected_gets < 2;
+            Self {
+                ..self,
+                rejected_gets: self.rejected_gets + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                local_cache: self.r2,
+                served_to_vfs: self.r2,
+            }
+        }
+    }
+
+    // Network corruption delivers bad bytes (2) on GET even when R2 holds valid bytes (1).
+    action get_corrupted_in_transit(self) -> State {
+        require self.r2 != 0 && self.local_cache == 0 && self.rejected_gets < 2;
+        if VERIFY_ON_GET {
+            Self {
+                ..self,
+                rejected_gets: self.rejected_gets + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                local_cache: 2,
+                served_to_vfs: 2,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.put_valid(),
+            self.put_corrupt(),
+            self.get_from_r2(),
+            self.get_corrupted_in_transit(),
+        }
+    }
+
+    // R2 never stores corrupt bytes under a content hash.
+    fn r2_never_holds_corrupt_blob(self) -> Bool {
+        self.r2 == 0 || self.r2 == 1
+    }
+
+    // Local cache and VFS never admit or serve corrupt bytes.
+    fn local_cache_never_admits_corrupt_blob(self) -> Bool {
+        (self.local_cache == 0 || self.local_cache == 1)
+        && (self.served_to_vfs == 0 || self.served_to_vfs == 1)
+    }
+
+    fn is_done(self) -> Bool {
+        self.r2 == 1 && self.local_cache == 1 && self.served_to_vfs == 1
+    }
+}
+
+model fixed {
+    const VERIFY_ON_PUT = true;
+    const VERIFY_ON_GET = true;
+    init = State::init;
+    next = State::next;
+    terminal = State::is_done;
+    invariants = [
+        State::r2_never_holds_corrupt_blob,
+        State::local_cache_never_admits_corrupt_blob,
+    ];
+}
+
+// Bug model: Worker skips hash verification on PUT -> shared R2 bucket can be poisoned.
+model worker_skips_put_verification {
+    ..fixed;
+    const VERIFY_ON_PUT = false;
+    invariants = [State::r2_never_holds_corrupt_blob];
+    expect = invariant(State::r2_never_holds_corrupt_blob);
+}
+
+// Bug model: Client skips hash verification on GET -> corrupt wire bytes enter local LRU & VFS.
+model client_skips_get_verification {
+    ..fixed;
+    const VERIFY_ON_GET = false;
+    invariants = [State::local_cache_never_admits_corrupt_blob];
+    expect = invariant(State::local_cache_never_admits_corrupt_blob);
+}

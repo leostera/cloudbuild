@@ -1,0 +1,182 @@
+// Concurrent publishes of one root name, against collection
+// (packages/cloudcache-cli/src/server/index.ts `publishRoot`, server/ledger.ts `publish`, `use`;
+// RFD0003).
+//
+// Two clients publish the same root name with different contents, which is common: Bazel action
+// results from non-hermetic actions, or installs whose postinstall output is not reproducible.
+// Version 1 references blob 1 and version 2 references blob 2. Each publish writes the root object
+// to R2 and then commits its references in the ledger; a commit whose references are not live is
+// rejected and the client deletes the object it wrote. The collector deletes blobs that the live
+// root does not reference, and may expire the root, deleting its object later.
+//
+// A lookup serves the R2 object. With `BIND_ETAG` the ledger records which object (its R2 etag)
+// its references belong to, and a lookup serves the object only if it is that one.
+//
+// Property verified: whatever a lookup serves only references blobs in R2
+// (`served_root_is_complete`). The bug model shows it fails without binding the references to the
+// object: the last commit and the last put can come from different clients.
+
+// True: the ledger binds a root's references to the R2 etag of the object they were parsed from.
+const BIND_ETAG: Bool;
+
+struct State {
+    // Which version the R2 object at the root's key holds; 0 when absent.
+    object: Int,
+    // Whether the root is live in the ledger, the version its references belong to, and (with
+    // BIND_ETAG) the version it serves.
+    live: Bool,
+    refs_of: Int,
+    // Blobs in R2: blob v is the one version v references.
+    blobs: Set<Int>,
+    // Clients that wrote their object and have not committed yet, and clients done.
+    put_done: Set<Int>,
+    done: Set<Int>,
+    // An expiry whose R2 delete of the root object has not landed yet.
+    pending_delete: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            object: 0,
+            live: false,
+            refs_of: 0,
+            blobs: {1, 2},
+            put_done: {},
+            done: {},
+            pending_delete: false,
+        }
+    }
+
+    // A client writes its version of the root object.
+    action put(self) -> State {
+        any v in 1..3 {
+            require !(v in self.put_done) && !(v in self.done);
+            Self {
+                ..self,
+                object: v,
+                put_done: self.put_done | {v},
+            }
+        }
+    }
+
+    // The client commits: its references must be live, otherwise it deletes the object it wrote.
+    action commit(self) -> State {
+        any v in 1..3 {
+            require v in self.put_done;
+            if v in self.blobs {
+                Self {
+                    ..self,
+                    live: true,
+                    refs_of: v,
+                    put_done: self.put_done - {v},
+                    done: self.done | {v},
+                }
+            } else {
+                Self {
+                    ..self,
+                    object: 0,
+                    put_done: self.put_done - {v},
+                    done: self.done | {v},
+                }
+            }
+        }
+    }
+
+    // Collection deletes a blob the live root does not reference.
+    action collect(self) -> State {
+        any p in 1..3 {
+            require p in self.blobs && !(self.live && self.refs_of == p);
+            Self {
+                ..self,
+                blobs: self.blobs - {p},
+            }
+        }
+    }
+
+    // Collection expires the root; its R2 delete lands later.
+    action expire(self) -> State {
+        require self.live && !self.pending_delete;
+        Self {
+            ..self,
+            live: false,
+            refs_of: 0,
+            pending_delete: true,
+        }
+    }
+
+    action expire_apply(self) -> State {
+        require self.pending_delete;
+        Self {
+            ..self,
+            object: 0,
+            pending_delete: false,
+        }
+    }
+
+    // Once both clients are done, the root may expire and both try again.
+    action retry(self) -> State {
+        require self.done == {1, 2} && !self.pending_delete;
+        Self {
+            ..self,
+            done: {},
+            blobs: {1, 2},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.put(),
+            self.commit(),
+            self.collect(),
+            self.expire(),
+            self.expire_apply(),
+            self.retry(),
+        }
+    }
+
+    // What a lookup serves: the object, if the root is live and (with BIND_ETAG) it is the one
+    // the references belong to; 0 is a miss.
+    fn served(self) -> Int {
+        if self.live && self.object != 0 && (!BIND_ETAG || self.object == self.refs_of) {
+            self.object
+        } else {
+            0
+        }
+    }
+
+    // A served root only references blobs that exist in R2.
+    fn served_root_is_complete(self) -> Bool {
+        self.served() == 0 || self.served() in self.blobs
+    }
+
+    // Inductive strengthening.
+    fn protocol_invariants(self) -> Bool {
+        let live_refs_exist = !self.live || (self.refs_of in self.blobs);
+        let ranges = self.object >= 0 && self.object <= 2 && self.refs_of >= 0 && self.refs_of <= 2;
+        let live_has_refs = self.live == (self.refs_of != 0);
+        let blobs_range = all p in self.blobs {
+            p >= 1 && p <= 2
+        };
+        live_refs_exist && ranges && live_has_refs && blobs_range
+    }
+}
+
+model fixed {
+    const BIND_ETAG = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::served_root_is_complete,
+        State::protocol_invariants,
+    ];
+}
+
+// Bug model: references are not bound to the object, so the last put and the last commit can come
+// from different clients and collection deletes what the served object references.
+model refs_unbound_to_object {
+    ..fixed;
+    const BIND_ETAG = false;
+    invariants = [State::served_root_is_complete];
+    expect = invariant(State::served_root_is_complete);
+}

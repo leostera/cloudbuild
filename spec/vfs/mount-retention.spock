@@ -1,0 +1,212 @@
+// Mounted trees against retention and the storage budget
+// (packages/cloudcache-cli/src/server/ledger.ts `expireRoots`, crates/cloudcache/src/daemon.rs
+// `refresh_leases`; RFD0003 "Long-lived mounts").
+//
+// A daemon mounts a published tree that references blobs {1..N} and reads them lazily: a blob
+// not yet in the local cache is fetched from R2 on first read. While the tree is mounted the
+// daemon looks it up every heartbeat (6 hours), which records a use in the ledger. The collector
+// expires roots unused for longer than the retention window, and, when the bucket is over its
+// `maxStorageGb` budget, least recently used roots; it then deletes blobs no live root
+// references (the 24-hour grace delays this, it does not prevent it).
+//
+// Time is abstracted to how long ago the root was last used:
+//   0: within the protection window (one day, four heartbeats),
+//   1: older than that but within retention,
+//   2: past retention.
+//
+// Property verified: a mounted tree never loses a blob it has not read yet
+// (`mounted_reads_never_miss`), so a long-lived mount never fails with EIO.
+// Bug models show it fails without: the budget sparing recently used roots, and retention being
+// at least the protection window (so a heartbeat always lands before expiry).
+
+const N: Int;
+// True: budget expiry never removes a root used within the protection window.
+const BUDGET_SPARES_RECENT: Bool;
+// True: retention is at least the protection window, so a mounted root's heartbeat always lands
+// before it can pass retention.
+const RETENTION_COVERS_HEARTBEAT: Bool;
+
+struct State {
+    // Whether the root is live in the ledger.
+    root_live: Bool,
+    // How long ago the root was last used (see above).
+    age: Int,
+    // Whether a daemon has the tree mounted.
+    mounted: Bool,
+    // Blobs in R2, and blobs in the daemon's local cache.
+    r2: Set<Int>,
+    cached: Set<Int>,
+}
+
+impl State {
+    // A published tree whose blobs are all in R2.
+    action init() -> State {
+        State { root_live: true, age: 0, mounted: false, r2: 1..N + 1, cached: {} }
+    }
+
+    // Mounting fetches the manifest, which is a use. A tree that is gone cannot be mounted.
+    action mount(self) -> State {
+        require !self.mounted && self.root_live;
+        Self {
+            ..self,
+            mounted: true,
+            age: 0,
+            cached: {},
+        }
+    }
+
+    action unmount(self) -> State {
+        require self.mounted;
+        Self {
+            ..self,
+            mounted: false,
+            cached: {},
+        }
+    }
+
+    // A read of a blob not yet cached fetches it from R2; a missing blob is EIO, which the
+    // invariant rules out, so the read is only modelled when it succeeds.
+    action read(self) -> State {
+        any p in 1..N + 1 {
+            require self.mounted && !(p in self.cached) && p in self.r2;
+            Self {
+                ..self,
+                cached: self.cached | {p},
+            }
+        }
+    }
+
+    // The daemon's heartbeat looks the tree up: a use, if the root is still live.
+    action heartbeat(self) -> State {
+        require self.mounted && self.root_live && self.age > 0;
+        Self {
+            ..self,
+            age: 0,
+        }
+    }
+
+    // Time passes. While mounted, the heartbeat lands before the root leaves the protection
+    // window, unless retention is shorter than the heartbeat interval.
+    action tick(self) -> State {
+        require self.age < 2;
+        require !(self.mounted && self.root_live && RETENTION_COVERS_HEARTBEAT && self.age == 0);
+        Self {
+            ..self,
+            age: self.age + 1,
+        }
+    }
+
+    // Retention: a root unused for longer than retention expires.
+    action expire_retention(self) -> State {
+        require self.root_live && self.age == 2;
+        Self {
+            ..self,
+            root_live: false,
+        }
+    }
+
+    // Budget: when over budget, the least recently used root expires.
+    action expire_budget(self) -> State {
+        require self.root_live;
+        require !BUDGET_SPARES_RECENT || self.age >= 1;
+        Self {
+            ..self,
+            root_live: false,
+        }
+    }
+
+    // Collection deletes a blob no live root references.
+    action collect(self) -> State {
+        any p in 1..N + 1 {
+            require !self.root_live && p in self.r2;
+            Self {
+                ..self,
+                r2: self.r2 - {p},
+            }
+        }
+    }
+
+    // Once the tree is gone, the next install pushes its blobs again and republishes it.
+    action republish(self) -> State {
+        require !self.root_live;
+        Self {
+            ..self,
+            root_live: true,
+            age: 0,
+            r2: 1..N + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.republish(),
+            self.mount(),
+            self.unmount(),
+            self.read(),
+            self.heartbeat(),
+            self.tick(),
+            self.expire_retention(),
+            self.expire_budget(),
+            self.collect(),
+        }
+    }
+
+    // A mounted tree can still read every blob: it is cached locally or still in R2.
+    fn mounted_reads_never_miss(self) -> Bool {
+        !self.mounted
+        || (
+            all p in 1..N + 1 {
+                p in self.cached || p in self.r2
+            }
+        )
+    }
+
+    // Inductive strengthening: while mounted, the root stays live and recently used.
+    fn protocol_invariants(self) -> Bool {
+        let mounted_live = !self.mounted || (self.root_live && self.age == 0);
+        let live_complete = !self.root_live
+        || (
+            all p in 1..N + 1 {
+                p in self.r2
+            }
+        );
+        let age_range = self.age >= 0 && self.age <= 2;
+        let in_range = all p in self.r2 {
+            p >= 1 && p <= N
+        };
+        let cached_range = all p in self.cached {
+            p >= 1 && p <= N
+        };
+        mounted_live && live_complete && age_range && in_range && cached_range
+    }
+}
+
+model fixed {
+    const N = 2;
+    const BUDGET_SPARES_RECENT = true;
+    const RETENTION_COVERS_HEARTBEAT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::mounted_reads_never_miss,
+        State::protocol_invariants,
+    ];
+}
+
+// Bug model: budget expiry in plain least-recently-used order removes a mounted tree that was
+// used minutes ago once the bucket is over budget, and collection then deletes its blobs.
+model budget_expires_mounted_tree {
+    ..fixed;
+    const BUDGET_SPARES_RECENT = false;
+    invariants = [State::mounted_reads_never_miss];
+    expect = invariant(State::mounted_reads_never_miss);
+}
+
+// Bug model: a retention window shorter than the heartbeat interval (`retentionDays: 0` or
+// `0.1`) expires a mounted tree between two heartbeats.
+model retention_below_heartbeat {
+    ..fixed;
+    const RETENTION_COVERS_HEARTBEAT = false;
+    invariants = [State::mounted_reads_never_miss];
+    expect = invariant(State::mounted_reads_never_miss);
+}
