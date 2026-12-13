@@ -1579,7 +1579,7 @@ pub async fn build_tiered_cas(
             if let Some(ms) = latency {
                 let store = Arc::new(HttpR2Cas::new(HttpR2CasConfig {
                     base_url: normalized.clone(),
-                    bearer_token: None,
+                    bearer_token: primary_host.resolved_token(),
                     cf_access_client_id: None,
                     cf_access_client_secret: None,
                     connect_timeout_ms: Some(400),

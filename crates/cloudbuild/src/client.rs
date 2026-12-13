@@ -405,6 +405,104 @@ impl RpcClient {
         self.read_response(req_id).await
     }
 
+    /// Upload a batch of in-memory CAS blobs using a single LZ4-compressed HTTP request over LAN
+    /// (`POST /direct/blobs`) when connected to a direct peer, falling back to sequential
+    /// WebSocket `blob.put` frames over WAN.
+    pub async fn upload_blobs_bytes_bulk(&mut self, blobs: &[(ContentHash, Bytes)]) -> Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        if let Some(peer) = self.direct_peer.clone() {
+            let owned: Vec<(ContentHash, Bytes)> = blobs.to_vec();
+            let compressed = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                for (hash, data) in owned {
+                    enc.write_all(hash.as_bytes())?;
+                    enc.write_all(&(data.len() as u64).to_le_bytes())?;
+                    enc.write_all(&data)?;
+                }
+                Ok(enc.finish()?)
+            })
+            .await??;
+
+            if direct_http_call(
+                &peer,
+                hyper::Method::POST,
+                "/direct/blobs",
+                Some("application/x-cloudbuild-blobs-lz4"),
+                Bytes::from(compressed),
+            )
+            .await
+            .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        for (hash, data) in blobs {
+            self.upload_blob_bytes(*hash, data).await?;
+        }
+        Ok(())
+    }
+
+    /// Download multiple remote artifacts into memory in a single LZ4-compressed HTTP request
+    /// (`POST /direct/artifacts`) when connected to a direct LAN peer. Returns `None` if no
+    /// direct peer is attached or if the bulk HTTP call fails so callers can fall back to WS.
+    pub async fn try_download_artifacts_bytes_bulk(
+        &self,
+        workspace_id: &WorkspaceId,
+        paths: &[RelPath],
+    ) -> Option<BTreeMap<String, Vec<u8>>> {
+        if paths.is_empty() {
+            return Some(BTreeMap::new());
+        }
+        let peer = self.direct_peer.as_ref()?;
+        #[derive(Serialize)]
+        struct Req<'a> {
+            workspace_id: &'a str,
+            paths: Vec<&'a str>,
+        }
+        let body = serde_json::to_vec(&Req {
+            workspace_id: workspace_id.as_str(),
+            paths: paths.iter().map(RelPath::as_str).collect(),
+        })
+        .ok()?;
+        let compressed = direct_http_call(
+            peer,
+            hyper::Method::POST,
+            "/direct/artifacts",
+            Some("application/json"),
+            Bytes::from(body),
+        )
+        .await
+        .ok()?;
+
+        tokio::task::spawn_blocking(move || -> Result<BTreeMap<String, Vec<u8>>> {
+            let mut dec = lz4_flex::frame::FrameDecoder::new(std::io::Cursor::new(compressed));
+            let mut out = BTreeMap::new();
+            let mut plen_buf = [0u8; 4];
+            let mut flen_buf = [0u8; 8];
+            loop {
+                match dec.read(&mut plen_buf[..1])? {
+                    0 => break,
+                    _ => dec.read_exact(&mut plen_buf[1..])?,
+                }
+                let plen = u32::from_le_bytes(plen_buf) as usize;
+                let mut pbuf = vec![0u8; plen];
+                dec.read_exact(&mut pbuf)?;
+                let path_str = String::from_utf8(pbuf)?;
+                dec.read_exact(&mut flen_buf)?;
+                let flen = u64::from_le_bytes(flen_buf);
+                let mut fbuf = vec![0u8; flen as usize];
+                dec.read_exact(&mut fbuf)?;
+                out.insert(path_str, fbuf);
+            }
+            Ok(out)
+        })
+        .await
+        .ok()?
+        .ok()
+    }
+
     pub async fn workspace_apply(
         &mut self,
         params: &WorkspaceApplyParams,

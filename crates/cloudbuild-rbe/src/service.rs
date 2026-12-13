@@ -410,12 +410,28 @@ impl ContentAddressableStorage for RbeService {
         request: Request<FindMissingBlobsRequest>,
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
         let req = request.into_inner();
-        let missing = self
-            .0
-            .cas
-            .find_missing(req.blob_digests)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let cas = Arc::clone(&self.0.cas);
+        let results = futures_util::stream::iter(req.blob_digests)
+            .map(|d| {
+                let cas = Arc::clone(&cas);
+                async move {
+                    if d.size_bytes == 0 && d.hash.eq_ignore_ascii_case(EMPTY_SHA256) {
+                        return (d, true);
+                    }
+                    // If a remote cache tier is transiently unavailable, report the blob as
+                    // missing so Bazel uploads it directly into L1 local disk (self-healing).
+                    let exists = cas.contains_cas(&d).await.unwrap_or(false);
+                    (d, exists)
+                }
+            })
+            .buffer_unordered(64)
+            .collect::<Vec<_>>()
+            .await;
+
+        let missing: Vec<Digest> = results
+            .into_iter()
+            .filter_map(|(d, exists)| (!exists).then_some(d))
+            .collect();
         debug!(missing_count = missing.len(), "CAS.FindMissingBlobs");
         Ok(Response::new(FindMissingBlobsResponse {
             missing_blob_digests: missing,
@@ -613,9 +629,12 @@ impl ByteStream for RbeService {
             let chunk = chunk_res?;
             if !chunk.resource_name.is_empty() && expected_digest.is_none() {
                 let d = parse_bytestream_write_resource(&chunk.resource_name)?;
-                // REAPI v2.2: if the blob is already committed in CAS, short-circuit immediately
-                // so concurrent Bazel uploaders don't re-stream duplicate megabytes.
-                if chunk.write_offset == 0 && self.0.cas.contains_cas(&d).await.unwrap_or(false) {
+                // REAPI v2.2: only short-circuit if the blob is already committed in fast local
+                // CAS. If it only existed remotely (or after a PreconditionFailure retry), accept
+                // the upload so L1 local disk has an authoritative copy for immediate execution.
+                if chunk.write_offset == 0
+                    && self.0.cas.contains_cas_local(&d).await.unwrap_or(false)
+                {
                     return Ok(Response::new(WriteResponse {
                         committed_size: d.size_bytes,
                     }));
@@ -728,7 +747,7 @@ impl ActionCache for RbeService {
                 .cas
                 .find_missing(needed)
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+                .map_err(|e| Status::unavailable(e.to_string()))?;
             if !missing.is_empty() {
                 warn!(
                     action = %digest.hash,
@@ -940,6 +959,7 @@ async fn run_execute_pipeline(
     let action_bytes = match gw.cas.get_cas(&action_digest).await {
         Ok(Some(b)) => b,
         Ok(None) => {
+            gw.cas.invalidate_cas(&action_digest).await;
             emit(
                 make_missing_blob_operation(&op_name, &action_digest, &action_digest, "Action"),
                 &gw,
@@ -950,7 +970,7 @@ async fn run_execute_pipeline(
         }
         Err(e) => {
             emit(
-                make_error_operation(&op_name, &action_digest, 13, e.to_string()),
+                make_error_operation(&op_name, &action_digest, 14, e.to_string()),
                 &gw,
                 &tx,
             )
@@ -995,6 +1015,7 @@ async fn run_execute_pipeline(
     let cmd_bytes = match gw.cas.get_cas(&cmd_digest).await {
         Ok(Some(b)) => b,
         Ok(None) => {
+            gw.cas.invalidate_cas(&cmd_digest).await;
             emit(
                 make_missing_blob_operation(&op_name, &action_digest, &cmd_digest, "Command"),
                 &gw,
@@ -1005,7 +1026,7 @@ async fn run_execute_pipeline(
         }
         Err(e) => {
             emit(
-                make_error_operation(&op_name, &action_digest, 13, e.to_string()),
+                make_error_operation(&op_name, &action_digest, 14, e.to_string()),
                 &gw,
                 &tx,
             )
@@ -1056,6 +1077,7 @@ async fn run_execute_pipeline(
         Ok(t) => t,
         Err(e) => {
             let op = if let Some(missing) = e.downcast_ref::<MissingBlobError>() {
+                gw.cas.invalidate_cas(&missing.digest).await;
                 make_missing_blob_operation(
                     &op_name,
                     &action_digest,
@@ -1063,7 +1085,7 @@ async fn run_execute_pipeline(
                     &missing.label,
                 )
             } else {
-                make_error_operation(&op_name, &action_digest, 9, e.to_string())
+                make_error_operation(&op_name, &action_digest, 14, e.to_string())
             };
             emit(op, &gw, &tx).await;
             return;

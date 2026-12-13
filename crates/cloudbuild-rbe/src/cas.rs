@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -81,6 +81,17 @@ pub trait CasStore: Send + Sync {
     async fn get_cas(&self, digest: &Digest) -> Result<Option<Bytes>>;
     async fn put_cas(&self, digest: &Digest, data: Bytes) -> Result<()>;
 
+    /// Check whether `digest` is already present in fast local storage (without consulting
+    /// remote/upstream tiers). Used by `ByteStream.Write` so an explicit Bazel upload is never
+    /// short-circuited based solely on remote presence when the blob is missing locally.
+    async fn contains_cas_local(&self, digest: &Digest) -> Result<bool> {
+        self.contains_cas(digest).await
+    }
+
+    /// Evict any cached presence / inline metadata for `digest` (e.g. after a `MISSING` miss)
+    /// so subsequent `FindMissingBlobs` queries re-check live storage and accept re-uploads.
+    async fn invalidate_cas(&self, _digest: &Digest) {}
+
     async fn get_ac(&self, action_hash: &str) -> Result<Option<Bytes>>;
     async fn put_ac(&self, action_hash: &str, data: Bytes) -> Result<()>;
 
@@ -154,6 +165,13 @@ impl LocalBlobCache {
         self.total_bytes += data.len();
         self.blobs.insert(hash, data);
     }
+
+    fn remove_hash(&mut self, hash: &str) {
+        self.known_present.remove(hash);
+        if let Some(removed) = self.blobs.remove(hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+        }
+    }
 }
 
 /// HTTP/HTTPS CAS + Action Cache client talking to CloudBuild's `/cas/{sha256}` & `/ac/{sha256}`.
@@ -186,7 +204,12 @@ impl HttpR2Cas {
         }
     }
 
-    async fn send(&self, method: Method, path: &str, body: Bytes) -> Result<(StatusCode, Bytes)> {
+    async fn send_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> Result<(StatusCode, Bytes)> {
         let _permit = self
             .sem
             .acquire()
@@ -196,9 +219,9 @@ impl HttpR2Cas {
         let full_url = format!("{base}{path}");
         let is_head = method == Method::HEAD;
         let request_timeout = if is_head {
-            Duration::from_secs(5)
+            Duration::from_secs(6)
         } else {
-            Duration::from_secs(20)
+            Duration::from_secs(25)
         };
 
         let mut req_builder = self
@@ -246,6 +269,61 @@ impl HttpR2Cas {
             .with_context(|| format!("reading CAS response body from {full_url}"))?;
         Ok((status, bytes))
     }
+
+    async fn send(&self, method: Method, path: &str, body: Bytes) -> Result<(StatusCode, Bytes)> {
+        const BACKOFF_MS: [u64; 2] = [120, 350];
+        let mut last_res = None;
+        for (attempt, delay_ms) in BACKOFF_MS
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .enumerate()
+        {
+            match self.send_once(method.clone(), path, body.clone()).await {
+                Ok((status, bytes))
+                    if matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    ) =>
+                {
+                    if let Some(ms) = delay_ms {
+                        debug!(
+                            method = %method,
+                            path = %path,
+                            status = %status,
+                            attempt = attempt + 1,
+                            "retrying transient HTTP CAS status"
+                        );
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        last_res = Some(Ok((status, bytes)));
+                    } else {
+                        return Ok((status, bytes));
+                    }
+                }
+                Ok(ok) => return Ok(ok),
+                Err(err) => {
+                    if let Some(ms) = delay_ms {
+                        debug!(
+                            method = %method,
+                            path = %path,
+                            err = %err,
+                            attempt = attempt + 1,
+                            "retrying transient HTTP CAS transport error"
+                        );
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        last_res = Some(Err(err));
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        last_res.unwrap_or_else(|| bail!("CAS request {method} {path} exhausted retries"))
+    }
 }
 
 #[async_trait]
@@ -291,6 +369,7 @@ impl CasStore for HttpR2Cas {
             .send(Method::GET, &format!("/cas/{hash}"), Bytes::new())
             .await?;
         if status == StatusCode::NOT_FOUND {
+            self.cache.write().await.remove_hash(&hash);
             return Ok(None);
         }
         if !status.is_success() {
@@ -299,6 +378,11 @@ impl CasStore for HttpR2Cas {
         verify_bytes_match_digest(digest, &body)?;
         self.cache.write().await.insert_blob(hash, body.clone());
         Ok(Some(body))
+    }
+
+    async fn invalidate_cas(&self, digest: &Digest) {
+        let hash = digest.hash.to_ascii_lowercase();
+        self.cache.write().await.remove_hash(&hash);
     }
 
     async fn put_cas(&self, digest: &Digest, data: Bytes) -> Result<()> {
@@ -630,13 +714,26 @@ fn enforce_quota_in_dir(root: &Path, max_bytes: u64) -> Result<u64> {
     if total <= max_bytes {
         return Ok(0);
     }
-    // Sort oldest mtime first (LRU).
+    // Sort oldest mtime first (LRU). For production caches (>= 16 MiB), skip blobs touched
+    // within the last 120s so in-flight RBE actions never lose their Action/Command/input blobs.
     entries.sort_by_key(|e| e.mtime);
+    let now = SystemTime::now();
+    let protect_window = if max_bytes >= 16 * 1024 * 1024 {
+        Duration::from_secs(120)
+    } else {
+        Duration::ZERO
+    };
     let target = (max_bytes * 9) / 10;
     let mut evicted_bytes = 0u64;
     for entry in entries {
         if total <= target {
             break;
+        }
+        if !protect_window.is_zero()
+            && let Ok(age) = now.duration_since(entry.mtime)
+            && age < protect_window
+        {
+            continue;
         }
         if fs::remove_file(&entry.path).is_ok() {
             total = total.saturating_sub(entry.len);
@@ -770,12 +867,17 @@ pub enum CacheWritePolicy {
     LocalOnly,
 }
 
+const TIER_FAILURE_THRESHOLD: u32 = 5;
+const TIER_COOLDOWN_SECS: u64 = 5;
+const MAX_ASYNC_REPLICATION_INFLIGHT: usize = 12;
+
 pub struct CacheTier {
     pub name: String,
     pub store: Arc<dyn CasStore>,
     pub read: bool,
     pub write: bool,
     pub is_local: bool,
+    consecutive_failures: AtomicU32,
     cooldown_until: RwLock<Option<Instant>>,
 }
 
@@ -793,6 +895,7 @@ impl CacheTier {
             read,
             write,
             is_local,
+            consecutive_failures: AtomicU32::new(0),
             cooldown_until: RwLock::new(None),
         }
     }
@@ -812,14 +915,33 @@ impl CacheTier {
         if self.is_local {
             return;
         }
-        warn!(tier = %self.name, err = %err, "cache tier temporarily unreachable; entering 15s cooldown");
-        *self.cooldown_until.write().await = Some(Instant::now() + Duration::from_secs(15));
+        let streak = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        if streak >= TIER_FAILURE_THRESHOLD {
+            warn!(
+                tier = %self.name,
+                streak,
+                cooldown_secs = TIER_COOLDOWN_SECS,
+                err = %err,
+                "cache tier repeatedly unreachable; entering short cooldown"
+            );
+            *self.cooldown_until.write().await =
+                Some(Instant::now() + Duration::from_secs(TIER_COOLDOWN_SECS));
+            self.consecutive_failures.store(0, Ordering::Release);
+        } else {
+            debug!(
+                tier = %self.name,
+                streak,
+                err = %err,
+                "transient cache tier error (below cooldown threshold)"
+            );
+        }
     }
 
     async fn mark_ok(&self) {
         if self.is_local {
             return;
         }
+        self.consecutive_failures.store(0, Ordering::Release);
         let mut guard = self.cooldown_until.write().await;
         if guard.is_some() {
             *guard = None;
@@ -830,11 +952,13 @@ impl CacheTier {
 /// Composes an ordered list of [`CasStore`] tiers (e.g. L1 local disk -> L2 LAN peer -> L3 R2).
 ///
 /// - Reads cascade top-to-bottom; a hit at tier `k > 0` backfills earlier writable tiers.
-/// - Remote failures trip a short circuit breaker and fall through seamlessly to the next tier.
-/// - Writes obey [`CacheWritePolicy`].
+/// - Repeated remote failures trip a short circuit breaker, and reads return `Err` rather than
+///   falsely reporting `Ok(None)` when an authoritative remote tier could not be reached.
+/// - Writes obey [`CacheWritePolicy`] with bounded background async replication concurrency.
 pub struct TieredCasStore {
     tiers: Vec<Arc<CacheTier>>,
     write_policy: CacheWritePolicy,
+    async_rep_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl TieredCasStore {
@@ -842,6 +966,7 @@ impl TieredCasStore {
         Self {
             tiers,
             write_policy,
+            async_rep_sem: Arc::new(tokio::sync::Semaphore::new(MAX_ASYNC_REPLICATION_INFLIGHT)),
         }
     }
 
@@ -865,8 +990,15 @@ impl CasStore for TieredCasStore {
         if digest.size_bytes == 0 && digest.hash.eq_ignore_ascii_case(EMPTY_SHA256) {
             return Ok(true);
         }
+        let mut last_remote_err: Option<anyhow::Error> = None;
         for tier in &self.tiers {
-            if !tier.read || tier.is_cooling_down().await {
+            if !tier.read {
+                continue;
+            }
+            if tier.is_cooling_down().await {
+                if !tier.is_local {
+                    last_remote_err = Some(anyhow!("tier {} in cooldown", tier.name));
+                }
                 continue;
             }
             match tier.store.contains_cas(digest).await {
@@ -879,10 +1011,43 @@ impl CasStore for TieredCasStore {
                 }
                 Err(err) => {
                     tier.mark_failed(&err).await;
+                    if !tier.is_local {
+                        last_remote_err = Some(err);
+                    }
                 }
             }
         }
+        if let Some(err) = last_remote_err {
+            return Err(err);
+        }
         Ok(false)
+    }
+
+    async fn contains_cas_local(&self, digest: &Digest) -> Result<bool> {
+        validate_digest(digest)?;
+        if digest.size_bytes == 0 && digest.hash.eq_ignore_ascii_case(EMPTY_SHA256) {
+            return Ok(true);
+        }
+        let mut has_local = false;
+        for tier in &self.tiers {
+            if !tier.read || !tier.is_local {
+                continue;
+            }
+            has_local = true;
+            if tier.store.contains_cas(digest).await? {
+                return Ok(true);
+            }
+        }
+        if !has_local {
+            return self.contains_cas(digest).await;
+        }
+        Ok(false)
+    }
+
+    async fn invalidate_cas(&self, digest: &Digest) {
+        for tier in &self.tiers {
+            tier.store.invalidate_cas(digest).await;
+        }
     }
 
     async fn get_cas(&self, digest: &Digest) -> Result<Option<Bytes>> {
@@ -890,8 +1055,15 @@ impl CasStore for TieredCasStore {
         if digest.size_bytes == 0 && digest.hash.eq_ignore_ascii_case(EMPTY_SHA256) {
             return Ok(Some(Bytes::new()));
         }
+        let mut last_remote_err: Option<anyhow::Error> = None;
         for (idx, tier) in self.tiers.iter().enumerate() {
-            if !tier.read || tier.is_cooling_down().await {
+            if !tier.read {
+                continue;
+            }
+            if tier.is_cooling_down().await {
+                if !tier.is_local {
+                    last_remote_err = Some(anyhow!("tier {} in cooldown", tier.name));
+                }
                 continue;
             }
             match tier.store.get_cas(digest).await {
@@ -912,7 +1084,11 @@ impl CasStore for TieredCasStore {
                             if t.is_local {
                                 let _ = t.store.put_cas(&d, b).await;
                             } else {
+                                let sem = Arc::clone(&self.async_rep_sem);
                                 tokio::spawn(async move {
+                                    let Ok(_permit) = sem.acquire_owned().await else {
+                                        return;
+                                    };
                                     let _ = t.store.put_cas(&d, b).await;
                                 });
                             }
@@ -925,8 +1101,14 @@ impl CasStore for TieredCasStore {
                 }
                 Err(err) => {
                     tier.mark_failed(&err).await;
+                    if !tier.is_local {
+                        last_remote_err = Some(err);
+                    }
                 }
             }
+        }
+        if let Some(err) = last_remote_err {
+            return Err(err);
         }
         Ok(None)
     }
@@ -952,7 +1134,11 @@ impl CasStore for TieredCasStore {
             if should_async {
                 let d = digest.clone();
                 let b = data.clone();
+                let sem = Arc::clone(&self.async_rep_sem);
                 tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
                     if let Err(err) = tier.store.put_cas(&d, b).await {
                         tier.mark_failed(&err).await;
                     } else {
@@ -1002,7 +1188,11 @@ impl CasStore for TieredCasStore {
                             if t.is_local {
                                 let _ = t.store.put_ac(&h, b).await;
                             } else {
+                                let sem = Arc::clone(&self.async_rep_sem);
                                 tokio::spawn(async move {
+                                    let Ok(_permit) = sem.acquire_owned().await else {
+                                        return;
+                                    };
                                     let _ = t.store.put_ac(&h, b).await;
                                 });
                             }
@@ -1038,7 +1228,11 @@ impl CasStore for TieredCasStore {
             if should_async {
                 let h = action_hash.to_owned();
                 let b = data.clone();
+                let sem = Arc::clone(&self.async_rep_sem);
                 tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
                     if let Err(err) = tier.store.put_ac(&h, b).await {
                         tier.mark_failed(&err).await;
                     } else {
@@ -1168,5 +1362,57 @@ mod tests {
         let got = tiered.get_cas(&digest).await.unwrap().unwrap();
         assert_eq!(got, payload);
         assert!(l1.contains_cas(&digest).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn tiered_cas_returns_err_when_upstream_fails_and_separates_local_presence() {
+        let l1 = Arc::new(MemoryCas::new());
+        let l2_remote = Arc::new(MemoryCas::new());
+        let payload = Bytes::from_static(b"remote-only-action-blob");
+        let digest = digest_of(&payload);
+        l2_remote.put_cas(&digest, payload.clone()).await.unwrap();
+
+        // 1. Blob present in remote only -> contains_cas == true, contains_cas_local == false.
+        let healthy = TieredCasStore::new(
+            vec![
+                Arc::new(CacheTier::new("l1", l1.clone(), true, true, true)),
+                Arc::new(CacheTier::new("l2", l2_remote.clone(), true, true, false)),
+            ],
+            CacheWritePolicy::PrimaryPlusAsync,
+        );
+        assert!(healthy.contains_cas(&digest).await.unwrap());
+        assert!(!healthy.contains_cas_local(&digest).await.unwrap());
+
+        // 2. When remote fails on miss in L1, get_cas & contains_cas MUST return Err (never Ok(None)).
+        let failing = TieredCasStore::new(
+            vec![
+                Arc::new(CacheTier::new("l1", l1.clone(), true, true, true)),
+                Arc::new(CacheTier::new(
+                    "l2",
+                    Arc::new(AlwaysFailCas),
+                    true,
+                    true,
+                    false,
+                )),
+            ],
+            CacheWritePolicy::PrimaryPlusAsync,
+        );
+        assert!(failing.get_cas(&digest).await.is_err());
+        assert!(failing.contains_cas(&digest).await.is_err());
+
+        // 3. Single transient failure does NOT enter cooldown (requires TIER_FAILURE_THRESHOLD).
+        let tier = Arc::new(CacheTier::new(
+            "upstream",
+            Arc::new(AlwaysFailCas),
+            true,
+            true,
+            false,
+        ));
+        for _ in 0..(TIER_FAILURE_THRESHOLD - 1) {
+            tier.mark_failed(&anyhow!("transient 502")).await;
+            assert!(!tier.is_cooling_down().await);
+        }
+        tier.mark_failed(&anyhow!("5th consecutive 502")).await;
+        assert!(tier.is_cooling_down().await);
     }
 }

@@ -1,13 +1,12 @@
 //! `cloudbuild rbe` — REAPI v2.2 gRPC gateway backed by CloudBuild Mesh + Cloudflare R2 CAS.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -70,26 +69,91 @@ pub async fn run_rbe_gateway(opts: RbeServeOptions) -> Result<()> {
     serve_rbe(opts.listen, gateway).await
 }
 
+const MAX_SHA256_TO_BLAKE3_CACHE: usize = 65_536;
+
+/// Pool of reusable warm RBE workspace slot IDs (`rbe-slot-0`, `rbe-slot-1`, ...).
+///
+/// Reusing a compact set of workspace slots keeps immutable toolchains (`rustc`, `libstd`,
+/// `wrapped_clang`, node/bun runtimes) warm on remote peer disks instead of cold-materializing
+/// and leaking hundreds of one-shot `rbe-<hash>-<pid>-<n>` directories.
+struct WorkspaceSlotPool {
+    in_use: Mutex<BTreeSet<usize>>,
+}
+
+struct WorkspaceSlotGuard {
+    pool: Arc<WorkspaceSlotPool>,
+    slot: usize,
+    ws_id: WorkspaceId,
+}
+
+impl Drop for WorkspaceSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pool.in_use.lock() {
+            guard.remove(&self.slot);
+        }
+    }
+}
+
+impl WorkspaceSlotPool {
+    fn new() -> Self {
+        Self {
+            in_use: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> Result<WorkspaceSlotGuard> {
+        let slot = {
+            let mut guard = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = 0usize;
+            while guard.contains(&s) {
+                s += 1;
+            }
+            guard.insert(s);
+            s
+        };
+        let ws_id = WorkspaceId::parse(format!("rbe-slot-{slot}"))
+            .map_err(|e| anyhow::anyhow!("invalid workspace id: {e}"))?;
+        Ok(WorkspaceSlotGuard {
+            pool: Arc::clone(self),
+            slot,
+            ws_id,
+        })
+    }
+}
+
 /// Executes REAPI v2.2 actions on CloudBuild mesh nodes or Cloudflare Containers over WebSocket.
 pub struct MeshActionExecutor {
     host: HostConfig,
-    seq: AtomicU64,
+    slots: Arc<WorkspaceSlotPool>,
+    sha256_to_blake3: Arc<RwLock<HashMap<String, ContentHash>>>,
 }
 
 impl MeshActionExecutor {
     pub fn new(host: HostConfig) -> Self {
         Self {
             host,
-            seq: AtomicU64::new(1),
+            slots: Arc::new(WorkspaceSlotPool::new()),
+            sha256_to_blake3: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    fn next_workspace_id(&self, action_hash: &str) -> Result<WorkspaceId> {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
-        let short = &action_hash[..action_hash.len().min(12)];
-        let pid = std::process::id() % 10_000;
-        WorkspaceId::parse(format!("rbe-{short}-{pid}-{n}"))
-            .map_err(|e| anyhow::anyhow!("invalid workspace id: {e}"))
+    fn resolve_blake3(&self, sha256: &str, bytes: &[u8]) -> ContentHash {
+        if !sha256.is_empty()
+            && let Ok(guard) = self.sha256_to_blake3.read()
+            && let Some(hit) = guard.get(sha256)
+        {
+            return *hit;
+        }
+        let hash = ContentHash::from_bytes(*blake3::hash(bytes).as_bytes());
+        if !sha256.is_empty()
+            && let Ok(mut guard) = self.sha256_to_blake3.write()
+        {
+            if guard.len() >= MAX_SHA256_TO_BLAKE3_CACHE {
+                guard.clear();
+            }
+            guard.insert(sha256.to_owned(), hash);
+        }
+        hash
     }
 }
 
@@ -135,27 +199,63 @@ impl ActionExecutor for MeshActionExecutor {
             bail!("REAPI command arguments cannot be empty");
         }
 
-        let ws_id = self.next_workspace_id(&req.action_hash)?;
+        let slot_guard = self.slots.acquire()?;
+        let ws_id = slot_guard.ws_id.clone();
         let input_fetch_start = SystemTime::now();
 
-        let mut rpc =
-            RpcClient::connect_with_constraints(&self.host, Some(&ws_id), &req.constraints)
+        // Retry transiently when a burst (e.g. `bazel --jobs=32`) momentarily saturates peer slots.
+        const CONNECT_BACKOFF_MS: [u64; 6] = [250, 500, 1_000, 1_500, 2_000, 2_500];
+        let mut rpc_opt = None;
+        let mut last_err = None;
+        for (attempt, delay_ms) in CONNECT_BACKOFF_MS
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .enumerate()
+        {
+            match RpcClient::connect_with_constraints(&self.host, Some(&ws_id), &req.constraints)
                 .await
-                .context("failed to connect to CloudBuild mesh for RBE action")?;
+            {
+                Ok(rpc) => {
+                    rpc_opt = Some(rpc);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if let Some(ms) = delay_ms {
+                        debug!(
+                            action = %req.action_hash,
+                            attempt = attempt + 1,
+                            "mesh connect transiently failed (peer slots busy); backing off"
+                        );
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                }
+            }
+        }
+        let mut rpc = rpc_opt.ok_or_else(|| {
+            last_err
+                .unwrap_or_else(|| anyhow::anyhow!("failed to connect to CloudBuild mesh"))
+                .context("failed to connect to CloudBuild mesh for RBE action")
+        })?;
 
         let routed_to = rpc
             .routed_to()
             .map(str::to_owned)
             .unwrap_or_else(|| self.host.url.clone());
 
-        let result = execute_on_rpc(&mut rpc, &ws_id, &routed_to, req, input_fetch_start).await;
+        let result =
+            execute_on_rpc(self, &mut rpc, &ws_id, &routed_to, req, input_fetch_start).await;
         // Always close cleanly so MeshHub immediately releases the agent job slot back to 0/N.
         rpc.close().await;
+        drop(slot_guard);
         result
     }
 }
 
 async fn execute_on_rpc(
+    executor: &MeshActionExecutor,
     rpc: &mut RpcClient,
     ws_id: &WorkspaceId,
     routed_to: &str,
@@ -165,14 +265,15 @@ async fn execute_on_rpc(
     let host_info = rpc.host_info().await?;
     let is_windows = host_info.os.eq_ignore_ascii_case("windows");
 
-    // 1. Sync REAPI input_root files and symlinks to remote workspace via BLAKE3 CAS.
+    // 1. Sync REAPI input_root files and symlinks to remote workspace via BLAKE3 CAS
+    //    (memoized by REAPI SHA-256 digest so immutable toolchains aren't re-hashed every action).
     let mut entries =
         Vec::with_capacity(req.input_tree.files.len() + req.input_tree.symlinks.len());
     let mut blobs_by_hash: BTreeMap<ContentHash, Bytes> = BTreeMap::new();
     for f in &req.input_tree.files {
         let rel = RelPath::parse(&f.rel_path)
             .with_context(|| format!("invalid input rel_path {:?}", f.rel_path))?;
-        let hash = ContentHash::from_bytes(*blake3::hash(&f.bytes).as_bytes());
+        let hash = executor.resolve_blake3(&f.sha256, &f.bytes);
         blobs_by_hash.entry(hash).or_insert_with(|| f.bytes.clone());
         entries.push(ManifestEntry {
             path: rel,
@@ -203,10 +304,13 @@ async fn execute_on_rpc(
         })
         .await?;
 
-    for missing_hash in &diff.missing_blobs {
-        if let Some(bytes) = blobs_by_hash.get(missing_hash) {
-            rpc.upload_blob_bytes(*missing_hash, bytes).await?;
-        }
+    if !diff.missing_blobs.is_empty() {
+        let missing_items: Vec<(ContentHash, Bytes)> = diff
+            .missing_blobs
+            .iter()
+            .filter_map(|h| blobs_by_hash.get(h).map(|b| (*h, b.clone())))
+            .collect();
+        rpc.upload_blobs_bytes_bulk(&missing_items).await?;
     }
 
     rpc.workspace_apply(&WorkspaceApplyParams {
@@ -395,7 +499,20 @@ async fn execute_on_rpc(
     let mut output_directories = Vec::new();
 
     // Index discovered directory artifacts by path for fast directory collection.
+    // On direct LAN peers, pre-fetch all discovered regular files in a single LZ4 HTTP round-trip!
     let discovered = exec_res.artifacts;
+    let bulk_paths: Vec<RelPath> = discovered
+        .iter()
+        .filter(|a| !a.is_dir && a.symlink_target.is_none())
+        .map(|a| a.path.clone())
+        .collect();
+    let mut bulk_downloaded = if bulk_paths.len() > 1 {
+        rpc.try_download_artifacts_bytes_bulk(ws_id, &bulk_paths)
+            .await
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
 
     // 4a. Explicit output_directories
     for out_dir in &req.output_directories {
@@ -418,6 +535,12 @@ async fn execute_on_rpc(
                 dir_symlinks.push(cloudbuild_rbe::InputSymlink {
                     rel_path: rel_within_wd,
                     target: target.clone(),
+                });
+            } else if let Some(bytes) = bulk_downloaded.remove(p) {
+                dir_files.push(CollectedOutputFile {
+                    path: rel_within_wd,
+                    bytes: Bytes::from(bytes),
+                    executable: art.mode & 0o111 != 0,
                 });
             } else {
                 let (bytes, meta) = rpc.download_artifact_bytes(ws_id, &art.path).await?;
@@ -481,6 +604,12 @@ async fn execute_on_rpc(
                     dir_symlinks.push(cloudbuild_rbe::InputSymlink {
                         rel_path: rel_within_wd,
                         target: target.clone(),
+                    });
+                } else if let Some(bytes) = bulk_downloaded.remove(art.path.as_str()) {
+                    dir_files.push(CollectedOutputFile {
+                        path: rel_within_wd,
+                        bytes: Bytes::from(bytes),
+                        executable: art.mode & 0o111 != 0,
                     });
                 } else {
                     let (bytes, meta) = rpc.download_artifact_bytes(ws_id, &art.path).await?;
