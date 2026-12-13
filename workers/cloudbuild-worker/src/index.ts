@@ -66,6 +66,7 @@ export default {
     const isMesh =
       url.pathname === "/mesh/agent" ||
       url.pathname === "/mesh/nodes" ||
+      url.pathname === "/mesh/probe" ||
       url.pathname === "/mesh/route-preview" ||
       url.pathname.startsWith("/mesh/session/");
     const isBazelCache =

@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import { blake3Hex } from "./blake3.ts";
 import type { WorkerEnv } from "./build-box.ts";
+import { encodeProbesHeader } from "./mesh-router.ts";
 import {
   bytesToBase64Url,
   canonicalHashHex,
@@ -847,6 +848,15 @@ export class JobHub extends DurableObject<WorkerEnv> {
       if (input.require_tags && input.require_tags.length > 0) {
         headers.set("X-Cloudbuild-Require", input.require_tags.join(","));
       }
+      if (input.min_versions && Object.keys(input.min_versions).length > 0) {
+        const joined = Object.entries(input.min_versions)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(",");
+        headers.set("X-Cloudbuild-Min-Versions", joined);
+      }
+      if (input.probes && input.probes.length > 0) {
+        headers.set("X-Cloudbuild-Probes", encodeProbesHeader(input.probes));
+      }
       if (input.node) headers.set("X-Cloudbuild-Node", input.node);
       if (input.min_memory_mb) headers.set("X-Cloudbuild-Min-Ram-Mb", String(input.min_memory_mb));
       if (input.fallback) headers.set("X-Cloudbuild-Fallback", input.fallback);
@@ -867,6 +877,8 @@ export class JobHub extends DurableObject<WorkerEnv> {
           error: { code: -32004, message: reason },
           inputUpload,
           deleteAfterJob,
+          callbackUrl: input.callback_url,
+          callbackHeaders: input.callback_headers,
         });
         return;
       }
@@ -895,12 +907,30 @@ export class JobHub extends DurableObject<WorkerEnv> {
       const hostInfo = (await rpc.call("host.info", {})) as { os?: string };
       const remoteOs = hostInfo.os ?? input.os ?? "linux";
 
-      // Stage inline files and/or R2 input archive via native BLAKE3 CAS sync.
-      const stagedFiles = new Map<string, Uint8Array>();
+      // Stage inline files, CAS sha256 blobs, and/or R2 input archive via native BLAKE3 CAS sync.
+      const stagedFiles = new Map<string, { bytes: Uint8Array; mode: number }>();
       if (input.files) {
         const te = new TextEncoder();
         for (const [relPath, content] of Object.entries(input.files)) {
-          stagedFiles.set(relPath, te.encode(content));
+          stagedFiles.set(relPath, { bytes: te.encode(content), mode: 0o644 });
+        }
+      }
+
+      if (input.cas_inputs && input.cas_inputs.length > 0) {
+        if (!this.env.ARTIFACTS) {
+          throw new Error("R2 ARTIFACTS bucket not configured for cas_inputs");
+        }
+        for (const ref of input.cas_inputs) {
+          const hex = ref.sha256.trim().toLowerCase();
+          if (!/^[a-f0-9]{64}$/.test(hex)) {
+            throw new Error(`invalid sha256 "${ref.sha256}" in cas_inputs for "${ref.path}"`);
+          }
+          const obj = await this.env.ARTIFACTS.get(`cas/${hex}`);
+          if (!obj) {
+            throw new Error(`CAS blob ${hex} (${ref.path}) not found in R2`);
+          }
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          stagedFiles.set(ref.path, { bytes, mode: ref.executable ? 0o755 : 0o644 });
         }
       }
 
@@ -913,7 +943,7 @@ export class JobHub extends DurableObject<WorkerEnv> {
         const bytes = new Uint8Array(await obj.arrayBuffer());
         const ext = archiveExtension(inputUpload.filename, inputUpload.mime_type);
         archiveRelName = `_cloudbuild_input${ext}`;
-        stagedFiles.set(archiveRelName, bytes);
+        stagedFiles.set(archiveRelName, { bytes, mode: 0o644 });
       }
 
       if (stagedFiles.size > 0) {
@@ -985,6 +1015,8 @@ export class JobHub extends DurableObject<WorkerEnv> {
           statusMessage: "Cancelled before execution",
           inputUpload,
           deleteAfterJob,
+          callbackUrl: input.callback_url,
+          callbackHeaders: input.callback_headers,
         });
         return;
       }
@@ -1021,6 +1053,8 @@ export class JobHub extends DurableObject<WorkerEnv> {
           durationMs: execRes.duration_ms,
           inputUpload,
           deleteAfterJob,
+          callbackUrl: input.callback_url,
+          callbackHeaders: input.callback_headers,
         });
         return;
       }
@@ -1071,6 +1105,8 @@ export class JobHub extends DurableObject<WorkerEnv> {
         artifacts: storedArtifacts,
         inputUpload,
         deleteAfterJob,
+        callbackUrl: input.callback_url,
+        callbackHeaders: input.callback_headers,
       });
     } catch (err) {
       const activeRun = this.activeRuns.get(jobId);
@@ -1081,6 +1117,8 @@ export class JobHub extends DurableObject<WorkerEnv> {
           statusMessage: "Cancelled by client",
           inputUpload,
           deleteAfterJob,
+          callbackUrl: input.callback_url,
+          callbackHeaders: input.callback_headers,
         });
       } else {
         await this.finishJob(jobId, {
@@ -1089,6 +1127,8 @@ export class JobHub extends DurableObject<WorkerEnv> {
           error: { code: -32603, message: msg },
           inputUpload,
           deleteAfterJob,
+          callbackUrl: input.callback_url,
+          callbackHeaders: input.callback_headers,
         });
       }
     } finally {
@@ -1106,7 +1146,7 @@ export class JobHub extends DurableObject<WorkerEnv> {
   private async syncFilesOverRpc(
     rpc: WorkerRpcClient,
     workspaceId: string,
-    files: Map<string, Uint8Array>,
+    files: Map<string, { bytes: Uint8Array; mode: number }>,
   ): Promise<void> {
     const entries: Array<{
       path: string;
@@ -1117,15 +1157,15 @@ export class JobHub extends DurableObject<WorkerEnv> {
     }> = [];
     const byHash = new Map<string, Uint8Array>();
 
-    for (const [relPath, bytes] of files.entries()) {
-      const hash = blake3Hex(bytes);
-      byHash.set(hash, bytes);
+    for (const [relPath, item] of files.entries()) {
+      const hash = blake3Hex(item.bytes);
+      byHash.set(hash, item.bytes);
       entries.push({
         path: relPath,
         kind: "file",
         hash,
-        len: bytes.byteLength,
-        mode: 0o644,
+        len: item.bytes.byteLength,
+        mode: item.mode,
       });
     }
     entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -1228,6 +1268,8 @@ export class JobHub extends DurableObject<WorkerEnv> {
       artifacts?: JobArtifactRecord[];
       inputUpload: UploadRecord | null;
       deleteAfterJob: boolean;
+      callbackUrl?: string | undefined;
+      callbackHeaders?: Record<string, string> | undefined;
     },
   ): Promise<void> {
     // Persist full log to R2 (`logs/{job_id}.log`) if bucket is bound.
@@ -1282,6 +1324,16 @@ export class JobHub extends DurableObject<WorkerEnv> {
     if (waiters && finalJob) {
       this.completionWaiters.delete(jobId);
       for (const fn of waiters) fn(finalJob);
+    }
+
+    if (finalJob && opts.callbackUrl && /^https?:\/\//i.test(opts.callbackUrl)) {
+      const callbackUrl = opts.callbackUrl;
+      const extraHeaders = opts.callbackHeaders ?? {};
+      this.ctx.waitUntil(
+        deliverJobCallback(callbackUrl, extraHeaders, finalJob).catch((err) =>
+          console.warn("job callback delivery failed", { jobId, err }),
+        ),
+      );
     }
   }
 
@@ -1576,6 +1628,46 @@ class WorkerRpcClient {
       return merged;
     } finally {
       this.artifactStreams.delete(streamId);
+    }
+  }
+}
+
+async function deliverJobCallback(
+  url: string,
+  extraHeaders: Record<string, string>,
+  job: JobRecord,
+): Promise<void> {
+  const payload = JSON.stringify({
+    job_id: job.job_id,
+    status: job.status,
+    status_message: job.status_message,
+    routed_to: job.routed_to,
+    exit_code: job.exit_code,
+    duration_ms: job.duration_ms,
+    error: job.error,
+    artifacts: job.artifacts,
+    log_tail: job.log_tail,
+    log_bytes: job.log_bytes,
+    updated_at: job.updated_at,
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "cloudbuild-jobhub/1",
+          ...extraHeaders,
+        },
+        body: payload,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (resp.ok || resp.status < 500) return;
+    } catch {
+      // retry once on transient error
+    }
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 500));
     }
   }
 }

@@ -2,14 +2,24 @@ import { DurableObject } from "cloudflare:workers";
 
 import type { WorkerEnv } from "./build-box.ts";
 import {
+  DEFAULT_PROBE_TTL_SECS,
   HEARTBEAT_STALE_MS,
+  NEGATIVE_PROBE_TTL_SECS,
   NODE_ID_RE,
+  nodeHasShellPrereq,
   parseConstraintsFromHeaders,
   parseConstraintsFromObject,
+  parseProbesList,
+  probeCacheKey,
+  probeRequiredShellTag,
   routeBuild,
+  type ArchKind,
+  type CapabilityProbe,
   type LiveNodeView,
   type NodeCapabilities,
   type NodeTelemetry,
+  type OsKind,
+  type ProbeOutcome,
 } from "./mesh-router.ts";
 import { listMeshNodes, recordBuildSession, recordMeshNode } from "./metadata.ts";
 
@@ -19,11 +29,24 @@ const SESSION_HANDSHAKE_TIMEOUT_MS = 15_000;
 const MAX_BUFFERED_CLIENT_FRAMES = 64;
 const WORKSPACE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+interface CachedProbeEntry {
+  probeName: string;
+  outcome: ProbeOutcome;
+  expiresAtMs: number;
+}
+
+interface PendingProbe {
+  nodeId: string;
+  resolve: (results: ProbeOutcome[]) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 interface ConnectedAgent {
   nodeId: string;
   ws: WebSocket;
   capabilities: NodeCapabilities;
   telemetry: NodeTelemetry;
+  probedCache: Map<string, CachedProbeEntry>;
   connectedAt: string;
   lastSeenAt: string;
   lastHeartbeatMs: number;
@@ -46,7 +69,14 @@ interface PendingSession {
 type AgentWireMessage =
   | { type: "register"; capabilities: NodeCapabilities; telemetry: NodeTelemetry }
   | { type: "heartbeat"; telemetry: NodeTelemetry }
+  | { type: "probe_result"; probe_id: string; results: ProbeOutcome[] }
   | { type: "pong"; ts?: number };
+
+export interface ProbeNodeReport {
+  node_id: string;
+  cached: boolean;
+  results: ProbeOutcome[];
+}
 
 export interface NodeSummaryJson {
   node_id: string;
@@ -107,6 +137,7 @@ function parseWorkspaceId(raw: string | null): string {
 export class MeshHub extends DurableObject<WorkerEnv> {
   private readonly agents = new Map<string, ConnectedAgent>();
   private readonly pendingSessions = new Map<string, PendingSession>();
+  private readonly pendingProbes = new Map<string, PendingProbe>();
   private readonly containers = new Map<string, TrackedContainer>();
   private historicalNodes: NodeSummaryJson[] | null = null;
   private historicalFetchedAtMs = 0;
@@ -147,6 +178,10 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       return this.handleRoutePreview(request);
     }
 
+    if (url.pathname === "/mesh/probe" && request.method === "POST") {
+      return this.handleProbeRequest(request);
+    }
+
     if (url.pathname === "/ws") {
       return this.handleClientWs(request);
     }
@@ -178,6 +213,32 @@ export class MeshHub extends DurableObject<WorkerEnv> {
     return out;
   }
 
+  private effectiveCapabilities(agent: ConnectedAgent, nowMs = Date.now()): NodeCapabilities {
+    if (agent.probedCache.size === 0) {
+      return agent.capabilities;
+    }
+    const mergedTags = new Set<string>(agent.capabilities.tags);
+    const mergedProps: Record<string, string> = { ...(agent.capabilities.properties ?? {}) };
+    for (const [key, entry] of agent.probedCache.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        agent.probedCache.delete(key);
+        continue;
+      }
+      if (entry.outcome.matched) {
+        mergedTags.add(entry.outcome.name);
+        const val = entry.outcome.version ?? entry.outcome.value;
+        if (val) {
+          mergedProps[entry.outcome.name] = val;
+        }
+      }
+    }
+    return {
+      ...agent.capabilities,
+      tags: [...mergedTags].sort(),
+      properties: Object.keys(mergedProps).length > 0 ? mergedProps : undefined,
+    };
+  }
+
   private liveNodes(nowMs = Date.now()): LiveNodeView[] {
     const out: LiveNodeView[] = [];
     for (const agent of this.agents.values()) {
@@ -188,7 +249,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       out.push({
         node_id: agent.nodeId,
         online,
-        capabilities: agent.capabilities,
+        capabilities: this.effectiveCapabilities(agent, nowMs),
         telemetry: {
           ...agent.telemetry,
           active_jobs: effectiveActiveJobs,
@@ -258,14 +319,14 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       byId.set(rec.node_id, rec);
     }
 
-    // 2. Live connected agents override with real-time telemetry.
+    // 2. Live connected agents override with real-time telemetry and cached dynamic probes.
     for (const agent of this.agents.values()) {
       const online = nowMs - agent.lastHeartbeatMs <= HEARTBEAT_STALE_MS;
       const prev = byId.get(agent.nodeId);
       byId.set(agent.nodeId, {
         node_id: agent.nodeId,
         online,
-        capabilities: agent.capabilities,
+        capabilities: this.effectiveCapabilities(agent, nowMs),
         telemetry: {
           ...agent.telemetry,
           active_jobs: Math.max(agent.telemetry.active_jobs, agent.inFlightSessions),
@@ -325,16 +386,19 @@ export class MeshHub extends DurableObject<WorkerEnv> {
           safeClose(prev.ws, 1012, "replaced by newer connection");
         }
 
+        const isSameConn = Boolean(prev && prev.ws === serverSide);
         const entry: ConnectedAgent = {
           nodeId: cap.node_id,
           ws: serverSide,
           capabilities: cap,
           telemetry: tel,
+          // Preserve cached probes on in-session tag reloads; clear on reconnect/restart so newly installed tools are discovered.
+          probedCache: isSameConn && prev ? prev.probedCache : new Map(),
           connectedAt: nowIso,
           lastSeenAt: nowIso,
           lastHeartbeatMs: nowMs,
           lastKeystoneSyncMs: nowMs,
-          inFlightSessions: prev && prev.ws === serverSide ? prev.inFlightSessions : 0,
+          inFlightSessions: isSameConn && prev ? prev.inFlightSessions : 0,
           totalJobs: prev?.totalJobs ?? 0,
         };
         this.agents.set(cap.node_id, entry);
@@ -364,6 +428,15 @@ export class MeshHub extends DurableObject<WorkerEnv> {
             })
             .catch((err) => console.warn("keystone mesh register failed", err)),
         );
+        return;
+      }
+
+      if (msg.type === "probe_result" && registeredNodeId) {
+        const pending = this.pendingProbes.get(msg.probe_id);
+        if (!pending || pending.nodeId !== registeredNodeId) return;
+        clearTimeout(pending.timer);
+        this.pendingProbes.delete(msg.probe_id);
+        pending.resolve(Array.isArray(msg.results) ? msg.results : []);
         return;
       }
 
@@ -397,6 +470,14 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       const agent = this.agents.get(registeredNodeId);
       if (!agent || agent.ws !== serverSide) return;
       this.agents.delete(registeredNodeId);
+      // Resolve any pending capability probes waiting on this disconnected agent.
+      for (const [pid, pending] of this.pendingProbes.entries()) {
+        if (pending.nodeId === registeredNodeId) {
+          clearTimeout(pending.timer);
+          this.pendingProbes.delete(pid);
+          pending.resolve([]);
+        }
+      }
       // Cancel any pending tunnels waiting for this offline agent (no_orphan_session invariant).
       for (const [sid, pending] of this.pendingSessions.entries()) {
         if (pending.nodeId === registeredNodeId) {
@@ -438,12 +519,25 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       return new Response(parsed.error, { status: 400 });
     }
 
+    let probeReports: ProbeNodeReport[] = [];
+    if (parsed.constraints.probes && parsed.constraints.probes.length > 0) {
+      const probed = await this.runProbesAcrossFleet(parsed.constraints.probes, {
+        nodeIds: parsed.constraints.node ? [parsed.constraints.node] : undefined,
+        os: parsed.constraints.os,
+        arch: parsed.constraints.arch,
+        force: false,
+      });
+      probeReports = probed.reports;
+    }
+
     const decision = routeBuild(parsed.constraints, workspaceId, this.liveNodes());
 
     if (decision.kind === "reject") {
-      return new Response(decision.reason, {
+      const probeDetail = formatProbeRejectionSummary(probeReports);
+      const reason = probeDetail ? `${decision.reason}; ${probeDetail}` : decision.reason;
+      return new Response(reason, {
         status: decision.status,
-        headers: { "X-Cloudbuild-Error": decision.reason.slice(0, 512) },
+        headers: { "X-Cloudbuild-Error": reason.slice(0, 512) },
       });
     }
 
@@ -663,13 +757,222 @@ export class MeshHub extends DurableObject<WorkerEnv> {
     if (!parsed.ok) {
       return Response.json({ error: parsed.error }, { status: 400 });
     }
+    let probeReports: ProbeNodeReport[] = [];
+    if (parsed.constraints.probes && parsed.constraints.probes.length > 0) {
+      const probed = await this.runProbesAcrossFleet(parsed.constraints.probes, {
+        nodeIds: parsed.constraints.node ? [parsed.constraints.node] : undefined,
+        os: parsed.constraints.os,
+        arch: parsed.constraints.arch,
+        force: body.force === true,
+      });
+      probeReports = probed.reports;
+    }
     const live = this.liveNodes();
     const decision = routeBuild(parsed.constraints, workspaceId, live);
     return Response.json({
       workspace_id: workspaceId,
       constraints: parsed.constraints,
       online_nodes: live.filter((n) => n.online).length,
+      probe_reports: probeReports.length > 0 ? probeReports : undefined,
       decision,
     });
   }
+
+  private async handleProbeRequest(request: Request): Promise<Response> {
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: "invalid JSON body" }, { status: 400 });
+    }
+    const parsedProbes = parseProbesList(body.probes);
+    if (!parsedProbes.ok) {
+      return Response.json({ error: parsedProbes.error }, { status: 400 });
+    }
+    if (parsedProbes.probes.length === 0) {
+      return Response.json({ error: "probes must be non-empty" }, { status: 400 });
+    }
+    const nodeIds = Array.isArray(body.nodes)
+      ? body.nodes.filter((n): n is string => typeof n === "string" && NODE_ID_RE.test(n))
+      : undefined;
+    const force = body.force === true;
+    const result = await this.runProbesAcrossFleet(parsedProbes.probes, {
+      nodeIds: nodeIds && nodeIds.length > 0 ? nodeIds : undefined,
+      force,
+    });
+    return Response.json(result);
+  }
+
+  /**
+   * Lazily fan out declarative capability probes to online agents that lack a fresh cache entry,
+   * respecting shell/OS/node prerequisites, and merge matched tags + versions onto each node.
+   */
+  private async runProbesAcrossFleet(
+    probes: readonly CapabilityProbe[],
+    opts: {
+      nodeIds?: readonly string[] | undefined;
+      os?: OsKind | undefined;
+      arch?: ArchKind | undefined;
+      force?: boolean | undefined;
+    } = {},
+  ): Promise<{ probed_nodes: number; cached_nodes: number; reports: ProbeNodeReport[] }> {
+    const nowMs = Date.now();
+    const nodeFilter = opts.nodeIds ? new Set(opts.nodeIds) : null;
+    const tasks: Array<Promise<ProbeNodeReport>> = [];
+    let probedNodes = 0;
+    let cachedNodes = 0;
+
+    for (const agent of this.agents.values()) {
+      if (nowMs - agent.lastHeartbeatMs > HEARTBEAT_STALE_MS) continue;
+      if (nodeFilter && !nodeFilter.has(agent.nodeId)) continue;
+      if (opts.os && agent.capabilities.os !== opts.os) continue;
+      if (opts.arch && agent.capabilities.arch !== opts.arch) continue;
+
+      const resultsByKey = new Map<string, ProbeOutcome>();
+      const toSend: CapabilityProbe[] = [];
+
+      for (const probe of probes) {
+        const key = probeCacheKey(probe);
+        if (!opts.force) {
+          const cached = agent.probedCache.get(key);
+          if (cached && cached.expiresAtMs > nowMs) {
+            resultsByKey.set(key, cached.outcome);
+            continue;
+          }
+        }
+        if (!nodeHasShellPrereq(agent.capabilities, probe)) {
+          const reqShell = probeRequiredShellTag(probe) ?? "shell";
+          const skipped: ProbeOutcome = {
+            name: probe.name,
+            matched: false,
+            reason: `skipped: missing prerequisite ${reqShell}`,
+            duration_ms: 0,
+          };
+          const negTtlMs = Math.min(probe.ttl_secs ?? DEFAULT_PROBE_TTL_SECS, NEGATIVE_PROBE_TTL_SECS) * 1000;
+          agent.probedCache.set(key, {
+            probeName: probe.name,
+            outcome: skipped,
+            expiresAtMs: nowMs + negTtlMs,
+          });
+          resultsByKey.set(key, skipped);
+          continue;
+        }
+        toSend.push(probe);
+      }
+
+      if (toSend.length === 0) {
+        cachedNodes += 1;
+        tasks.push(
+          Promise.resolve({
+            node_id: agent.nodeId,
+            cached: true,
+            results: probes.map((p) => resultsByKey.get(probeCacheKey(p))!),
+          }),
+        );
+        continue;
+      }
+
+      probedNodes += 1;
+      const probeId = `probe_${crypto.randomUUID().slice(0, 12)}`;
+      const maxTimeoutMs = toSend.reduce(
+        (acc, p) => Math.max(acc, p.timeout_ms ?? 4_000),
+        4_000,
+      );
+      const waitTimeoutMs = Math.min(maxTimeoutMs * Math.min(toSend.length, 4) + 1_500, 15_000);
+
+      tasks.push(
+        new Promise<ProbeNodeReport>((resolveReport) => {
+          const finalize = (received: ProbeOutcome[], timedOut: boolean) => {
+            const finishMs = Date.now();
+            const byName = new Map<string, ProbeOutcome>();
+            for (const r of received) {
+              byName.set(r.name, r);
+            }
+            let discoveredChange = false;
+            for (const probe of toSend) {
+              const key = probeCacheKey(probe);
+              const outcome: ProbeOutcome = byName.get(probe.name) ?? {
+                name: probe.name,
+                matched: false,
+                reason: timedOut ? "probe timed out on node" : "no probe response",
+                duration_ms: waitTimeoutMs,
+              };
+              const ttlSecs = outcome.matched
+                ? (probe.ttl_secs ?? DEFAULT_PROBE_TTL_SECS)
+                : Math.min(probe.ttl_secs ?? DEFAULT_PROBE_TTL_SECS, NEGATIVE_PROBE_TTL_SECS);
+              agent.probedCache.set(key, {
+                probeName: probe.name,
+                outcome,
+                expiresAtMs: finishMs + ttlSecs * 1000,
+              });
+              resultsByKey.set(key, outcome);
+              if (outcome.matched) discoveredChange = true;
+            }
+            if (discoveredChange) {
+              const mergedCap = this.effectiveCapabilities(agent, finishMs);
+              this.ctx.waitUntil(
+                recordMeshNode(this.env.KEYSTONE, {
+                  nodeId: agent.nodeId,
+                  online: true,
+                  capabilities: mergedCap,
+                  telemetry: agent.telemetry,
+                  connectedAt: agent.connectedAt,
+                  lastSeenAt: agent.lastSeenAt,
+                }).catch(() => {}),
+              );
+            }
+            resolveReport({
+              node_id: agent.nodeId,
+              cached: false,
+              results: probes.map((p) => resultsByKey.get(probeCacheKey(p))!),
+            });
+          };
+
+          const timer = setTimeout(() => {
+            if (this.pendingProbes.delete(probeId)) {
+              finalize([], true);
+            }
+          }, waitTimeoutMs);
+
+          this.pendingProbes.set(probeId, {
+            nodeId: agent.nodeId,
+            timer,
+            resolve: (received) => finalize(received, false),
+          });
+
+          try {
+            agent.ws.send(
+              JSON.stringify({
+                type: "probe",
+                probe_id: probeId,
+                probes: toSend,
+              }),
+            );
+          } catch {
+            clearTimeout(timer);
+            this.pendingProbes.delete(probeId);
+            finalize([], false);
+          }
+        }),
+      );
+    }
+
+    const reports = await Promise.all(tasks);
+    reports.sort((a, b) => a.node_id.localeCompare(b.node_id));
+    return { probed_nodes: probedNodes, cached_nodes: cachedNodes, reports };
+  }
+}
+
+function formatProbeRejectionSummary(reports: readonly ProbeNodeReport[]): string {
+  if (reports.length === 0) return "";
+  const parts: string[] = [];
+  for (const r of reports.slice(0, 6)) {
+    const failed = r.results
+      .filter((o) => !o.matched)
+      .map((o) => `${o.name}: ${o.reason ?? "not found"}`);
+    if (failed.length > 0) {
+      parts.push(`${r.node_id} (${failed.join(", ")})`);
+    }
+  }
+  return parts.length > 0 ? `probed: ${parts.join("; ")}` : "";
 }

@@ -1,0 +1,253 @@
+// CloudBuild Dynamic Capability Probes: lazy fan-out, shell prerequisites,
+// TTL cache reuse, reconnect invalidation, and clean failure when unmatched.
+
+type Node;
+
+type Job;
+
+const CHECK_SHELL_PREREQ: Bool;
+const CLEAR_CACHE_ON_RECONNECT: Bool;
+
+type ProbeCache =
+    | Unprobed
+    | Probing
+    | Matched
+    | Missing
+    | SkippedPrereq
+
+type JobState =
+    | Incoming
+    | ProbingFleet
+    | Routed(Node)
+    | Rejected
+
+struct State {
+    online: Map<Node, Bool>,
+    has_shell: Map<Node, Bool>,
+    has_tool: Map<Node, Bool>,
+    cache: Map<Node, ProbeCache>,
+    probed_without_shell: Bool,
+    job_state: Map<Job, JobState>,
+    routed_had_tool: Map<Job, Bool>,
+}
+
+fn is_settled_for_node(c: ProbeCache) -> Bool {
+    match c {
+        Matched => true,
+        Missing => true,
+        SkippedPrereq => true,
+        _ => false,
+    }
+}
+
+fn is_job_terminal(st: JobState) -> Bool {
+    match st {
+        Routed(_) => true,
+        Rejected => true,
+        _ => false,
+    }
+}
+
+impl State {
+    action init() -> State {
+        any hs: Set<Node>,
+        ht: Set<Node> {
+            Self {
+                online: {n -> true for n: Node},
+                has_shell: {n -> n in hs for n: Node},
+                has_tool: {n -> n in ht for n: Node},
+                cache: {n -> Unprobed for n: Node},
+                probed_without_shell: false,
+                job_state: {j -> Incoming for j: Job},
+                routed_had_tool: {j -> false for j: Job},
+            }
+        }
+    }
+
+    fn all_online_settled(self) -> Bool {
+        all n: Node {
+            !self.online[n] || is_settled_for_node(self.cache[n])
+        }
+    }
+
+    fn matched_node_exists(self) -> Bool {
+        exists n: Node {
+            self.online[n] && self.cache[n] == Matched
+        }
+    }
+
+    action start_probe_job(self, j: Job) -> State {
+        require self.job_state[j] == Incoming;
+        Self {
+            ..self,
+            job_state: self.job_state.update(j, ProbingFleet),
+        }
+    }
+
+    action dispatch_probe(self, j: Job, n: Node) -> State {
+        require self.job_state[j] == ProbingFleet;
+        require self.online[n];
+        require self.cache[n] == Unprobed;
+        if CHECK_SHELL_PREREQ && !self.has_shell[n] {
+            Self {
+                ..self,
+                cache: self.cache.update(n, SkippedPrereq),
+            }
+        } else {
+            Self {
+                ..self,
+                cache: self.cache.update(n, Probing),
+                probed_without_shell: self.probed_without_shell || !self.has_shell[n],
+            }
+        }
+    }
+
+    action probe_reply(self, n: Node) -> State {
+        require self.online[n];
+        require self.cache[n] == Probing;
+        let next_entry = if self.has_tool[n] { Matched } else { Missing };
+        Self {
+            ..self,
+            cache: self.cache.update(n, next_entry),
+        }
+    }
+
+    action cache_expire(self, n: Node) -> State {
+        require is_settled_for_node(self.cache[n]);
+        Self {
+            ..self,
+            cache: self.cache.update(n, Unprobed),
+        }
+    }
+
+    action node_disconnect(self, n: Node) -> State {
+        require self.online[n];
+        let next_cache = if self.cache[n] == Probing {
+            self.cache.update(n, Missing)
+        } else {
+            self.cache
+        };
+        Self {
+            ..self,
+            online: self.online.update(n, false),
+            cache: next_cache,
+        }
+    }
+
+    action node_reconnect(self, n: Node) -> State {
+        require !self.online[n];
+        let next_cache = if CLEAR_CACHE_ON_RECONNECT {
+            self.cache.update(n, Unprobed)
+        } else {
+            self.cache
+        };
+        Self {
+            ..self,
+            online: self.online.update(n, true),
+            cache: next_cache,
+        }
+    }
+
+    action uninstall_tool_offline(self, n: Node) -> State {
+        require !self.online[n];
+        require self.has_tool[n];
+        Self {
+            ..self,
+            has_tool: self.has_tool.update(n, false),
+        }
+    }
+
+    action route_to_matched(self, j: Job, n: Node) -> State {
+        require self.job_state[j] == ProbingFleet;
+        require self.all_online_settled();
+        require self.online[n];
+        require self.cache[n] == Matched;
+        Self {
+            ..self,
+            job_state: self.job_state.update(j, Routed(n)),
+            routed_had_tool: self.routed_had_tool.update(j, self.has_tool[n]),
+        }
+    }
+
+    action reject_no_match(self, j: Job) -> State {
+        require self.job_state[j] == ProbingFleet;
+        require self.all_online_settled();
+        require !self.matched_node_exists();
+        Self {
+            ..self,
+            job_state: self.job_state.update(j, Rejected),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job { self.start_probe_job(j), self.reject_no_match(j), },
+            any j: Job,
+            n: Node { self.dispatch_probe(j, n), self.route_to_matched(j, n), },
+            any n: Node {
+                self.probe_reply(n),
+                self.cache_expire(n),
+                self.node_disconnect(n),
+                self.node_reconnect(n),
+                self.uninstall_tool_offline(n),
+            },
+        }
+    }
+
+    fn no_probe_without_shell_prereq(self) -> Bool {
+        !self.probed_without_shell
+    }
+
+    fn no_stale_positive_on_online_node(self) -> Bool {
+        all n: Node {
+            (self.online[n] && self.cache[n] == Matched) ==> self.has_tool[n]
+        }
+    }
+
+    fn routed_only_when_settled_with_tool(self) -> Bool {
+        all j: Job {
+            match self.job_state[j] {
+                Routed(_) => self.routed_had_tool[j],
+                _ => true,
+            }
+        }
+    }
+
+    fn terminal_stays_terminal(self, next: State) -> Bool {
+        all j: Job {
+            is_job_terminal(self.job_state[j]) ==> next.job_state[j] == self.job_state[j]
+        }
+    }
+}
+
+model probes_safe {
+    type Node = {mac_01, win_01};
+    type Job = {j1};
+    const CHECK_SHELL_PREREQ = true;
+    const CLEAR_CACHE_ON_RECONNECT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_probe_without_shell_prereq,
+        State::no_stale_positive_on_online_node,
+        State::routed_only_when_settled_with_tool,
+    ];
+    step_properties = [State::terminal_stays_terminal];
+    symmetry = [
+        Node,
+        Job,
+    ];
+    deadlock = false;
+}
+
+model bug_missing_shell_prereq_check {
+    ..probes_safe;
+    const CHECK_SHELL_PREREQ = false;
+    expect = invariant(State::no_probe_without_shell_prereq);
+}
+
+model bug_stale_cache_across_reconnect {
+    ..probes_safe;
+    const CLEAR_CACHE_ON_RECONNECT = false;
+    expect = invariant(State::no_stale_positive_on_online_node);
+}

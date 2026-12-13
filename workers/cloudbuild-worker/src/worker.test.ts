@@ -9,8 +9,13 @@ import { EXT_FILES, EXT_TASKS, handleMcpRequest } from "./mcp.ts";
 import { handleVfsApiRequest } from "./vfs-api.ts";
 import { ManifestDecodeError, manifestBlobRefs, toHex } from "./vfs-manifest.ts";
 import {
+  encodeProbesHeader,
+  nodeHasShellPrereq,
   parseConstraintsFromHeaders,
+  parseConstraintsFromObject,
   routeBuild,
+  versionSatisfiesMin,
+  type CapabilityProbe,
   type LiveNodeView,
 } from "./mesh-router.ts";
 import {
@@ -982,5 +987,94 @@ describe("VFS CacheLedger API & unified dashboard", () => {
     const html = await dash.text();
     expect(html).toContain("mac-01");
     expect(html).toContain("pnpm-macos-abc");
+  });
+
+  test("dynamic capability probes: headers, shell prereqs, and min_version routing", () => {
+    const probes: CapabilityProbe[] = [
+      { name: "spock", kind: "command", bin: "spock", args: ["--version"], min_version: "0.17.0" },
+      { name: "cuda-smi", kind: "shell", shell: "bash", script: "command -v nvidia-smi" },
+    ];
+    const headers = new Headers({
+      "X-Cloudbuild-Probes": encodeProbesHeader(probes),
+      "X-Cloudbuild-Fallback": "none",
+    });
+    const parsed = parseConstraintsFromHeaders(headers);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.constraints.require_tags).toEqual(["spock", "cuda-smi"]);
+    expect(parsed.constraints.min_versions).toEqual({ spock: "0.17.0" });
+    expect(parsed.constraints.probes?.length).toBe(2);
+
+    // Object parsing also accepts probes + min_versions cleanly.
+    const parsedObj = parseConstraintsFromObject({
+      probes,
+      fallback: "none",
+    });
+    expect(parsedObj.ok).toBe(true);
+
+    const nowMs = Date.now();
+    const baseNode = (
+      id: string,
+      os: "macos" | "linux" | "windows",
+      tags: string[],
+      props?: Record<string, string>,
+    ): LiveNodeView => ({
+      node_id: id,
+      online: true,
+      capabilities: {
+        node_id: id,
+        hostname: id,
+        os,
+        arch: os === "macos" ? "aarch64" : "x86_64",
+        cpu_cores: 16,
+        total_memory_mb: 32768,
+        gpus: [],
+        toolchains: [],
+        tags,
+        properties: props,
+        max_concurrency: 4,
+        protocol_version: 1,
+      },
+      telemetry: {
+        load_avg_1m: 0.2,
+        free_memory_mb: 16384,
+        disk_free_gb: 100,
+        active_jobs: 0,
+        warm_workspaces: [],
+        uptime_secs: 60,
+      },
+      connected_at: new Date(nowMs).toISOString(),
+      last_seen_at: new Date(nowMs).toISOString(),
+      last_heartbeat_ms: nowMs,
+      total_jobs: 0,
+    });
+
+    const winNoBash = baseNode("win_01", "windows", ["shell:pwsh"]);
+    expect(nodeHasShellPrereq(winNoBash.capabilities, probes[1]!)).toBe(false);
+    expect(nodeHasShellPrereq(winNoBash.capabilities, probes[0]!)).toBe(true);
+
+    const oldSpock = baseNode("old-mac", "macos", ["spock", "cuda-smi", "shell:bash"], {
+      spock: "0.16.4",
+    });
+    const newSpock = baseNode("mac-01", "macos", ["spock", "cuda-smi", "shell:bash"], {
+      spock: "0.17.0",
+    });
+
+    expect(versionSatisfiesMin("0.17.0", "0.17.0")).toBe(true);
+    expect(versionSatisfiesMin("0.16.4", "0.17.0")).toBe(false);
+
+    const decision = routeBuild(parsed.constraints, "ws-1", [oldSpock, newSpock, winNoBash], nowMs);
+    expect(decision.kind).toBe("agent");
+    if (decision.kind === "agent") {
+      expect(decision.node_id).toBe("mac-01");
+    }
+
+    // When no host satisfies the probed capability + min_version, fail cleanly with 503.
+    const noMatch = routeBuild(parsed.constraints, "ws-1", [oldSpock, winNoBash], nowMs);
+    expect(noMatch.kind).toBe("reject");
+    if (noMatch.kind === "reject") {
+      expect(noMatch.status).toBe(503);
+      expect(noMatch.reason).toContain("0.16.4 < 0.17.0");
+    }
   });
 });

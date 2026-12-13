@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -266,6 +266,9 @@ pub struct NodeCapabilities {
     pub toolchains: Vec<String>,
     #[serde(default)]
     pub tags: BTreeSet<CapabilityTag>,
+    /// Key/value properties & dynamically probed versions (e.g. `spock = "0.17.0"`, `zig = "0.14.0"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
     pub max_concurrency: u32,
     pub protocol_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,12 +306,244 @@ impl FallbackPolicy {
     }
 }
 
+fn default_probe_shell() -> String {
+    "sh".to_owned()
+}
+
+/// Declarative capability probe dispatched lazily to online mesh nodes.
+///
+/// - `Which`, `Command`, and `File` run directly without requiring a shell (cross-OS).
+/// - `Shell` requires the node to advertise `shell:<shell>` (e.g. `shell:sh`, `shell:bash`, `shell:pwsh`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CapabilityProbeKind {
+    /// Cross-OS PATH lookup for a binary (e.g. `zig`, `spock`).
+    Which { bin: String },
+    /// Direct binary execution without a shell (e.g. `spock --version`).
+    Command {
+        bin: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// Shell/REPL probe gated on nodes advertising `shell:<shell>`.
+    Shell {
+        #[serde(default = "default_probe_shell")]
+        shell: String,
+        script: String,
+    },
+    /// Check whether a file or directory exists on the node.
+    File { path: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityProbe {
+    /// Capability tag name assigned to the node when this probe succeeds (e.g. `zig`, `spock`).
+    pub name: CapabilityTag,
+    #[serde(flatten)]
+    pub kind: CapabilityProbeKind,
+    /// Optional minimum semver (e.g. `0.17.0`) required against the extracted version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
+    /// Optional per-probe timeout in ms (clamped to `250..=10_000`, default `4_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional hub cache TTL in seconds (clamped to `10..=86_400`, default `600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+impl CapabilityProbe {
+    /// Required shell tag prerequisite for this probe, if any (e.g. `shell:sh`).
+    pub fn required_shell_tag(&self) -> Option<String> {
+        match &self.kind {
+            CapabilityProbeKind::Shell { shell, .. } => {
+                Some(format!("shell:{}", shell.trim().to_ascii_lowercase()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse a compact CLI probe spec:
+    /// - `zig` -> `Which { bin: "zig" }` tagged `zig`
+    /// - `spock>=0.17.0` -> `Command { bin: "spock", args: ["--version"] }` tagged `spock`, `min_version: Some("0.17.0")`
+    /// - `zig=which:zig` -> `Which { bin: "zig" }`
+    /// - `spock=cmd:spock --version>=0.17.0` -> `Command`
+    /// - `cuda=sh:nvidia-smi --query-gpu=name --format=csv,noheader` -> `Shell { shell: "sh", ... }`
+    /// - `cuda=bash:command -v nvcc` -> `Shell { shell: "bash", ... }`
+    /// - `sdk=file:/Applications/Xcode.app` -> `File { path: ... }`
+    pub fn parse_cli_spec(raw: &str) -> Result<Self, ValidationError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ValidationError::InvalidCapabilityTag(raw.to_owned()));
+        }
+
+        // Split optional `name=rhs` (only if `=` is NOT part of `>=`).
+        let (lhs, rhs_opt) = match trimmed.find('=') {
+            Some(idx) if idx > 0 && trimmed.as_bytes()[idx - 1] != b'>' => {
+                (&trimmed[..idx], Some(&trimmed[idx + 1..]))
+            }
+            _ => (trimmed, None),
+        };
+
+        let (name_raw, min_ver_lhs) = split_min_version(lhs);
+        let name = CapabilityTag::parse(name_raw)?;
+
+        let Some(rhs) = rhs_opt else {
+            let bin = name.as_str().to_owned();
+            let kind = if min_ver_lhs.is_some() {
+                CapabilityProbeKind::Command {
+                    bin,
+                    args: vec!["--version".to_owned()],
+                }
+            } else {
+                CapabilityProbeKind::Which { bin }
+            };
+            return Ok(Self {
+                name,
+                kind,
+                min_version: min_ver_lhs,
+                timeout_ms: None,
+                ttl_secs: None,
+            });
+        };
+
+        let (rhs_body, min_ver_rhs) = split_min_version(rhs);
+        let min_version = min_ver_rhs.or(min_ver_lhs);
+
+        let kind = if let Some(bin) = rhs_body.strip_prefix("which:") {
+            CapabilityProbeKind::Which {
+                bin: bin.trim().to_owned(),
+            }
+        } else if let Some(cmd_str) = rhs_body.strip_prefix("cmd:") {
+            let mut parts = cmd_str.split_whitespace();
+            let bin = parts
+                .next()
+                .ok_or_else(|| ValidationError::InvalidCapabilityTag(raw.to_owned()))?
+                .to_owned();
+            let args = parts.map(ToOwned::to_owned).collect();
+            CapabilityProbeKind::Command { bin, args }
+        } else if let Some(path) = rhs_body.strip_prefix("file:") {
+            CapabilityProbeKind::File {
+                path: path.trim().to_owned(),
+            }
+        } else if let Some((shell_prefix, script)) = rhs_body.split_once(':')
+            && matches!(
+                shell_prefix.trim().to_ascii_lowercase().as_str(),
+                "sh" | "bash" | "zsh" | "pwsh" | "powershell" | "cmd"
+            )
+        {
+            CapabilityProbeKind::Shell {
+                shell: shell_prefix.trim().to_ascii_lowercase(),
+                script: script.trim().to_owned(),
+            }
+        } else {
+            // Bare `name=command args...` defaults to direct `Command` if args present, else `Which`.
+            let mut parts = rhs_body.split_whitespace();
+            let bin = parts
+                .next()
+                .ok_or_else(|| ValidationError::InvalidCapabilityTag(raw.to_owned()))?
+                .to_owned();
+            let args: Vec<String> = parts.map(ToOwned::to_owned).collect();
+            if args.is_empty() && min_version.is_none() {
+                CapabilityProbeKind::Which { bin }
+            } else {
+                CapabilityProbeKind::Command {
+                    bin,
+                    args: if args.is_empty() {
+                        vec!["--version".to_owned()]
+                    } else {
+                        args
+                    },
+                }
+            }
+        };
+
+        Ok(Self {
+            name,
+            kind,
+            min_version,
+            timeout_ms: None,
+            ttl_secs: None,
+        })
+    }
+}
+
+fn split_min_version(s: &str) -> (&str, Option<String>) {
+    if let Some((head, ver)) = s.rsplit_once(">=") {
+        let v = ver.trim();
+        if !v.is_empty() && v.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return (head.trim(), Some(v.to_owned()));
+        }
+    }
+    (s.trim(), None)
+}
+
+/// Extract the first `X.Y.Z` (or `X.Y`) semantic version token from command output.
+pub fn extract_semver(text: &str) -> Option<String> {
+    for raw_tok in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')
+    }) {
+        let tok = raw_tok
+            .trim_start_matches(['v', 'V'])
+            .trim_end_matches(['.', ',']);
+        let core = tok.split(['-', '+']).next().unwrap_or("");
+        let parts: Vec<&str> = core.split('.').collect();
+        if (parts.len() == 2 || parts.len() == 3)
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(core.to_owned());
+        }
+    }
+    None
+}
+
+/// Compare two dotted numeric versions (`actual >= min`).
+pub fn version_satisfies_min(actual: &str, min: &str) -> bool {
+    let parse_tuple = |s: &str| -> Option<(u64, u64, u64)> {
+        let core = s
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()?;
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        Some((major, minor, patch))
+    };
+    match (parse_tuple(actual), parse_tuple(min)) {
+        (Some(a), Some(b)) => a >= b,
+        _ => false,
+    }
+}
+
+/// Outcome returned by a mesh node for a single `CapabilityProbe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeOutcome {
+    pub name: CapabilityTag,
+    pub matched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteConstraints {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<NodeId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub require_tags: Vec<CapabilityTag>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub min_versions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<CapabilityProbe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<OsKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,6 +568,10 @@ pub enum MeshAgentMessage {
     Heartbeat {
         telemetry: NodeTelemetry,
     },
+    ProbeResult {
+        probe_id: String,
+        results: Vec<ProbeOutcome>,
+    },
     Pong {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<u64>,
@@ -350,6 +589,10 @@ pub enum MeshHubMessage {
     AcceptSession {
         session_id: String,
         workspace_id: String,
+    },
+    Probe {
+        probe_id: String,
+        probes: Vec<CapabilityProbe>,
     },
     Ping {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,6 +662,51 @@ mod tests {
         );
         assert!(CapabilityTag::parse("cuda:sm89").is_ok());
         assert!(CapabilityTag::parse("bad tag").is_err());
+    }
+
+    #[test]
+    fn capability_probe_cli_parsing_and_semver() {
+        let p_which = CapabilityProbe::parse_cli_spec("zig").unwrap();
+        assert_eq!(p_which.name.as_str(), "zig");
+        assert_eq!(
+            p_which.kind,
+            CapabilityProbeKind::Which {
+                bin: "zig".to_owned()
+            }
+        );
+
+        let p_ver = CapabilityProbe::parse_cli_spec("spock>=0.17.0").unwrap();
+        assert_eq!(p_ver.name.as_str(), "spock");
+        assert_eq!(p_ver.min_version.as_deref(), Some("0.17.0"));
+        assert_eq!(
+            p_ver.kind,
+            CapabilityProbeKind::Command {
+                bin: "spock".to_owned(),
+                args: vec!["--version".to_owned()]
+            }
+        );
+
+        let p_sh = CapabilityProbe::parse_cli_spec("cuda=sh:command -v nvidia-smi").unwrap();
+        assert_eq!(p_sh.required_shell_tag().as_deref(), Some("shell:sh"));
+        assert_eq!(
+            p_sh.kind,
+            CapabilityProbeKind::Shell {
+                shell: "sh".to_owned(),
+                script: "command -v nvidia-smi".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            extract_semver("spock 0.17.0 (abc123)").as_deref(),
+            Some("0.17.0")
+        );
+        assert_eq!(
+            extract_semver("zig 0.14.0-dev.123").as_deref(),
+            Some("0.14.0")
+        );
+        assert!(version_satisfies_min("0.17.0", "0.17.0"));
+        assert!(version_satisfies_min("0.18.1", "0.17.0"));
+        assert!(!version_satisfies_min("0.16.9", "0.17.0"));
     }
 
     #[test]

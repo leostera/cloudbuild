@@ -167,6 +167,22 @@ impl RpcClient {
             req.headers_mut()
                 .insert("X-Cloudbuild-Require", HeaderValue::from_str(&joined)?);
         }
+        if !constraints.min_versions.is_empty() {
+            let joined = constraints
+                .min_versions
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            req.headers_mut()
+                .insert("X-Cloudbuild-Min-Versions", HeaderValue::from_str(&joined)?);
+        }
+        if !constraints.probes.is_empty() {
+            let json = serde_json::to_vec(&constraints.probes)?;
+            let encoded = base64url_encode(&json);
+            req.headers_mut()
+                .insert("X-Cloudbuild-Probes", HeaderValue::from_str(&encoded)?);
+        }
         if let Some(os) = constraints.os {
             req.headers_mut()
                 .insert("X-Cloudbuild-Os", HeaderValue::from_str(os.as_str())?);
@@ -1219,6 +1235,121 @@ pub async fn fetch_mesh_nodes(host: &HostConfig) -> Result<NodesListResponse> {
         bail!("GET {url} returned HTTP {status}: {}", body.trim());
     }
     serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON from {url}"))
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct MeshProbeNodeReport {
+    pub node_id: String,
+    pub cached: bool,
+    pub results: Vec<cloudbuild_protocol::ProbeOutcome>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct MeshProbeResponse {
+    pub probed_nodes: usize,
+    pub cached_nodes: usize,
+    pub reports: Vec<MeshProbeNodeReport>,
+}
+
+/// Dispatch dynamic capability probes across online mesh nodes via `POST /mesh/probe`.
+pub async fn probe_mesh_nodes(
+    host: &HostConfig,
+    probes: &[cloudbuild_protocol::CapabilityProbe],
+    nodes: Option<&[String]>,
+    force: bool,
+) -> Result<MeshProbeResponse> {
+    let base = host.http_base_url()?;
+    let url = format!("{base}/mesh/probe");
+    let uri: http::Uri = url
+        .parse()
+        .with_context(|| format!("invalid mesh probe URL {url:?}"))?;
+    let scheme = uri.scheme_str().unwrap_or("https");
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow!("missing host in URL {url:?}"))?;
+    let host_str = authority.host().to_string();
+    let port = authority
+        .port_u16()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "probes": probes,
+        "nodes": nodes,
+        "force": force,
+    }))?;
+
+    let tcp = TcpStream::connect((host_str.as_str(), port))
+        .await
+        .with_context(|| format!("connecting to {host_str}:{port}"))?;
+
+    let mut req_builder = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(
+            uri.path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/mesh/probe"),
+        )
+        .header(http::header::HOST, authority.as_str())
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::ACCEPT, "application/json");
+
+    if let Some(token) = host.resolved_token() {
+        req_builder = req_builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(id) = &host.cf_access_client_id {
+        req_builder = req_builder.header("CF-Access-Client-Id", id.as_str());
+    }
+    if let Some(secret) = &host.cf_access_client_secret {
+        req_builder = req_builder.header("CF-Access-Client-Secret", secret.as_str());
+    }
+
+    let request = req_builder.body(Full::new(Bytes::from(payload)))?;
+    let resp = if scheme == "https" {
+        let connector = native_tls::TlsConnector::new()?;
+        let tls = tokio_native_tls::TlsConnector::from(connector)
+            .connect(&host_str, tcp)
+            .await
+            .with_context(|| format!("TLS handshake with {host_str}"))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(request).await?
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(request).await?
+    };
+
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    if !status.is_success() {
+        let body = String::from_utf8_lossy(&bytes);
+        bail!("POST {url} returned HTTP {status}: {}", body.trim());
+    }
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON from {url}"))
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
 }
 
 fn now_epoch_ms_client() -> u128 {

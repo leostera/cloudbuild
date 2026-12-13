@@ -406,6 +406,7 @@ mod imp {
                     gpus: vec![],
                     toolchains: vec![],
                     tags,
+                    properties: Default::default(),
                     max_concurrency: 4,
                     protocol_version: 1,
                     storage: None,

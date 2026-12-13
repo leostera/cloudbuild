@@ -74,6 +74,10 @@ struct Cli {
     #[arg(long = "require", global = true, value_delimiter = ',')]
     require_tags: Vec<String>,
 
+    /// Dynamic capability probe(s) to run lazily across nodes before routing (e.g. `--probe zig`, `--probe spock>=0.17.0`, `--probe cuda=sh:command -v nvidia-smi`).
+    #[arg(long = "probe", global = true)]
+    probes: Vec<String>,
+
     /// Require a specific OS on the build node (`linux`, `macos`, `windows`).
     #[arg(long, global = true)]
     os: Option<String>,
@@ -190,6 +194,23 @@ impl Cli {
             }
         }
 
+        let mut probes = Vec::new();
+        let mut min_versions = std::collections::BTreeMap::new();
+        for raw_probe in &self.probes {
+            let trimmed = raw_probe.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let probe = cloudbuild_protocol::CapabilityProbe::parse_cli_spec(trimmed)?;
+            if !require_tags.contains(&probe.name) {
+                require_tags.push(probe.name.clone());
+            }
+            if let Some(min_v) = &probe.min_version {
+                min_versions.insert(probe.name.as_str().to_owned(), min_v.clone());
+            }
+            probes.push(probe);
+        }
+
         let os_str = self
             .os
             .as_deref()
@@ -205,6 +226,8 @@ impl Cli {
         Ok(RouteConstraints {
             node,
             require_tags,
+            min_versions,
+            probes,
             os,
             arch,
             gpu: self.gpu,
@@ -453,6 +476,15 @@ enum NodesAction {
     Info {
         /// Node id (e.g. `mac-01`, `linux_01`, `win_01`).
         node_id: String,
+    },
+    /// Dynamically probe capabilities across online mesh nodes and cache matched tags/versions.
+    Probe {
+        /// One or more probe specs (e.g. `zig`, `spock>=0.17.0`, `cuda=sh:nvidia-smi --query-gpu=name --format=csv,noheader`).
+        #[arg(required = true)]
+        specs: Vec<String>,
+        /// Bypass hub TTL cache and re-run probes on all eligible online nodes.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -721,6 +753,16 @@ async fn run() -> Result<i32> {
             }
             Some(NodesAction::Info { node_id }) => {
                 handle_node_info(cli.host.as_deref(), &node_id, cli.fresh, json).await
+            }
+            Some(NodesAction::Probe { specs, force }) => {
+                handle_nodes_probe(
+                    cli.host.as_deref(),
+                    &specs,
+                    cli.node.as_deref(),
+                    force,
+                    json,
+                )
+                .await
             }
         },
         Commands::Bind { args } => handle_bind_action(&bind_opts, &args, json),
@@ -1232,6 +1274,15 @@ async fn handle_node_info(
         let mode = if rc.caching { "caching" } else { "passthrough" };
         term.kv("Relay", &format!("{} -> {} ({mode})", rc.url, rc.upstream));
     }
+    if !node.capabilities.properties.is_empty() {
+        let props: Vec<String> = node
+            .capabilities
+            .properties
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        term.kv("Properties", &props.join(", "));
+    }
     if !node.capabilities.toolchains.is_empty() {
         term.kv("Toolchains", &node.capabilities.toolchains.join(", "));
     }
@@ -1244,6 +1295,80 @@ async fn handle_node_info(
     term.kv("Total jobs", &node.total_jobs.to_string());
     if !node.last_seen_at.is_empty() {
         term.kv("Last seen", &node.last_seen_at);
+    }
+    Ok(0)
+}
+
+async fn handle_nodes_probe(
+    host_flag: Option<&str>,
+    specs: &[String],
+    node_filter: Option<&str>,
+    force: bool,
+    json: bool,
+) -> Result<i32> {
+    let probes: Vec<cloudbuild_protocol::CapabilityProbe> = specs
+        .iter()
+        .map(|s| cloudbuild_protocol::CapabilityProbe::parse_cli_spec(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let cfg = Config::load()?;
+    let (_, host) = cfg.resolve_host(host_flag, None)?;
+    let filter_vec = node_filter.map(|n| vec![n.to_owned()]);
+    let resp =
+        crate::client::probe_mesh_nodes(&host, &probes, filter_vec.as_deref(), force).await?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(0);
+    }
+
+    let term = Term::stdout();
+    term.section(&format!(
+        "Capability Probe  {}",
+        term.dim(&format!(
+            "{} probed · {} cached",
+            resp.probed_nodes, resp.cached_nodes
+        ))
+    ));
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for report in &resp.reports {
+        for r in &report.results {
+            let status = if r.matched {
+                if report.cached {
+                    term.ok_badge("matched (cached)")
+                } else {
+                    term.ok_badge("matched")
+                }
+            } else {
+                term.off_badge("missing")
+            };
+            let detail = if r.matched {
+                r.version
+                    .clone()
+                    .or_else(|| r.value.clone())
+                    .unwrap_or_else(|| "ok".to_owned())
+            } else {
+                r.reason.clone().unwrap_or_else(|| "not found".to_owned())
+            };
+            rows.push(vec![
+                term.bold(&report.node_id),
+                r.name.as_str().to_owned(),
+                status,
+                detail,
+                if report.cached {
+                    term.dim("0ms")
+                } else {
+                    format!("{}ms", r.duration_ms)
+                },
+            ]);
+        }
+    }
+    if rows.is_empty() {
+        println!("  {}", term.dim("No online nodes matched probe scope."));
+    } else {
+        term.table(
+            &["NODE", "CAPABILITY", "STATUS", "VALUE / REASON", "TIME"],
+            &rows,
+        );
     }
     Ok(0)
 }

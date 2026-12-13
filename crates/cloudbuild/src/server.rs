@@ -915,6 +915,8 @@ async fn run_exec(
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -989,8 +991,7 @@ async fn run_exec(
             }
         }
         _ = wait_cancelled(&mut cancel_rx) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_process_group(&mut child).await;
             130
         }
     };
@@ -1044,6 +1045,33 @@ async fn run_exec(
     ) {
         send_json(&out_tx, &resp).await;
     }
+}
+
+async fn terminate_process_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let pgid_arg = format!("-{pid}");
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-TERM", "--", &pgid_arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if tokio::time::timeout(Duration::from_millis(250), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &pgid_arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {

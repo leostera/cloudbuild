@@ -8,9 +8,10 @@ pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 
 pub use frame::{BinaryFrame, FrameError, FrameKind};
 pub use mesh::{
-    ArchKind, CapabilityTag, CloudContainerSummary, FallbackPolicy, GpuInfo, MeshAgentMessage,
-    MeshHubMessage, NodeCapabilities, NodeId, NodeSummary, NodeTelemetry, NodesListResponse,
-    OsKind, RelayCapability, RouteConstraints, StorageCapability,
+    ArchKind, CapabilityProbe, CapabilityProbeKind, CapabilityTag, CloudContainerSummary,
+    FallbackPolicy, GpuInfo, MeshAgentMessage, MeshHubMessage, NodeCapabilities, NodeId,
+    NodeSummary, NodeTelemetry, NodesListResponse, OsKind, ProbeOutcome, RelayCapability,
+    RouteConstraints, StorageCapability, extract_semver, version_satisfies_min,
 };
 pub use rpc::{
     ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BlobFetchPacksParams, BlobFetchPacksResult,

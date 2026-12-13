@@ -1,15 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use cloudbuild_protocol::{
-    ArchKind, CapabilityTag, GpuInfo, MeshAgentMessage, MeshHubMessage, NodeCapabilities, NodeId,
-    NodeTelemetry, OsKind, PROTOCOL_VERSION, RelayCapability, StorageCapability,
+    ArchKind, CapabilityProbe, CapabilityProbeKind, CapabilityTag, GpuInfo, MeshAgentMessage,
+    MeshHubMessage, NodeCapabilities, NodeId, NodeTelemetry, OsKind, PROTOCOL_VERSION,
+    ProbeOutcome, RelayCapability, StorageCapability, extract_semver,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -153,6 +154,11 @@ pub fn detect_auto_tags(
     if has("cl") || has("cl.exe") {
         add("msvc");
     }
+    for shell in ["sh", "bash", "zsh", "pwsh", "powershell", "cmd"] {
+        if has(shell) {
+            add(&format!("shell:{shell}"));
+        }
+    }
     tags
 }
 
@@ -207,6 +213,7 @@ pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
         gpus,
         toolchains,
         tags,
+        properties: BTreeMap::new(),
         max_concurrency: opts.max_concurrency.max(1),
         protocol_version: PROTOCOL_VERSION,
         storage: opts.storage.clone(),
@@ -374,6 +381,7 @@ async fn run_control_loop(
 ) -> Result<()> {
     let (mut sink, mut stream) = ws.split();
     let mut capabilities = initial_capabilities.clone();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(32);
 
     let register = MeshAgentMessage::Register {
         capabilities: capabilities.clone(),
@@ -394,6 +402,11 @@ async fn run_control_loop(
 
     loop {
         tokio::select! {
+            Some(outbound) = out_rx.recv() => {
+                sink.send(Message::Text(outbound.into()))
+                    .await
+                    .context("sending outbound mesh control frame")?;
+            }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     let _ = sink.send(Message::Close(None)).await;
@@ -492,6 +505,17 @@ async fn run_control_loop(
                                     let _guard = ActiveJobGuard::enter(jobs_cloned, wake_cloned);
                                     if let Err(err) = handle_session_tunnel(&host, &session_id, state_cloned).await {
                                         eprintln!("cloudbuild daemon: session {session_id} failed: {err:#}");
+                                    }
+                                });
+                            }
+                            MeshHubMessage::Probe { probe_id, probes } => {
+                                let tx = out_tx.clone();
+                                let node_tags = capabilities.tags.clone();
+                                tokio::spawn(async move {
+                                    let results = run_capability_probes(&probes, &node_tags).await;
+                                    let reply = MeshAgentMessage::ProbeResult { probe_id, results };
+                                    if let Ok(json) = serde_json::to_string(&reply) {
+                                        let _ = tx.send(json).await;
                                     }
                                 });
                             }
@@ -1152,8 +1176,250 @@ fn detect_gpus(os: OsKind, arch: ArchKind) -> Vec<GpuInfo> {
     gpus
 }
 
+fn augmented_probe_path_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) && p.is_dir() {
+            dirs.push(p);
+        }
+    };
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let h = PathBuf::from(&home);
+        push_unique(h.join(".local/bin"));
+        push_unique(h.join(".cargo/bin"));
+        push_unique(h.join(".bun/bin"));
+    }
+    if cfg!(not(windows)) {
+        for p in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            push_unique(PathBuf::from(p));
+        }
+    }
+    dirs
+}
+
+fn augmented_probe_path_os() -> std::ffi::OsString {
+    std::env::join_paths(augmented_probe_path_dirs()).unwrap_or_default()
+}
+
+fn find_bin_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let as_path = Path::new(trimmed);
+    if as_path.components().count() > 1 {
+        return as_path.is_file().then(|| as_path.to_path_buf());
+    }
+    for dir in dirs {
+        let cand = dir.join(trimmed);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        if cfg!(windows) {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn run_capability_probes(
+    probes: &[CapabilityProbe],
+    node_tags: &BTreeSet<CapabilityTag>,
+) -> Vec<ProbeOutcome> {
+    let mut out = Vec::with_capacity(probes.len().min(16));
+    let dirs = augmented_probe_path_dirs();
+    let path_env = augmented_probe_path_os();
+
+    for probe in probes.iter().take(16) {
+        let started = Instant::now();
+        let timeout_ms = probe.timeout_ms.unwrap_or(4_000).clamp(250, 10_000);
+        let outcome = run_single_probe(probe, node_tags, &dirs, &path_env, timeout_ms).await;
+        out.push(ProbeOutcome {
+            duration_ms: started.elapsed().as_millis() as u64,
+            ..outcome
+        });
+    }
+    out
+}
+
+async fn run_single_probe(
+    probe: &CapabilityProbe,
+    node_tags: &BTreeSet<CapabilityTag>,
+    dirs: &[PathBuf],
+    path_env: &std::ffi::OsStr,
+    timeout_ms: u64,
+) -> ProbeOutcome {
+    let fail = |reason: String| ProbeOutcome {
+        name: probe.name.clone(),
+        matched: false,
+        value: None,
+        version: None,
+        reason: Some(reason),
+        duration_ms: 0,
+    };
+
+    match &probe.kind {
+        CapabilityProbeKind::Which { bin } => {
+            if let Some(found) = find_bin_in_dirs(bin, dirs) {
+                ProbeOutcome {
+                    name: probe.name.clone(),
+                    matched: true,
+                    value: Some(found.display().to_string()),
+                    version: None,
+                    reason: None,
+                    duration_ms: 0,
+                }
+            } else {
+                fail(format!("binary {bin:?} not found on PATH"))
+            }
+        }
+        CapabilityProbeKind::File { path } => {
+            if Path::new(path).exists() {
+                ProbeOutcome {
+                    name: probe.name.clone(),
+                    matched: true,
+                    value: Some(path.clone()),
+                    version: None,
+                    reason: None,
+                    duration_ms: 0,
+                }
+            } else {
+                fail(format!("path {path:?} not found"))
+            }
+        }
+        CapabilityProbeKind::Command { bin, args } => {
+            let Some(resolved) = find_bin_in_dirs(bin, dirs) else {
+                return fail(format!("binary {bin:?} not found on PATH"));
+            };
+            run_probe_process(&probe.name, &resolved, args, path_env, timeout_ms).await
+        }
+        CapabilityProbeKind::Shell { shell, script } => {
+            let shell_norm = shell.trim().to_ascii_lowercase();
+            let req_tag = format!("shell:{shell_norm}");
+            let has_shell_tag = node_tags.iter().any(|t| t.as_str() == req_tag);
+            let Some(resolved) = find_bin_in_dirs(&shell_norm, dirs) else {
+                return fail(format!("missing prerequisite {req_tag}"));
+            };
+            if !has_shell_tag
+                && !matches!(
+                    shell_norm.as_str(),
+                    "sh" | "bash" | "zsh" | "pwsh" | "powershell" | "cmd"
+                )
+            {
+                return fail(format!("unsupported probe shell {shell_norm:?}"));
+            }
+            let args: Vec<String> = match shell_norm.as_str() {
+                "sh" | "bash" | "zsh" => vec!["-c".to_owned(), script.clone()],
+                "pwsh" | "powershell" => vec![
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    script.clone(),
+                ],
+                "cmd" => vec!["/C".to_owned(), script.clone()],
+                _ => return fail(format!("unsupported probe shell {shell_norm:?}")),
+            };
+            run_probe_process(&probe.name, &resolved, &args, path_env, timeout_ms).await
+        }
+    }
+}
+
+async fn run_probe_process(
+    name: &CapabilityTag,
+    program: &Path,
+    args: &[String],
+    path_env: &std::ffi::OsStr,
+    timeout_ms: u64,
+) -> ProbeOutcome {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .env("PATH", path_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let fut = cmd.output();
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+        Ok(Ok(output)) => {
+            if !output.status.success() {
+                let stderr_line = String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(|l| l.chars().take(120).collect::<String>());
+                let code = output.status.code().unwrap_or(1);
+                let reason = match stderr_line {
+                    Some(msg) => format!("exit {code}: {msg}"),
+                    None => format!("exit {code}"),
+                };
+                return ProbeOutcome {
+                    name: name.clone(),
+                    matched: false,
+                    value: None,
+                    version: None,
+                    reason: Some(reason),
+                    duration_ms: 0,
+                };
+            }
+            let combined = {
+                let s = String::from_utf8_lossy(&output.stdout);
+                if s.trim().is_empty() {
+                    String::from_utf8_lossy(&output.stderr).into_owned()
+                } else {
+                    s.into_owned()
+                }
+            };
+            let first_line = combined
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| l.chars().take(128).collect::<String>());
+            let version = extract_semver(&combined);
+            ProbeOutcome {
+                name: name.clone(),
+                matched: true,
+                value: version.clone().or(first_line),
+                version,
+                reason: None,
+                duration_ms: 0,
+            }
+        }
+        Ok(Err(e)) => ProbeOutcome {
+            name: name.clone(),
+            matched: false,
+            value: None,
+            version: None,
+            reason: Some(format!("spawn failed: {e}")),
+            duration_ms: 0,
+        },
+        Err(_) => ProbeOutcome {
+            name: name.clone(),
+            matched: false,
+            value: None,
+            version: None,
+            reason: Some(format!("timed out after {timeout_ms}ms")),
+            duration_ms: 0,
+        },
+    }
+}
+
 fn detect_toolchains() -> Vec<String> {
     const CANDIDATES: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "pwsh",
+        "powershell",
+        "cmd",
         "cargo",
         "rustc",
         "bun",
@@ -1178,19 +1444,11 @@ fn detect_toolchains() -> Vec<String> {
         "cmake",
         "cl",
     ];
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let dirs = augmented_probe_path_dirs();
 
     let mut found = Vec::new();
     for &bin in CANDIDATES {
-        let matched = if cfg!(windows) {
-            let exe = format!("{bin}.exe");
-            dirs.iter()
-                .any(|d| d.join(bin).is_file() || d.join(&exe).is_file())
-        } else {
-            dirs.iter().any(|d| d.join(bin).is_file())
-        };
-        if matched {
+        if find_bin_in_dirs(bin, &dirs).is_some() {
             found.push(bin.to_string());
         }
     }
@@ -1240,5 +1498,51 @@ Pages purgeable:                           40000.
             build_mesh_ws_url(&host, "/mesh/session/abc").unwrap(),
             "wss://cloudbuild.example.com/mesh/session/abc"
         );
+    }
+
+    #[tokio::test]
+    async fn runs_dynamic_capability_probes_and_enforces_shell_prereqs() {
+        let mut tags = BTreeSet::new();
+        tags.insert(CapabilityTag::parse("shell:sh").unwrap());
+
+        let probes = vec![
+            CapabilityProbe::parse_cli_spec("nonexistent_tool_xyz_999").unwrap(),
+            CapabilityProbe {
+                name: CapabilityTag::parse("missing_shell_probe").unwrap(),
+                kind: CapabilityProbeKind::Shell {
+                    shell: "nosuchshell999".to_owned(),
+                    script: "echo hi".to_owned(),
+                },
+                min_version: None,
+                timeout_ms: Some(1000),
+                ttl_secs: None,
+            },
+            CapabilityProbe {
+                name: CapabilityTag::parse("root_exists").unwrap(),
+                kind: CapabilityProbeKind::File {
+                    path: if cfg!(windows) {
+                        "C:\\".to_owned()
+                    } else {
+                        "/".to_owned()
+                    },
+                },
+                min_version: None,
+                timeout_ms: Some(1000),
+                ttl_secs: None,
+            },
+        ];
+
+        let results = run_capability_probes(&probes, &tags).await;
+        assert_eq!(results.len(), 3);
+        assert!(!results[0].matched);
+        assert!(!results[1].matched);
+        assert!(
+            results[1]
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("missing prerequisite")
+        );
+        assert!(results[2].matched);
     }
 }

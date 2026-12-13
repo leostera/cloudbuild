@@ -1,4 +1,5 @@
 import type { WorkerEnv } from "./build-box.ts";
+import type { CapabilityProbe } from "./mesh-router.ts";
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const encoder = new TextEncoder();
@@ -40,6 +41,12 @@ export interface JobRecord {
   poll_interval_ms: number;
 }
 
+export interface CasInputRef {
+  path: string;
+  sha256: string;
+  executable?: boolean;
+}
+
 export interface SubmitJobInput {
   command: string[];
   workspace_id?: string;
@@ -47,6 +54,8 @@ export interface SubmitJobInput {
   arch?: "x86_64" | "aarch64";
   gpu?: boolean;
   require_tags?: string[];
+  min_versions?: Record<string, string>;
+  probes?: CapabilityProbe[];
   node?: string;
   min_memory_mb?: number;
   fallback?: "container" | "none";
@@ -54,11 +63,14 @@ export interface SubmitJobInput {
   env?: Record<string, string>;
   cwd?: string;
   files?: Record<string, string>;
+  cas_inputs?: CasInputRef[];
   git?: { url: string; ref?: string };
   input_upload_id?: string;
   artifact_dirs?: string[];
   delete_after_job?: boolean;
   wait_ms?: number;
+  callback_url?: string;
+  callback_headers?: Record<string, string>;
 }
 
 /** Attach signed download targets to a job's artifacts for MCP/REST responses. */

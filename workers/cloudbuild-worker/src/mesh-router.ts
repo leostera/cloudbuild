@@ -30,10 +30,56 @@ export interface NodeCapabilities {
   readonly gpus: readonly GpuInfo[];
   readonly toolchains: readonly string[];
   readonly tags: readonly string[];
+  readonly properties?: Record<string, string> | undefined;
   readonly max_concurrency: number;
   readonly protocol_version: number;
   readonly storage?: StorageCapability | undefined;
   readonly relay?: RelayCapability | undefined;
+}
+
+export type CapabilityProbe =
+  | {
+      readonly name: string;
+      readonly kind: "which";
+      readonly bin: string;
+      readonly min_version?: string | undefined;
+      readonly timeout_ms?: number | undefined;
+      readonly ttl_secs?: number | undefined;
+    }
+  | {
+      readonly name: string;
+      readonly kind: "command";
+      readonly bin: string;
+      readonly args: readonly string[];
+      readonly min_version?: string | undefined;
+      readonly timeout_ms?: number | undefined;
+      readonly ttl_secs?: number | undefined;
+    }
+  | {
+      readonly name: string;
+      readonly kind: "shell";
+      readonly shell: string;
+      readonly script: string;
+      readonly min_version?: string | undefined;
+      readonly timeout_ms?: number | undefined;
+      readonly ttl_secs?: number | undefined;
+    }
+  | {
+      readonly name: string;
+      readonly kind: "file";
+      readonly path: string;
+      readonly min_version?: string | undefined;
+      readonly timeout_ms?: number | undefined;
+      readonly ttl_secs?: number | undefined;
+    };
+
+export interface ProbeOutcome {
+  readonly name: string;
+  readonly matched: boolean;
+  readonly value?: string | undefined;
+  readonly version?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly duration_ms: number;
 }
 
 export interface NodeTelemetry {
@@ -59,6 +105,8 @@ export interface LiveNodeView {
 export interface RouteConstraints {
   readonly node?: string | undefined;
   readonly require_tags: readonly string[];
+  readonly min_versions?: Record<string, string> | undefined;
+  readonly probes?: readonly CapabilityProbe[] | undefined;
   readonly os?: OsKind | undefined;
   readonly arch?: ArchKind | undefined;
   readonly gpu: boolean;
@@ -117,6 +165,153 @@ export function parseArchKind(raw: string | null | undefined): ArchKind | undefi
   return undefined;
 }
 
+const ALLOWED_PROBE_SHELLS = new Set(["sh", "bash", "zsh", "pwsh", "powershell", "cmd"]);
+export const DEFAULT_PROBE_TTL_SECS = 600;
+export const NEGATIVE_PROBE_TTL_SECS = 120;
+
+export function probeRequiredShellTag(probe: CapabilityProbe): string | null {
+  if (probe.kind !== "shell") return null;
+  return `shell:${probe.shell.trim().toLowerCase()}`;
+}
+
+export function probeCacheKey(probe: CapabilityProbe): string {
+  switch (probe.kind) {
+    case "which":
+      return `which:${probe.name}:${probe.bin}`;
+    case "command":
+      return `cmd:${probe.name}:${probe.bin}:${JSON.stringify(probe.args)}`;
+    case "shell":
+      return `shell:${probe.name}:${probe.shell}:${probe.script}`;
+    case "file":
+      return `file:${probe.name}:${probe.path}`;
+  }
+}
+
+export function nodeHasShellPrereq(cap: NodeCapabilities, probe: CapabilityProbe): boolean {
+  const req = probeRequiredShellTag(probe);
+  if (!req) return true;
+  const shellName = req.slice("shell:".length);
+  const tagSet = new Set([
+    ...cap.tags.map((t) => t.toLowerCase()),
+    ...cap.toolchains.map((t) => t.toLowerCase()),
+  ]);
+  if (tagSet.has(req) || tagSet.has(shellName)) return true;
+  // Backward-compatibility with older daemons before `shell:*` tags were emitted:
+  if (cap.os !== "windows" && (shellName === "sh" || shellName === "bash")) {
+    return true;
+  }
+  if (cap.os === "windows" && (shellName === "cmd" || shellName === "powershell")) {
+    return true;
+  }
+  return false;
+}
+
+export function versionSatisfiesMin(actual: string | undefined, min: string): boolean {
+  if (!actual) return false;
+  const parseTuple = (s: string): [number, number, number] | null => {
+    const core = s.trim().replace(/^[vV]/, "").split(/[-+]/)[0] ?? "";
+    const parts = core.split(".");
+    if (parts.length === 0 || parts.length > 3) return null;
+    const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : Number.NaN));
+    if (nums.some((n) => !Number.isFinite(n))) return null;
+    return [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0];
+  };
+  const a = parseTuple(actual);
+  const b = parseTuple(min);
+  if (!a || !b) return false;
+  if (a[0] !== b[0]) return a[0] > b[0];
+  if (a[1] !== b[1]) return a[1] > b[1];
+  return a[2] >= b[2];
+}
+
+export function parseProbesList(
+  raw: unknown,
+): { ok: true; probes: CapabilityProbe[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: "probes must be an array" };
+  }
+  if (raw.length > 16) {
+    return { ok: false, error: "at most 16 probes per request" };
+  }
+  const out: CapabilityProbe[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      return { ok: false, error: "each probe must be an object" };
+    }
+    const obj = item as Record<string, unknown>;
+    const rawName = typeof obj.name === "string" ? obj.name.trim().toLowerCase() : "";
+    if (!rawName || !CAPABILITY_TAG_RE.test(rawName)) {
+      return { ok: false, error: `invalid probe capability name "${rawName}"` };
+    }
+    const kind = typeof obj.kind === "string" ? obj.kind.trim().toLowerCase() : "";
+    const minVersion =
+      typeof obj.min_version === "string" && obj.min_version.trim()
+        ? obj.min_version.trim()
+        : undefined;
+    const timeoutMs =
+      typeof obj.timeout_ms === "number" && Number.isFinite(obj.timeout_ms)
+        ? Math.max(250, Math.min(Math.floor(obj.timeout_ms), 10_000))
+        : undefined;
+    const ttlSecs =
+      typeof obj.ttl_secs === "number" && Number.isFinite(obj.ttl_secs)
+        ? Math.max(10, Math.min(Math.floor(obj.ttl_secs), 86_400))
+        : undefined;
+
+    if (kind === "which") {
+      const bin = typeof obj.bin === "string" ? obj.bin.trim() : "";
+      if (!bin) return { ok: false, error: `probe "${rawName}" missing bin` };
+      out.push({ name: rawName, kind: "which", bin, min_version: minVersion, timeout_ms: timeoutMs, ttl_secs: ttlSecs });
+    } else if (kind === "command") {
+      const bin = typeof obj.bin === "string" ? obj.bin.trim() : "";
+      if (!bin) return { ok: false, error: `probe "${rawName}" missing bin` };
+      const args = Array.isArray(obj.args)
+        ? obj.args.filter((a): a is string => typeof a === "string")
+        : [];
+      out.push({ name: rawName, kind: "command", bin, args, min_version: minVersion, timeout_ms: timeoutMs, ttl_secs: ttlSecs });
+    } else if (kind === "shell") {
+      const shell = (typeof obj.shell === "string" && obj.shell.trim() ? obj.shell : "sh")
+        .trim()
+        .toLowerCase();
+      if (!ALLOWED_PROBE_SHELLS.has(shell)) {
+        return { ok: false, error: `probe "${rawName}" uses unsupported shell "${shell}"` };
+      }
+      const script = typeof obj.script === "string" ? obj.script.trim() : "";
+      if (!script) return { ok: false, error: `probe "${rawName}" missing script` };
+      out.push({ name: rawName, kind: "shell", shell, script, min_version: minVersion, timeout_ms: timeoutMs, ttl_secs: ttlSecs });
+    } else if (kind === "file") {
+      const path = typeof obj.path === "string" ? obj.path.trim() : "";
+      if (!path) return { ok: false, error: `probe "${rawName}" missing path` };
+      out.push({ name: rawName, kind: "file", path, min_version: minVersion, timeout_ms: timeoutMs, ttl_secs: ttlSecs });
+    } else {
+      return { ok: false, error: `probe "${rawName}" has unsupported kind "${kind}"` };
+    }
+  }
+  return { ok: true, probes: out };
+}
+
+function decodeBase64UrlToUtf8(b64u: string): string | null {
+  try {
+    const padded = b64u.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64u.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function encodeProbesHeader(probes: readonly CapabilityProbe[]): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(probes));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 export function parseFallbackPolicy(raw: string | null | undefined): FallbackPolicy {
   if (!raw) return "container";
   return raw.trim().toLowerCase() === "none" ? "none" : "container";
@@ -173,11 +368,59 @@ export function parseConstraintsFromHeaders(
   const fallback = parseFallbackPolicy(headers.get("X-Cloudbuild-Fallback"));
   const rawAvoid = headers.get("X-Cloudbuild-Avoid-Node")?.trim();
 
+  const minVersions: Record<string, string> = {};
+  const rawMinVersions = headers.get("X-Cloudbuild-Min-Versions");
+  if (rawMinVersions) {
+    for (const part of rawMinVersions.split(",")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const cap = part.slice(0, idx).trim().toLowerCase();
+      const ver = part.slice(idx + 1).trim();
+      if (!CAPABILITY_TAG_RE.test(cap) || !ver) {
+        return { ok: false, error: `invalid entry "${part}" in X-Cloudbuild-Min-Versions` };
+      }
+      minVersions[cap] = ver;
+      if (!requireTags.includes(cap)) {
+        requireTags.push(cap);
+      }
+    }
+  }
+
+  let probes: CapabilityProbe[] | undefined;
+  const rawProbes = headers.get("X-Cloudbuild-Probes")?.trim();
+  if (rawProbes) {
+    const decoded = rawProbes.startsWith("[") ? rawProbes : decodeBase64UrlToUtf8(rawProbes);
+    if (!decoded) {
+      return { ok: false, error: "invalid base64url in X-Cloudbuild-Probes" };
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(decoded);
+    } catch {
+      return { ok: false, error: "invalid JSON in X-Cloudbuild-Probes" };
+    }
+    const parsedProbes = parseProbesList(parsedJson);
+    if (!parsedProbes.ok) {
+      return { ok: false, error: `X-Cloudbuild-Probes: ${parsedProbes.error}` };
+    }
+    probes = parsedProbes.probes;
+    for (const p of probes) {
+      if (!requireTags.includes(p.name)) {
+        requireTags.push(p.name);
+      }
+      if (p.min_version && !minVersions[p.name]) {
+        minVersions[p.name] = p.min_version;
+      }
+    }
+  }
+
   return {
     ok: true,
     constraints: {
       node: rawNode || undefined,
       require_tags: requireTags,
+      min_versions: Object.keys(minVersions).length > 0 ? minVersions : undefined,
+      probes: probes && probes.length > 0 ? probes : undefined,
       os,
       arch,
       gpu,
@@ -217,6 +460,21 @@ export function parseConstraintsFromObject(
   }
   if (typeof input.fallback === "string" && input.fallback) {
     headers.set("X-Cloudbuild-Fallback", input.fallback);
+  }
+  if (input.min_versions && typeof input.min_versions === "object") {
+    const entries = Object.entries(input.min_versions as Record<string, unknown>)
+      .filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+      .map(([k, v]) => `${k}=${(v as string).trim()}`);
+    if (entries.length > 0) {
+      headers.set("X-Cloudbuild-Min-Versions", entries.join(","));
+    }
+  }
+  if (Array.isArray(input.probes) && input.probes.length > 0) {
+    const parsedProbes = parseProbesList(input.probes);
+    if (!parsedProbes.ok) {
+      return { ok: false, error: parsedProbes.error };
+    }
+    headers.set("X-Cloudbuild-Probes", encodeProbesHeader(parsedProbes.probes));
   }
   return parseConstraintsFromHeaders(headers);
 }
@@ -263,6 +521,21 @@ export function nodeSatisfiesConstraints(
   for (const reqTag of constraints.require_tags) {
     if (!normalizedTags.has(reqTag.toLowerCase())) {
       return { ok: false, reason: `missing capability "${reqTag}"` };
+    }
+  }
+
+  if (constraints.min_versions) {
+    const props = cap.properties ?? {};
+    for (const [capName, minVer] of Object.entries(constraints.min_versions)) {
+      const actual = props[capName] ?? props[capName.toLowerCase()];
+      if (!versionSatisfiesMin(actual, minVer)) {
+        return {
+          ok: false,
+          reason: actual
+            ? `${capName} version ${actual} < ${minVer}`
+            : `${capName} version unknown (need >= ${minVer})`,
+        };
+      }
     }
   }
 
@@ -336,6 +609,16 @@ export function canUseContainerFallback(constraints: RouteConstraints): {
         allowed: false,
         reason: `required capability "${tag}" is not provided by Cloudflare Containers`,
       };
+    }
+  }
+  if (constraints.min_versions && Object.keys(constraints.min_versions).length > 0) {
+    for (const capName of Object.keys(constraints.min_versions)) {
+      if (!CONTAINER_BUILTIN_TAGS.has(capName.toLowerCase())) {
+        return {
+          allowed: false,
+          reason: `required versioned capability "${capName}" is not provided by Cloudflare Containers`,
+        };
+      }
     }
   }
   return { allowed: true };

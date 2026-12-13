@@ -921,6 +921,16 @@ pub fn select_direct_peer(
         if !tags_ok {
             continue;
         }
+        // Check minimum version constraints against cached node properties.
+        let versions_ok = constraints.min_versions.iter().all(|(cap, min_ver)| {
+            node.capabilities
+                .properties
+                .get(cap)
+                .is_some_and(|actual| cloudbuild_protocol::version_satisfies_min(actual, min_ver))
+        });
+        if !versions_ok {
+            continue;
+        }
         let active_jobs = node.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
         let max_c = node.capabilities.max_concurrency.max(1);
         if active_jobs >= max_c {
@@ -1176,6 +1186,7 @@ mod tests {
                     .iter()
                     .map(|t| CapabilityTag::parse(*t).unwrap())
                     .collect::<BTreeSet<_>>(),
+                properties: Default::default(),
                 max_concurrency: 4,
                 protocol_version: PROTOCOL_VERSION,
                 storage: None,
