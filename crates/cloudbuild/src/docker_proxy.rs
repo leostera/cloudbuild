@@ -51,12 +51,14 @@ pub fn local_docker_socket_path() -> Option<PathBuf> {
 #[cfg(unix)]
 mod imp {
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use anyhow::{Context, Result, bail};
     use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::RwLock;
     use tokio_tungstenite::tungstenite::Message as ClientWsMessage;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tracing::{debug, info, warn};
@@ -146,9 +148,20 @@ mod imp {
             if pinned_node.is_none() && self_node_id.is_some_and(|me| me == node.node_id.as_str()) {
                 continue;
             }
-            let Some(probe) = snap.direct_peers.get(node.node_id.as_str()) else {
-                continue;
-            };
+            let (base_url, latency_ms) =
+                if let Some(probe) = snap.direct_peers.get(node.node_id.as_str()) {
+                    (probe.base_url.clone(), probe.latency_ms)
+                } else if let Some(url) = node
+                    .capabilities
+                    .relay
+                    .as_ref()
+                    .map(|r| &r.url)
+                    .or_else(|| node.capabilities.storage.as_ref().map(|s| &s.url))
+                {
+                    (url.clone(), 500)
+                } else {
+                    continue;
+                };
             let has_docker_tag = node
                 .capabilities
                 .tags
@@ -168,12 +181,7 @@ mod imp {
                 ("linux", _) => 1,
                 _ => 2,
             };
-            candidates.push((
-                tier,
-                probe.latency_ms,
-                node.node_id.as_str().to_owned(),
-                probe.base_url.clone(),
-            ));
+            candidates.push((tier, latency_ms, node.node_id.as_str().to_owned(), base_url));
         }
         candidates.sort_by_key(|(tier, rtt, _, _)| (*tier, *rtt));
         candidates
@@ -198,15 +206,31 @@ mod imp {
         mut client: UnixStream,
         host: HostConfig,
         self_node_id: Option<String>,
+        cached_target: Arc<RwLock<Option<(String, String)>>>,
     ) {
         let pinned = std::env::var("CLOUDBUILD_DOCKER_NODE")
             .ok()
             .filter(|s| !s.trim().is_empty());
 
-        let target = if let Some(snap) = try_local_nodes().await {
-            pick_docker_peer_url(&snap, self_node_id.as_deref(), pinned.as_deref())
+        let target = if pinned.is_some() {
+            if let Some(snap) = try_local_nodes().await {
+                pick_docker_peer_url(&snap, self_node_id.as_deref(), pinned.as_deref())
+            } else {
+                None
+            }
         } else {
-            None
+            let cached = cached_target.read().await.clone();
+            if cached.is_some() {
+                cached
+            } else if let Some(snap) = try_local_nodes().await {
+                let picked = pick_docker_peer_url(&snap, self_node_id.as_deref(), None);
+                if picked.is_some() {
+                    *cached_target.write().await = picked.clone();
+                }
+                picked
+            } else {
+                None
+            }
         };
 
         let Some((peer_id, base_url)) = target else {
@@ -316,13 +340,32 @@ mod imp {
             .with_context(|| format!("bind mesh docker proxy socket {}", sock.display()))?;
         info!(socket = %sock.display(), "mesh Docker proxy listening");
 
+        // Keep the best LAN Docker peer warm in memory so bursty BuildKit h2c dials
+        // never contend on or time out against the loopback control server.
+        let cached_target: Arc<RwLock<Option<(String, String)>>> = Arc::new(RwLock::new(None));
+        {
+            let cache_bg = Arc::clone(&cached_target);
+            let me_bg = self_node_id.clone();
+            tokio::spawn(async move {
+                loop {
+                    if let Some(snap) = try_local_nodes().await
+                        && let Some(picked) = pick_docker_peer_url(&snap, me_bg.as_deref(), None)
+                    {
+                        *cache_bg.write().await = Some(picked);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            });
+        }
+
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let h = host.clone();
                     let me = self_node_id.clone();
+                    let ct = Arc::clone(&cached_target);
                     tokio::spawn(async move {
-                        handle_local_docker_client(stream, h, me).await;
+                        handle_local_docker_client(stream, h, me, ct).await;
                     });
                 }
                 Err(err) => {

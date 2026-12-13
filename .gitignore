@@ -7,6 +7,7 @@
 /workers/*/.wrangler
 /workers/*/.cloudflare
 /workers/*/wrangler.local.jsonc
+/workers/*/cloudflare.local.json
 /workers/*/.dev.vars
 /sites/*/node_modules
 /sites/*/dist
