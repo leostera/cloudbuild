@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 import type { AuthEnv } from "./auth.ts";
+import type { CacheLedger } from "./cache-ledger.ts";
 import type { JobHub } from "./job-hub.ts";
 import type { MeshHub } from "./mesh-hub.ts";
 import {
@@ -65,6 +66,7 @@ export interface WorkerEnv extends AuthEnv {
   BUILD_BOX: DurableObjectNamespace<BuildBox>;
   MESH_HUB?: DurableObjectNamespace<MeshHub>;
   JOB_HUB?: DurableObjectNamespace<JobHub>;
+  CACHE_LEDGER?: DurableObjectNamespace<CacheLedger>;
   ARTIFACTS?: R2Bucket;
   KEYSTONE?: KeystoneServiceRpc;
   DEFAULT_INSTANCE_TYPE?: string;

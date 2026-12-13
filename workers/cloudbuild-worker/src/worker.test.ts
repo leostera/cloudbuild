@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { blake3 } from "@noble/hashes/blake3.js";
 
 import { authorizeRequest, constantTimeEqual } from "./auth.ts";
 import { blake3Hex } from "./blake3.ts";
 import type { WorkerEnv } from "./build-box.ts";
+import { renderDashboardResponse } from "./dashboard.ts";
 import { EXT_FILES, EXT_TASKS, handleMcpRequest } from "./mcp.ts";
+import { handleVfsApiRequest } from "./vfs-api.ts";
+import { ManifestDecodeError, manifestBlobRefs, toHex } from "./vfs-manifest.ts";
 import {
   parseConstraintsFromHeaders,
   routeBuild,
@@ -746,5 +750,237 @@ describe("MCP io.modelcontextprotocol/files + io.modelcontextprotocol/tasks", ()
       ).json()
     ) as { result: { resultType: string } };
     expect(cancelled.result.resultType).toBe("complete");
+  });
+});
+
+function buildCcfs0003Manifest(fileHashHex: string, fileSize: bigint): Uint8Array {
+  const hashBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    hashBytes[i] = parseInt(fileHashHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  const name = new TextEncoder().encode("index.js");
+  const buf = new Uint8Array(16 + 28 + 4 + name.length + 1 + 32 + 1 + 8 + 8);
+  const view = new DataView(buf.buffer);
+  buf.set(new TextEncoder().encode("CCFS0003"), 0);
+  view.setBigUint64(8, 1n, true);
+  let at = 16;
+  view.setBigUint64(at, 2n, true); at += 8;
+  view.setBigUint64(at, 1n, true); at += 8;
+  view.setUint32(at, 0o644, true); at += 4;
+  view.setUint32(at, 1700000000, true); at += 4;
+  view.setUint32(at, 0, true); at += 4;
+  view.setUint32(at, name.length, true); at += 4;
+  buf.set(name, at); at += name.length;
+  buf[at++] = 1; // TAG_FILE
+  buf.set(hashBytes, at); at += 32;
+  buf[at++] = 0; // encoding raw
+  view.setBigUint64(at, 0n, true); at += 8;
+  view.setBigUint64(at, fileSize, true);
+  return buf;
+}
+
+describe("VFS CacheLedger API & unified dashboard", () => {
+  test("manifestBlobRefs decodes CCFS0003 refs and rejects invalid magic", () => {
+    const h = toHex(blake3(new TextEncoder().encode("console.log(1)")));
+    const manifest = buildCcfs0003Manifest(h, 14n);
+    expect(manifestBlobRefs(manifest)).toEqual([h]);
+    expect(manifestBlobRefs(buildCcfs0003Manifest(h, 0n))).toEqual([]);
+    expect(() => manifestBlobRefs(new TextEncoder().encode("NOPE0000"))).toThrow(
+      ManifestDecodeError,
+    );
+  });
+
+  test("enforces BLAKE3 integrity on /api/b, publish-before-manifest on /api/m, CSRF on /api/admin, and renders dashboard", async () => {
+    const r2Store = new Map<string, { data: Uint8Array; etag: string }>();
+    const liveBlobs = new Set<string>();
+    const liveRoots = new Map<string, { etag: string | null; bytes: number; blobs: number }>();
+
+    const mockR2 = {
+      async put(key: string, value: Uint8Array | ArrayBuffer | ReadableStream) {
+        const data =
+          value instanceof Uint8Array
+            ? value
+            : value instanceof ArrayBuffer
+              ? new Uint8Array(value)
+              : new Uint8Array(await new Response(value).arrayBuffer());
+        const etag = `etag-${r2Store.size + 1}`;
+        r2Store.set(key, { data, etag });
+        return { key, size: data.byteLength, etag };
+      },
+      async get(key: string) {
+        const entry = r2Store.get(key);
+        if (!entry) return null;
+        return {
+          key,
+          size: entry.data.byteLength,
+          etag: entry.etag,
+          body: new Response(entry.data.slice()).body!,
+          async arrayBuffer() {
+            return entry.data.buffer.slice(
+              entry.data.byteOffset,
+              entry.data.byteOffset + entry.data.byteLength,
+            );
+          },
+        };
+      },
+      async head(key: string) {
+        const entry = r2Store.get(key);
+        return entry ? { key, size: entry.data.byteLength, etag: entry.etag } : null;
+      },
+      async delete(key: string) {
+        r2Store.delete(key);
+      },
+    } as unknown as R2Bucket;
+
+    const mockLedgerStub = {
+      async has(_ns: string, hashes: string[]) {
+        return hashes.filter((h) => !liveBlobs.has(h));
+      },
+      async beginUpload() {},
+      async finishUpload(_ns: string, hash: string) {
+        liveBlobs.add(hash);
+      },
+      async publish(
+        _kind: string,
+        name: string,
+        bytes: number,
+        refs: Array<{ hash: string }>,
+        etag: string | null,
+      ) {
+        const missing = refs.map((r) => r.hash).filter((h) => !liveBlobs.has(h));
+        if (missing.length > 0) return { ok: false as const, missing };
+        liveRoots.set(name, { etag, bytes, blobs: refs.length });
+        return { ok: true as const };
+      },
+      async use(_kind: string, name: string) {
+        const row = liveRoots.get(name);
+        return row ? { live: true as const, etag: row.etag } : { live: false as const };
+      },
+      async ensureIndexed() {},
+      async collect() {
+        return { startedAt: 1, finishedAt: 2, rootsExpired: 0, blobsDeleted: 0, bytesFreed: 0 };
+      },
+      async stats() {
+        return {
+          now: Date.now(),
+          complete: true,
+          policy: { retentionMs: 30 * 86400_000, maxStorageBytes: null, graceMs: 86400_000 },
+          nextCollectionAt: null,
+          blobs: [{ ns: "b" as const, count: liveBlobs.size, bytes: 14 }],
+          unreferenced: { count: 0, bytes: 0 },
+          roots: [{ kind: "tree" as const, count: liveRoots.size, bytes: 100, hits: 1 }],
+          tools: [
+            {
+              tool: "pnpm",
+              roots: liveRoots.size,
+              bytes: 14,
+              hits7d: 3,
+              misses7d: 1,
+              lastUsedAt: Date.now(),
+            },
+          ],
+          trees: [...liveRoots.entries()].map(([name, r]) => ({
+            name,
+            tool: "pnpm",
+            manifestBytes: r.bytes,
+            bytes: 14,
+            exclusiveBytes: 14,
+            blobs: r.blobs,
+            hits: 1,
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+            expiresAt: Date.now() + 30 * 86400_000,
+          })),
+          runs: [],
+        };
+      },
+    };
+
+    const env = {
+      ARTIFACTS: mockR2,
+      CACHE_LEDGER: { getByName: () => mockLedgerStub } as unknown as WorkerEnv["CACHE_LEDGER"],
+      MESH_HUB: {
+        getByName: () => ({
+          fetch: async () =>
+            Response.json({
+              nodes: [
+                {
+                  id: "mac-01",
+                  os: "macos",
+                  arch: "aarch64",
+                  status: "online",
+                  cpu_cores: 20,
+                  memory_mb: 131072,
+                  active_jobs: 1,
+                  max_concurrency: 4,
+                  roles: ["compute", "storage", "relay"],
+                },
+              ],
+            }),
+        }),
+      } as unknown as WorkerEnv["MESH_HUB"],
+    } as unknown as WorkerEnv;
+
+    const payload = new TextEncoder().encode("console.log(1)");
+    const hash = toHex(blake3(payload));
+    const manifest = buildCcfs0003Manifest(hash, BigInt(payload.byteLength));
+
+    const badPut = await handleVfsApiRequest(
+      new Request(`https://cb.test/api/b/${hash}`, { method: "PUT", body: "corrupted" }),
+      env,
+      `/api/b/${hash}`,
+    );
+    expect(badPut.status).toBe(400);
+
+    const earlyManifest = await handleVfsApiRequest(
+      new Request("https://cb.test/api/m/pnpm-macos-abc", { method: "PUT", body: manifest.slice() }),
+      env,
+      "/api/m/pnpm-macos-abc",
+    );
+    expect(earlyManifest.status).toBe(409);
+
+    const goodPut = await handleVfsApiRequest(
+      new Request(`https://cb.test/api/b/${hash}`, { method: "PUT", body: payload.slice() }),
+      env,
+      `/api/b/${hash}`,
+    );
+    expect(goodPut.status).toBe(200);
+
+    const goodManifest = await handleVfsApiRequest(
+      new Request("https://cb.test/api/m/pnpm-macos-abc", { method: "PUT", body: manifest.slice() }),
+      env,
+      "/api/m/pnpm-macos-abc",
+    );
+    expect(goodManifest.status).toBe(200);
+
+    const getManifest = await handleVfsApiRequest(
+      new Request("https://cb.test/api/m/pnpm-macos-abc", { method: "GET" }),
+      env,
+      "/api/m/pnpm-macos-abc",
+    );
+    expect(getManifest.status).toBe(200);
+
+    const noHdr = await handleVfsApiRequest(
+      new Request("https://cb.test/api/admin/collect", { method: "POST" }),
+      env,
+      "/api/admin/collect",
+    );
+    expect(noHdr.status).toBe(400);
+
+    const okCollect = await handleVfsApiRequest(
+      new Request("https://cb.test/api/admin/collect", {
+        method: "POST",
+        headers: { "x-cloudbuild-request": "1" },
+      }),
+      env,
+      "/api/admin/collect",
+    );
+    expect(okCollect.status).toBe(200);
+
+    const dash = await renderDashboardResponse(new Request("https://cb.test/"), env);
+    expect(dash.status).toBe(200);
+    const html = await dash.text();
+    expect(html).toContain("mac-01");
+    expect(html).toContain("pnpm-macos-abc");
   });
 });

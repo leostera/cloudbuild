@@ -1,5 +1,7 @@
 import { authorizeRequest } from "./auth.ts";
 import { BuildBox, type WorkerEnv } from "./build-box.ts";
+import { CacheLedger } from "./cache-ledger.ts";
+import { renderDashboardResponse } from "./dashboard.ts";
 import { JobHub } from "./job-hub.ts";
 import { EXT_FILES, EXT_TASKS, handleMcpRequest } from "./mcp.ts";
 import { MeshHub } from "./mesh-hub.ts";
@@ -11,8 +13,9 @@ import {
   hydrateJobArtifacts,
   type JobRecord,
 } from "./r2-storage.ts";
+import { handleVfsApiRequest } from "./vfs-api.ts";
 
-export { BuildBox, JobHub, MeshHub };
+export { BuildBox, CacheLedger, JobHub, MeshHub };
 
 const WORKSPACE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -37,8 +40,13 @@ export default {
         mesh: Boolean(env.MESH_HUB),
         jobs: Boolean(env.JOB_HUB),
         r2_cas: Boolean(env.ARTIFACTS),
+        vfs_ledger: Boolean(env.CACHE_LEDGER),
         keystone: Boolean(env.KEYSTONE),
       });
+    }
+
+    if (url.pathname === "/api/health" && request.method === "GET") {
+      return new Response("ok\n", { status: 200 });
     }
 
     // Self-authenticating presigned R2 pack transfer URLs (PUT/GET verified by HMAC token + expiry).
@@ -47,6 +55,8 @@ export default {
       return handleSyncPackTransfer(request, env, token);
     }
 
+    const isDashboard = url.pathname === "/" && request.method === "GET";
+    const isVfsApi = url.pathname.startsWith("/api/");
     const isWs = url.pathname === "/ws";
     const isSyncPresign = url.pathname === "/sync/presign";
     const isMcp = url.pathname === "/mcp";
@@ -62,6 +72,8 @@ export default {
       url.pathname.startsWith("/cas/") || url.pathname.startsWith("/ac/");
 
     if (
+      !isDashboard &&
+      !isVfsApi &&
       !isWs &&
       !isSyncPresign &&
       !isMcp &&
@@ -77,6 +89,14 @@ export default {
     const auth = await authorizeRequest(request, env);
     if (!auth.ok) {
       return new Response(auth.reason, { status: auth.status });
+    }
+
+    if (isDashboard) {
+      return renderDashboardResponse(request, env);
+    }
+
+    if (isVfsApi) {
+      return handleVfsApiRequest(request, env, url.pathname);
     }
 
     if (isSyncPresign) {

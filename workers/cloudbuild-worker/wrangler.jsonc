@@ -39,6 +39,10 @@
       {
         "name": "JOB_HUB",
         "class_name": "JobHub"
+      },
+      {
+        "name": "CACHE_LEDGER",
+        "class_name": "CacheLedger"
       }
     ]
   },
@@ -52,6 +56,10 @@
       "storage": "sqlite"
     },
     "JobHub": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "CacheLedger": {
       "type": "durable-object",
       "storage": "sqlite"
     }
