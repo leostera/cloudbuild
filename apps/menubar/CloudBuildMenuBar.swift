@@ -26,9 +26,9 @@ struct NodeCapabilities: Decodable {
 }
 
 struct NodeTelemetry: Decodable {
-    let active_jobs: UInt32
-    let free_memory_mb: UInt64
-    let load_avg_1m: Float
+    let active_jobs: UInt32?
+    let free_memory_mb: UInt64?
+    let load_avg_1m: Double?
 }
 
 struct CloudContainerSummary: Decodable {
@@ -51,6 +51,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
     private var latestSnapshot: LocalNodesSnapshot?
     private var loadHistory: [Double] = Array(repeating: 0.0, count: 8)
     private var lastLaunchAt: Date = .distantPast
+    private var consecutiveFailures: Int = 0
+    private var pollInFlight: Bool = false
     private let controlBase = ProcessInfo.processInfo.environment["CLOUDBUILD_LOCAL_CONTROL"]
         ?? "127.0.0.1:8981"
 
@@ -325,9 +327,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
     }
 
     private func pollOnce() {
+        if pollInFlight { return }
         guard let url = URL(string: "http://\(controlBase)/local/nodes") else { return }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 1.0
+        pollInFlight = true
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
+        req.httpShouldUsePipelining = false
 
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self else { return }
@@ -337,21 +341,30 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
                 : nil
 
             Task { @MainActor in
+                self.pollInFlight = false
                 self.updateUI(snapshot: decoded)
             }
         }.resume()
     }
 
     private func updateUI(snapshot: LocalNodesSnapshot?) {
-        latestSnapshot = snapshot
         guard let btn = statusItem.button else { return }
 
         guard let snap = snapshot else {
+            consecutiveFailures += 1
+            // Keep showing last known good load across transient blips (require 3 consecutive misses = 6s).
+            if consecutiveFailures < 3, latestSnapshot != nil {
+                return
+            }
+            latestSnapshot = nil
             btn.image = renderSparkIcon(values: Array(repeating: 0, count: 8), active: false, online: false)
             btn.title = " off"
             btn.toolTip = "cloudbuild daemon offline — click to open cloudbuild dash (right-click for menu)"
             return
         }
+
+        consecutiveFailures = 0
+        latestSnapshot = snap
 
         let onlineNodes = snap.nodes.filter { $0.online }
         let activeJobs = onlineNodes.reduce(UInt32(0)) { $0 + ($1.telemetry?.active_jobs ?? 0) }
