@@ -1,6 +1,7 @@
-//! `cloudbuild dash` — Real-time Build Mesh TUI app (`ratatui` + `crossterm`)
-//! with multi-tab views, mouse support, live throughput sparklines, data transfer
-//! visualizer (`from ──▶ to`), tiered cache gauges, cloud containers, and live SSE stream.
+//! `cloudbuild dash` — Real-time Build Mesh Grafana-grade TUI (`ratatui` + `crossterm`)
+//! with multi-series Braille time-series charts (Load, RAM %, Throughput Up/Down, LAN/Hub RTT),
+//! compute gauges, tiered cache bar charts, live data transfers (`from ──▶ to`), cloud containers,
+//! mouse navigation, and live SSE event streaming.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IsTerminal};
@@ -26,8 +27,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Sparkline, Table, TableState,
-    Tabs, Wrap,
+    Axis, Bar, BarChart, BarGroup, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, Gauge,
+    GraphType, LegendPosition, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 use serde::Serialize;
 use tokio::net::TcpStream;
@@ -44,17 +45,19 @@ use crate::relay::{ResolvedCacheTierInfo, build_tiered_cas, probe_http_health};
 
 const MAX_DISPLAY_EVENTS: usize = 400;
 const MAX_DISPLAY_TRANSFERS: usize = 160;
-const SPARKLINE_BUCKETS: usize = 60;
+const SERIES_WINDOW: usize = 60; // 60 seconds rolling high-res window
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const EVENT_FILTERS: &[&str] = &["all", "cache", "route", "job", "node", "system"];
 
-// Cohesive warm-slate + Cloudflare-orange + crisp-cyan palette
+// Grafana-inspired dark telemetry palette
 const ACCENT: Color = Color::Rgb(249, 115, 22);
 const CYAN: Color = Color::Rgb(56, 189, 248);
 const GREEN: Color = Color::Rgb(74, 222, 128);
 const YELLOW: Color = Color::Rgb(250, 204, 21);
 const MAGENTA: Color = Color::Rgb(192, 132, 252);
+const BLUE: Color = Color::Rgb(96, 165, 250);
+const TEAL: Color = Color::Rgb(45, 212, 191);
 const RED: Color = Color::Rgb(248, 113, 113);
 const MUTED: Color = Color::Rgb(113, 113, 122);
 const BORDER_DIM: Color = Color::Rgb(63, 63, 70);
@@ -62,9 +65,12 @@ const ROW_HI_BG: Color = Color::Rgb(39, 39, 46);
 const TEXT_HI: Color = Color::Rgb(244, 244, 245);
 const TEXT_SUB: Color = Color::Rgb(180, 180, 190);
 
+const SERIES_COLORS: &[Color] = &[CYAN, GREEN, ACCENT, MAGENTA, YELLOW, TEAL, BLUE];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Overview,
+    Metrics,
     Fleet,
     Transfers,
     Logs,
@@ -74,17 +80,19 @@ impl ActiveTab {
     fn index(self) -> usize {
         match self {
             Self::Overview => 0,
-            Self::Fleet => 1,
-            Self::Transfers => 2,
-            Self::Logs => 3,
+            Self::Metrics => 1,
+            Self::Fleet => 2,
+            Self::Transfers => 3,
+            Self::Logs => 4,
         }
     }
 
     fn from_index(i: usize) -> Self {
-        match i % 4 {
+        match i % 5 {
             0 => Self::Overview,
-            1 => Self::Fleet,
-            2 => Self::Transfers,
+            1 => Self::Metrics,
+            2 => Self::Fleet,
+            3 => Self::Transfers,
             _ => Self::Logs,
         }
     }
@@ -112,6 +120,45 @@ impl FocusPane {
             Self::Events => Self::Fleet,
             Self::Transfers => Self::Events,
         }
+    }
+}
+
+#[derive(Default, Clone)]
+struct RingSeries {
+    points: VecDeque<f64>,
+}
+
+impl RingSeries {
+    fn push(&mut self, v: f64) {
+        if self.points.is_empty() {
+            // Seed a short baseline so charts render crisp lines immediately on frame 1.
+            for _ in 0..4 {
+                self.points.push_back(v);
+            }
+        } else {
+            if self.points.len() >= SERIES_WINDOW {
+                self.points.pop_front();
+            }
+            self.points.push_back(v);
+        }
+    }
+
+    fn as_xy(&self) -> Vec<(f64, f64)> {
+        let len = self.points.len();
+        let start = SERIES_WINDOW.saturating_sub(len);
+        self.points
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| ((start + i) as f64, v))
+            .collect()
+    }
+
+    fn last(&self) -> f64 {
+        self.points.back().copied().unwrap_or(0.0)
+    }
+
+    fn max(&self) -> f64 {
+        self.points.iter().copied().fold(0.0_f64, f64::max)
     }
 }
 
@@ -150,10 +197,21 @@ struct DashApp {
     transfer_scroll: usize,
     filter_idx: usize,
     tick: usize,
-    last_bucket_tick: Instant,
-    bytes_in_bucket: u64,
-    throughput_history: VecDeque<u64>, // KiB/s per second bucket
-    jobs_history: VecDeque<u64>,       // active jobs per second bucket
+    last_sample: Instant,
+    // Directional byte accumulators for current 1s sample bucket
+    up_bytes_bucket: u64,
+    down_bytes_bucket: u64,
+    cache_bytes_bucket: u64,
+    // Multi-series Grafana time-series buffers (60s rolling)
+    node_load_series: BTreeMap<String, RingSeries>,
+    node_ram_pct_series: BTreeMap<String, RingSeries>,
+    peer_rtt_series: BTreeMap<String, RingSeries>,
+    hub_rtt_series: RingSeries,
+    up_kib_series: RingSeries,
+    down_kib_series: RingSeries,
+    cache_kib_series: RingSeries,
+    jobs_series: RingSeries,
+    throughput_spark: VecDeque<u64>,
     rbe_up: bool,
     control_up: bool,
     upstream_rtt_ms: Option<u64>,
@@ -161,7 +219,8 @@ struct DashApp {
     cache_stores: u64,
     lan_routes: u64,
     total_transferred_bytes: u64,
-    // Hit rects updated during draw for mouse click navigation
+    seeded_once: bool,
+    // Interactive mouse hit boxes
     tab_bar_rect: Rect,
     fleet_rect: Rect,
     events_rect: Rect,
@@ -172,11 +231,9 @@ impl DashApp {
     fn new(host_label: String, self_node_id: Option<String>) -> Self {
         let mut table_state = TableState::default();
         table_state.select(Some(0));
-        let mut throughput_history = VecDeque::with_capacity(SPARKLINE_BUCKETS);
-        let mut jobs_history = VecDeque::with_capacity(SPARKLINE_BUCKETS);
-        for _ in 0..SPARKLINE_BUCKETS {
-            throughput_history.push_back(0);
-            jobs_history.push_back(0);
+        let mut throughput_spark = VecDeque::with_capacity(SERIES_WINDOW);
+        for _ in 0..SERIES_WINDOW {
+            throughput_spark.push_back(0);
         }
         Self {
             host_label,
@@ -197,10 +254,19 @@ impl DashApp {
             transfer_scroll: 0,
             filter_idx: 0,
             tick: 0,
-            last_bucket_tick: Instant::now(),
-            bytes_in_bucket: 0,
-            throughput_history,
-            jobs_history,
+            last_sample: Instant::now(),
+            up_bytes_bucket: 0,
+            down_bytes_bucket: 0,
+            cache_bytes_bucket: 0,
+            node_load_series: BTreeMap::new(),
+            node_ram_pct_series: BTreeMap::new(),
+            peer_rtt_series: BTreeMap::new(),
+            hub_rtt_series: RingSeries::default(),
+            up_kib_series: RingSeries::default(),
+            down_kib_series: RingSeries::default(),
+            cache_kib_series: RingSeries::default(),
+            jobs_series: RingSeries::default(),
+            throughput_spark,
             rbe_up: false,
             control_up: false,
             upstream_rtt_ms: None,
@@ -208,6 +274,7 @@ impl DashApp {
             cache_stores: 0,
             lan_routes: 0,
             total_transferred_bytes: 0,
+            seeded_once: false,
             tab_bar_rect: Rect::default(),
             fleet_rect: Rect::default(),
             events_rect: Rect::default(),
@@ -241,21 +308,71 @@ impl DashApp {
             + self.containers.len() as u32
     }
 
-    fn tick_sparklines(&mut self) {
-        if self.last_bucket_tick.elapsed() >= Duration::from_secs(1) {
-            self.last_bucket_tick = Instant::now();
-            let kib = self.bytes_in_bucket / 1024;
-            self.bytes_in_bucket = 0;
-            if self.throughput_history.len() >= SPARKLINE_BUCKETS {
-                self.throughput_history.pop_front();
-            }
-            self.throughput_history.push_back(kib);
+    fn sample_metrics_now(&mut self) {
+        self.last_sample = Instant::now();
+        self.seeded_once = true;
 
-            let jobs = self.active_jobs_total() as u64;
-            if self.jobs_history.len() >= SPARKLINE_BUCKETS {
-                self.jobs_history.pop_front();
+        for n in &self.nodes {
+            if !n.online {
+                continue;
             }
-            self.jobs_history.push_back(jobs);
+            let id = n.node_id.as_str().to_owned();
+            if let Some(t) = &n.telemetry {
+                self.node_load_series
+                    .entry(id.clone())
+                    .or_default()
+                    .push(t.load_avg_1m as f64);
+                if n.capabilities.total_memory_mb > 0 {
+                    let used = n
+                        .capabilities
+                        .total_memory_mb
+                        .saturating_sub(t.free_memory_mb);
+                    let pct = (used as f64 / n.capabilities.total_memory_mb as f64) * 100.0;
+                    self.node_ram_pct_series
+                        .entry(id)
+                        .or_default()
+                        .push(pct.clamp(0.0, 100.0));
+                }
+            }
+        }
+
+        for (id, probe) in &self.direct_peers {
+            if probe.direct {
+                self.peer_rtt_series
+                    .entry(id.clone())
+                    .or_default()
+                    .push(probe.latency_ms as f64);
+            }
+        }
+        if let Some(ms) = self.upstream_rtt_ms {
+            self.hub_rtt_series.push(ms as f64);
+        }
+
+        let up_kib = self.up_bytes_bucket as f64 / 1024.0;
+        let down_kib = self.down_bytes_bucket as f64 / 1024.0;
+        let cache_kib = self.cache_bytes_bucket as f64 / 1024.0;
+        let total_kib =
+            (self.up_bytes_bucket + self.down_bytes_bucket + self.cache_bytes_bucket) / 1024;
+        self.up_bytes_bucket = 0;
+        self.down_bytes_bucket = 0;
+        self.cache_bytes_bucket = 0;
+
+        self.up_kib_series.push(up_kib);
+        self.down_kib_series.push(down_kib);
+        self.cache_kib_series.push(cache_kib);
+        self.jobs_series.push(self.active_jobs_total() as f64);
+
+        if self.throughput_spark.len() >= SERIES_WINDOW {
+            self.throughput_spark.pop_front();
+        }
+        self.throughput_spark.push_back(total_kib);
+    }
+
+    fn tick_metrics(&mut self) {
+        if (!self.seeded_once && !self.nodes.is_empty())
+            || self.last_sample.elapsed() >= Duration::from_secs(1)
+        {
+            self.sample_metrics_now();
         }
     }
 
@@ -278,18 +395,29 @@ impl DashApp {
         }
     }
 
+    fn record_transfer_bytes(&mut self, tr: &TransferRecord, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        self.total_transferred_bytes = self.total_transferred_bytes.saturating_add(delta);
+        if tr.kind == "cache" {
+            self.cache_bytes_bucket = self.cache_bytes_bucket.saturating_add(delta);
+        } else if tr.from == "local" {
+            self.up_bytes_bucket = self.up_bytes_bucket.saturating_add(delta);
+        } else {
+            self.down_bytes_bucket = self.down_bytes_bucket.saturating_add(delta);
+        }
+    }
+
     fn upsert_transfer(&mut self, tr: TransferRecord) {
         if let Some(pos) = self.transfers.iter().position(|t| t.id == tr.id) {
             let prev_bytes = self.transfers[pos].bytes;
             if tr.bytes > prev_bytes {
-                let delta = tr.bytes - prev_bytes;
-                self.total_transferred_bytes = self.total_transferred_bytes.saturating_add(delta);
-                self.bytes_in_bucket = self.bytes_in_bucket.saturating_add(delta);
+                self.record_transfer_bytes(&tr, tr.bytes - prev_bytes);
             }
             self.transfers[pos] = tr;
         } else {
-            self.total_transferred_bytes = self.total_transferred_bytes.saturating_add(tr.bytes);
-            self.bytes_in_bucket = self.bytes_in_bucket.saturating_add(tr.bytes);
+            self.record_transfer_bytes(&tr, tr.bytes);
             if self.transfers.len() >= MAX_DISPLAY_TRANSFERS {
                 self.transfers.pop_back();
             }
@@ -333,6 +461,13 @@ impl DashApp {
                 let max = self.transfers.len().saturating_sub(1);
                 self.transfer_scroll = (self.transfer_scroll + step).min(max);
             }
+            (ActiveTab::Metrics, _) => {
+                let len = self.total_fleet_rows();
+                if len > 0 {
+                    let cur = self.table_state.selected().unwrap_or(0);
+                    self.table_state.select(Some((cur + step) % len));
+                }
+            }
         }
     }
 
@@ -357,6 +492,18 @@ impl DashApp {
             (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
                 self.transfer_scroll = self.transfer_scroll.saturating_sub(step);
             }
+            (ActiveTab::Metrics, _) => {
+                let len = self.total_fleet_rows();
+                if len > 0 {
+                    let cur = self.table_state.selected().unwrap_or(0);
+                    let next = if cur >= step {
+                        cur - step
+                    } else {
+                        len.saturating_sub(1)
+                    };
+                    self.table_state.select(Some(next));
+                }
+            }
         }
     }
 
@@ -373,6 +520,7 @@ impl DashApp {
             (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
                 self.transfer_scroll = 0;
             }
+            (ActiveTab::Metrics, _) => {}
         }
     }
 
@@ -390,6 +538,7 @@ impl DashApp {
             (ActiveTab::Transfers, _) | (ActiveTab::Overview, FocusPane::Transfers) => {
                 self.transfer_scroll = self.transfers.len().saturating_sub(1);
             }
+            (ActiveTab::Metrics, _) => {}
         }
     }
 
@@ -585,7 +734,6 @@ pub async fn run_dash(
         return run_dash_ndjson(cfg, host).await;
     }
 
-    // Install panic hook so terminal is restored even on unexpected panic.
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -642,7 +790,8 @@ pub async fn run_dash(
         kind: "system".to_owned(),
         level: "ok".to_owned(),
         source: "dash".to_owned(),
-        message: "mission control online · press ? for keybindings · click tabs or rows".to_owned(),
+        message: "telemetry online · press [2] for full 2x2 Grafana graphs · [?] for help"
+            .to_owned(),
     });
 
     loop {
@@ -676,7 +825,7 @@ pub async fn run_dash(
                 DashMsg::Transfer(tr) => app.upsert_transfer(tr),
             }
         }
-        app.tick_sparklines();
+        app.tick_metrics();
 
         terminal.draw(|f| draw_ui(f, &mut app))?;
 
@@ -698,9 +847,10 @@ pub async fn run_dash(
                             }
                             KeyCode::Char('?') => app.show_help = true,
                             KeyCode::Char('1') => app.tab = ActiveTab::Overview,
-                            KeyCode::Char('2') => app.tab = ActiveTab::Fleet,
-                            KeyCode::Char('3') => app.tab = ActiveTab::Transfers,
-                            KeyCode::Char('4') => app.tab = ActiveTab::Logs,
+                            KeyCode::Char('2') => app.tab = ActiveTab::Metrics,
+                            KeyCode::Char('3') => app.tab = ActiveTab::Fleet,
+                            KeyCode::Char('4') => app.tab = ActiveTab::Transfers,
+                            KeyCode::Char('5') => app.tab = ActiveTab::Logs,
                             KeyCode::Tab => app.focus = app.focus.next(),
                             KeyCode::BackTab => app.focus = app.focus.prev(),
                             KeyCode::Down | KeyCode::Char('j') => app.move_down(1),
@@ -762,7 +912,7 @@ pub async fn run_dash(
                         let row = m.row;
                         if point_in(app.tab_bar_rect, col, row) {
                             let rel_x = col.saturating_sub(app.tab_bar_rect.x);
-                            let idx = (rel_x / 18).min(3) as usize;
+                            let idx = (rel_x / 13).min(4) as usize;
                             app.tab = ActiveTab::from_index(idx);
                         } else if point_in(app.fleet_rect, col, row) {
                             app.focus = FocusPane::Fleet;
@@ -879,10 +1029,10 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut DashApp) {
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Top header + tabs
-            Constraint::Length(4), // Telemetry KPI strip + live throughput sparkline
-            Constraint::Min(10),   // Main view body
-            Constraint::Length(1), // Status / keybinds footer
+            Constraint::Length(3), // Brand + 5 view tabs
+            Constraint::Length(4), // Grafana KPI strip + sparkline
+            Constraint::Min(12),   // Active view body
+            Constraint::Length(1), // Footer keybinds
         ])
         .split(area);
 
@@ -891,6 +1041,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut DashApp) {
 
     match app.tab {
         ActiveTab::Overview => draw_overview(f, app, root[2]),
+        ActiveTab::Metrics => draw_metrics_tab(f, app, root[2]),
         ActiveTab::Fleet => draw_fleet_tab(f, app, root[2]),
         ActiveTab::Transfers => draw_transfers_tab(f, app, root[2]),
         ActiveTab::Logs => draw_logs_tab(f, app, root[2]),
@@ -906,7 +1057,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut DashApp) {
 fn draw_top_bar(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(40), Constraint::Length(56)])
+        .constraints([Constraint::Min(32), Constraint::Length(67)])
         .split(area);
 
     app.tab_bar_rect = cols[1];
@@ -962,10 +1113,16 @@ fn draw_top_bar(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     );
     f.render_widget(brand, cols[0]);
 
-    let titles = [" 1 Overview ", " 2 Fleet ", " 3 Transfers ", " 4 Logs "]
-        .into_iter()
-        .map(Line::from)
-        .collect::<Vec<_>>();
+    let titles = [
+        " 1 Overview ",
+        " 2 Metrics ",
+        " 3 Fleet ",
+        " 4 Transfers ",
+        " 5 Logs ",
+    ]
+    .into_iter()
+    .map(Line::from)
+    .collect::<Vec<_>>();
     let tabs = Tabs::new(titles)
         .select(app.tab.index())
         .style(Style::default().fg(MUTED))
@@ -981,7 +1138,7 @@ fn draw_top_bar(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(BORDER_DIM))
-                .title(Span::styled(" Views ", Style::default().fg(MUTED))),
+                .title(Span::styled(" Dashboards ", Style::default().fg(MUTED))),
         );
     f.render_widget(tabs, cols[1]);
 }
@@ -990,14 +1147,13 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(26),
-            Constraint::Percentage(24),
-            Constraint::Percentage(24),
-            Constraint::Percentage(26),
+            Constraint::Percentage(25),
+            Constraint::Percentage(23),
+            Constraint::Percentage(25),
+            Constraint::Percentage(27),
         ])
         .split(area);
 
-    // KPI 1: Mesh Fleet + Cloud Containers
     let online = app.nodes.iter().filter(|n| n.online).count();
     let offline = app.nodes.len().saturating_sub(online);
     let lan = app.direct_peers.values().filter(|p| p.direct).count();
@@ -1026,10 +1182,9 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
             ),
         ]),
     ])
-    .block(rounded_block(" Fleet ", false));
+    .block(rounded_block(" Fleet Health ", false));
     f.render_widget(kpi1, cols[0]);
 
-    // KPI 2: Cluster Slots Gauge
     let active_jobs = app.active_jobs_total();
     let max_slots = app.max_slots_total().max(1);
     let ratio = (active_jobs as f64 / max_slots as f64).clamp(0.0, 1.0);
@@ -1047,7 +1202,11 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         ));
     f.render_widget(gauge, cols[1]);
 
-    // KPI 3: Cache & Transfers Counters
+    let total_cache_ops = app.cache_hits + app.cache_stores;
+    let hit_pct = (app.cache_hits * 100)
+        .checked_div(total_cache_ops)
+        .map(|p| format!(" ({p}%)"))
+        .unwrap_or_default();
     let active_xfers = app
         .transfers
         .iter()
@@ -1057,11 +1216,11 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
         Line::from(vec![
             Span::styled(" Cache: ", Style::default().fg(MUTED)),
             Span::styled(
-                format!("{} hits", app.cache_hits),
+                format!("{} hits{hit_pct}", app.cache_hits),
                 Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!(" · {} stores", app.cache_stores),
+                format!(" · {} put", app.cache_stores),
                 Style::default().fg(TEXT_SUB),
             ),
         ]),
@@ -1078,94 +1237,129 @@ fn draw_telemetry_strip(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
                 )
             } else {
                 Span::styled(
-                    format!(" ({} LAN)", app.lan_routes),
+                    format!(" · {} LAN", app.lan_routes),
                     Style::default().fg(MUTED),
                 )
             },
         ]),
     ])
-    .block(rounded_block(" Activity ", false));
+    .block(rounded_block(" Cache & Network ", false));
     f.render_widget(kpi3, cols[2]);
 
-    // KPI 4: Live Throughput Sparkline (KiB/s)
-    let data: Vec<u64> = app.throughput_history.iter().copied().collect();
+    let data: Vec<u64> = app.throughput_spark.iter().copied().collect();
     let peak = data.iter().copied().max().unwrap_or(0);
     let title = if peak > 0 {
         format!(" Throughput (peak {}/s) ", format_bytes(peak * 1024))
     } else {
-        " Throughput (60s) ".to_owned()
+        " Throughput Sparkline (60s) ".to_owned()
     };
     let spark = Sparkline::default()
-        .block(rounded_block(&title, false))
+        .block(rounded_block(title, false))
         .data(&data)
         .bar_set(symbols::bar::NINE_LEVELS)
         .style(Style::default().fg(CYAN));
     f.render_widget(spark, cols[3]);
 }
 
+/// Overview: Live Grafana charts (Load + Throughput) + Fleet + Transfers + Live Stream.
 fn draw_overview(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .constraints([
+            Constraint::Percentage(34), // Live Braille graphs strip!
+            Constraint::Percentage(34), // Fleet table + Inspector/Cache
+            Constraint::Percentage(32), // Live Stream + Data Transfers
+        ])
+        .split(area);
+
+    let graph_row = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(35),
+            Constraint::Percentage(35),
+            Constraint::Percentage(30),
+        ])
+        .split(rows[0]);
+    draw_load_chart(f, app, graph_row[0]);
+    draw_throughput_chart(f, app, graph_row[1]);
+    draw_latency_chart(f, app, graph_row[2]);
+
+    let mid = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+        .split(rows[1]);
+    app.fleet_rect = mid[0];
+    draw_nodes_table(f, app, mid[0], app.focus == FocusPane::Fleet);
+    draw_cache_tiers(f, app, mid[1]);
+
+    let bot = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[2]);
+    app.events_rect = bot[0];
+    draw_event_stream(f, app, bot[0], app.focus == FocusPane::Events);
+    app.transfers_rect = bot[1];
+    draw_transfers_panel(f, app, bot[1], app.focus == FocusPane::Transfers);
+}
+
+/// `[2] Metrics`: Full-screen 2x2 Grafana high-res Braille chart grid!
+fn draw_metrics_tab(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
     let top = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(rows[0]);
-    app.fleet_rect = top[0];
-    draw_nodes_table(f, app, top[0], app.focus == FocusPane::Fleet);
-
-    let top_right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
-        .split(top[1]);
-    draw_selected_inspector(f, app, top_right[0]);
-    draw_cache_tiers(f, app, top_right[1]);
+    draw_load_chart(f, app, top[0]);
+    draw_ram_chart(f, app, top[1]);
 
     let bot = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(rows[1]);
-    app.events_rect = bot[0];
-    draw_event_stream(f, app, bot[0], app.focus == FocusPane::Events);
-
-    let bot_right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
-        .split(bot[1]);
-    app.transfers_rect = bot_right[0];
-    draw_transfers_panel(f, app, bot_right[0], app.focus == FocusPane::Transfers);
-    draw_jobs_panel(f, app, bot_right[1]);
+    draw_throughput_chart(f, app, bot[0]);
+    draw_latency_chart(f, app, bot[1]);
 }
 
+/// `[3] Fleet`: Fleet table + Selected Node live Braille graph + Hardware Inspector.
 fn draw_fleet_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(area);
     app.fleet_rect = cols[0];
     draw_nodes_table(f, app, cols[0], true);
-    draw_selected_inspector(f, app, cols[1]);
+
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(cols[1]);
+    draw_selected_node_chart(f, app, right[0]);
+    draw_selected_inspector(f, app, right[1]);
 }
 
+/// `[4] Transfers`: Throughput Braille Graph + Tiered Cache BarChart + Full Transfers ledger.
 fn draw_transfers_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(10), Constraint::Min(8)])
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(area);
 
     let top = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(rows[0]);
-    draw_cache_tiers(f, app, top[0]);
-    draw_jobs_panel(f, app, top[1]);
+    draw_throughput_chart(f, app, top[0]);
+    draw_cache_barchart(f, app, top[1]);
 
     app.transfers_rect = rows[1];
     draw_transfers_panel(f, app, rows[1], true);
 }
 
+/// `[5] Logs`: Full-height SSE Event Stream + Recent Jobs.
 fn draw_logs_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -1175,6 +1369,367 @@ fn draw_logs_tab(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect) {
     draw_event_stream(f, app, cols[0], true);
     draw_jobs_panel(f, app, cols[1]);
 }
+
+// ============================================================================
+// Grafana Braille Time-Series Charts
+// ============================================================================
+
+struct PlotSeries {
+    label: String,
+    color: Color,
+    pts: Vec<(f64, f64)>,
+}
+
+fn draw_load_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let series_owned: Vec<PlotSeries> = app
+        .node_load_series
+        .iter()
+        .enumerate()
+        .map(|(i, (name, s))| PlotSeries {
+            label: format!("{name} {:.1}", s.last()),
+            color: SERIES_COLORS[i % SERIES_COLORS.len()],
+            pts: s.as_xy(),
+        })
+        .collect();
+
+    let max_y = app
+        .node_load_series
+        .values()
+        .map(RingSeries::max)
+        .fold(4.0_f64, f64::max)
+        .ceil()
+        .max(4.0);
+
+    let datasets: Vec<Dataset> = series_owned
+        .iter()
+        .map(|s| {
+            Dataset::default()
+                .name(s.label.as_str())
+                .marker(symbols::Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::default().fg(s.color))
+                .data(&s.pts)
+        })
+        .collect();
+
+    let chart = Chart::new(datasets)
+        .block(rounded_block(" Cluster Load (1m avg · 60s) ", false))
+        .x_axis(time_x_axis())
+        .y_axis(
+            Axis::default()
+                .style(Style::default().fg(MUTED))
+                .bounds([0.0, max_y])
+                .labels([
+                    Line::from("0"),
+                    Line::from(format!("{:.0}", max_y / 2.0)),
+                    Line::from(format!("{max_y:.0}")),
+                ]),
+        )
+        .legend_position(Some(LegendPosition::TopLeft))
+        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+    f.render_widget(chart, area);
+}
+
+fn draw_ram_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let series_owned: Vec<PlotSeries> = app
+        .node_ram_pct_series
+        .iter()
+        .enumerate()
+        .map(|(i, (name, s))| PlotSeries {
+            label: format!("{name} {:.0}%", s.last()),
+            color: SERIES_COLORS[i % SERIES_COLORS.len()],
+            pts: s.as_xy(),
+        })
+        .collect();
+
+    let datasets: Vec<Dataset> = series_owned
+        .iter()
+        .map(|s| {
+            Dataset::default()
+                .name(s.label.as_str())
+                .marker(symbols::Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::default().fg(s.color))
+                .data(&s.pts)
+        })
+        .collect();
+
+    let chart = Chart::new(datasets)
+        .block(rounded_block(" Memory Utilization (% · 60s) ", false))
+        .x_axis(time_x_axis())
+        .y_axis(
+            Axis::default()
+                .style(Style::default().fg(MUTED))
+                .bounds([0.0, 100.0])
+                .labels([Line::from("0%"), Line::from("50%"), Line::from("100%")]),
+        )
+        .legend_position(Some(LegendPosition::TopLeft))
+        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+    f.render_widget(chart, area);
+}
+
+fn draw_throughput_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let up_pts = app.up_kib_series.as_xy();
+    let down_pts = app.down_kib_series.as_xy();
+    let cache_pts = app.cache_kib_series.as_xy();
+
+    let max_y = app
+        .up_kib_series
+        .max()
+        .max(app.down_kib_series.max())
+        .max(app.cache_kib_series.max())
+        .max(64.0)
+        * 1.15;
+
+    let up_lbl = format!(
+        "↑ Up {}/s",
+        format_bytes((app.up_kib_series.last() * 1024.0) as u64)
+    );
+    let dn_lbl = format!(
+        "↓ Down {}/s",
+        format_bytes((app.down_kib_series.last() * 1024.0) as u64)
+    );
+    let ca_lbl = format!(
+        "⚡ Cache {}/s",
+        format_bytes((app.cache_kib_series.last() * 1024.0) as u64)
+    );
+
+    let datasets = vec![
+        Dataset::default()
+            .name(up_lbl)
+            .marker(symbols::Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::default().fg(CYAN))
+            .data(&up_pts),
+        Dataset::default()
+            .name(dn_lbl)
+            .marker(symbols::Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::default().fg(MAGENTA))
+            .data(&down_pts),
+        Dataset::default()
+            .name(ca_lbl)
+            .marker(symbols::Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::default().fg(GREEN))
+            .data(&cache_pts),
+    ];
+
+    let chart = Chart::new(datasets)
+        .block(rounded_block(" Network & Cache I/O (60s) ", false))
+        .x_axis(time_x_axis())
+        .y_axis(
+            Axis::default()
+                .style(Style::default().fg(MUTED))
+                .bounds([0.0, max_y])
+                .labels([
+                    Line::from("0"),
+                    Line::from(format_bytes(((max_y / 2.0) * 1024.0) as u64)),
+                    Line::from(format_bytes((max_y * 1024.0) as u64)),
+                ]),
+        )
+        .legend_position(Some(LegendPosition::TopLeft))
+        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+    f.render_widget(chart, area);
+}
+
+fn draw_latency_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let mut series_owned: Vec<PlotSeries> = app
+        .peer_rtt_series
+        .iter()
+        .enumerate()
+        .map(|(i, (name, s))| PlotSeries {
+            label: format!("{name} {:.0}ms", s.last()),
+            color: SERIES_COLORS[i % SERIES_COLORS.len()],
+            pts: s.as_xy(),
+        })
+        .collect();
+
+    if !app.hub_rtt_series.points.is_empty() {
+        series_owned.push(PlotSeries {
+            label: format!("hub {:.0}ms", app.hub_rtt_series.last()),
+            color: YELLOW,
+            pts: app.hub_rtt_series.as_xy(),
+        });
+    }
+
+    let max_y = app
+        .peer_rtt_series
+        .values()
+        .map(RingSeries::max)
+        .fold(app.hub_rtt_series.max(), f64::max)
+        .max(50.0)
+        * 1.15;
+
+    let datasets: Vec<Dataset> = series_owned
+        .iter()
+        .map(|s| {
+            Dataset::default()
+                .name(s.label.as_str())
+                .marker(symbols::Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::default().fg(s.color))
+                .data(&s.pts)
+        })
+        .collect();
+
+    let chart = Chart::new(datasets)
+        .block(rounded_block(" Mesh RTT Latency (ms · 60s) ", false))
+        .x_axis(time_x_axis())
+        .y_axis(
+            Axis::default()
+                .style(Style::default().fg(MUTED))
+                .bounds([0.0, max_y])
+                .labels([
+                    Line::from("0ms"),
+                    Line::from(format!("{:.0}ms", max_y / 2.0)),
+                    Line::from(format!("{max_y:.0}ms")),
+                ]),
+        )
+        .legend_position(Some(LegendPosition::TopLeft))
+        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+    f.render_widget(chart, area);
+}
+
+fn draw_selected_node_chart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let node_id = app
+        .table_state
+        .selected()
+        .and_then(|i| app.nodes.get(i))
+        .map(|n| n.node_id.as_str().to_owned());
+
+    let Some(id) = node_id else {
+        let p = Paragraph::new(Line::from(Span::styled(
+            "Select an online node to view live telemetry curves.",
+            Style::default().fg(MUTED),
+        )))
+        .block(rounded_block(" Node Telemetry ", false));
+        f.render_widget(p, area);
+        return;
+    };
+
+    let load_pts = app
+        .node_load_series
+        .get(&id)
+        .map(RingSeries::as_xy)
+        .unwrap_or_default();
+    let ram_pts = app
+        .node_ram_pct_series
+        .get(&id)
+        .map(RingSeries::as_xy)
+        .unwrap_or_default();
+    let max_load = app
+        .node_load_series
+        .get(&id)
+        .map(RingSeries::max)
+        .unwrap_or(0.0);
+    let max_y = max_load.max(100.0);
+
+    let load_lbl = format!(
+        "Load {:.1}",
+        app.node_load_series
+            .get(&id)
+            .map(RingSeries::last)
+            .unwrap_or(0.0)
+    );
+    let ram_lbl = format!(
+        "RAM {:.0}%",
+        app.node_ram_pct_series
+            .get(&id)
+            .map(RingSeries::last)
+            .unwrap_or(0.0)
+    );
+
+    let datasets = vec![
+        Dataset::default()
+            .name(load_lbl)
+            .marker(symbols::Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::default().fg(ACCENT))
+            .data(&load_pts),
+        Dataset::default()
+            .name(ram_lbl)
+            .marker(symbols::Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::default().fg(CYAN))
+            .data(&ram_pts),
+    ];
+
+    let chart = Chart::new(datasets)
+        .block(rounded_block(format!(" Live Telemetry · {id} "), false))
+        .x_axis(time_x_axis())
+        .y_axis(
+            Axis::default()
+                .style(Style::default().fg(MUTED))
+                .bounds([0.0, max_y])
+                .labels([
+                    Line::from("0"),
+                    Line::from(format!("{:.0}", max_y / 2.0)),
+                    Line::from(format!("{max_y:.0}")),
+                ]),
+        )
+        .legend_position(Some(LegendPosition::TopLeft))
+        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
+    f.render_widget(chart, area);
+}
+
+fn draw_cache_barchart(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
+    let bars: Vec<Bar> = app
+        .tiers
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let val = match t.latency_ms {
+                Some(0) => 1,
+                Some(ms) => ms,
+                None => 0,
+            };
+            let color = if !t.reachable {
+                MUTED
+            } else if i == 0 {
+                GREEN
+            } else if val < 50 {
+                CYAN
+            } else {
+                YELLOW
+            };
+            let lbl = format!("L{} {}", i + 1, t.name.trim_start_matches("peer:"));
+            Bar::default()
+                .value(val)
+                .label(Line::from(lbl))
+                .text_value(if t.reachable {
+                    if val <= 1 {
+                        "local".to_owned()
+                    } else {
+                        format!("{val}ms")
+                    }
+                } else {
+                    "off".to_owned()
+                })
+                .style(Style::default().fg(color))
+        })
+        .collect();
+
+    let chart = BarChart::default()
+        .block(rounded_block(" Cache Tier Latency (ms) ", false))
+        .data(BarGroup::default().bars(&bars))
+        .bar_width(11)
+        .bar_gap(2)
+        .value_style(Style::default().fg(TEXT_HI).add_modifier(Modifier::BOLD))
+        .label_style(Style::default().fg(TEXT_SUB));
+    f.render_widget(chart, area);
+}
+
+fn time_x_axis() -> Axis<'static> {
+    Axis::default()
+        .style(Style::default().fg(MUTED))
+        .bounds([0.0, (SERIES_WINDOW.saturating_sub(1)) as f64])
+        .labels([Line::from("-60s"), Line::from("-30s"), Line::from("now")])
+}
+
+// ============================================================================
+// Tables, Panels & Modals
+// ============================================================================
 
 fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, focused: bool) {
     let header_cells = [
@@ -1248,9 +1803,18 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, f
                 _ => "-".to_owned(),
             };
 
-            let load = match &n.telemetry {
-                Some(t) if n.online => format!("{:.1}", t.load_avg_1m),
-                _ => "-".to_owned(),
+            let (load, load_style) = match &n.telemetry {
+                Some(t) if n.online => {
+                    let c = if t.load_avg_1m > (n.capabilities.cpu_cores as f32 * 2.0) {
+                        RED
+                    } else if t.load_avg_1m > n.capabilities.cpu_cores as f32 {
+                        YELLOW
+                    } else {
+                        GREEN
+                    };
+                    (format!("{:.1}", t.load_avg_1m), Style::default().fg(c))
+                }
+                _ => ("-".to_owned(), Style::default().fg(MUTED)),
             };
 
             let mut roles = Vec::new();
@@ -1285,7 +1849,7 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, f
                     .style(Style::default().fg(TEXT_SUB)),
                 Cell::from(slots).style(slots_style),
                 Cell::from(ram).style(Style::default().fg(TEXT_SUB)),
-                Cell::from(load).style(Style::default().fg(TEXT_SUB)),
+                Cell::from(load).style(load_style),
                 Cell::from(roles_str).style(Style::default().fg(MUTED)),
             ])
         })
@@ -1352,7 +1916,7 @@ fn draw_nodes_table(f: &mut ratatui::Frame<'_>, app: &mut DashApp, area: Rect, f
         ],
     )
     .header(header)
-    .block(rounded_block(&title, focused))
+    .block(rounded_block(title, focused))
     .row_highlight_style(Style::default().bg(ROW_HI_BG).add_modifier(Modifier::BOLD))
     .highlight_symbol("▸ ");
 
@@ -1429,7 +1993,7 @@ fn draw_selected_inspector(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect
                             t.warm_workspaces.len(),
                             t.warm_workspaces
                                 .iter()
-                                .take(3)
+                                .take(4)
                                 .map(|w| w.as_str())
                                 .collect::<Vec<_>>()
                                 .join(", ")
@@ -1504,7 +2068,7 @@ fn draw_selected_inspector(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect
 
     let p = Paragraph::new(lines)
         .wrap(Wrap { trim: true })
-        .block(rounded_block(&title, false));
+        .block(rounded_block(title, false));
     f.render_widget(p, area);
 }
 
@@ -1642,7 +2206,7 @@ fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, f
         format!(" Data Transfers ({}) ", app.transfers.len())
     };
 
-    let p = Paragraph::new(lines).block(rounded_block(&title, focused));
+    let p = Paragraph::new(lines).block(rounded_block(title, focused));
     f.render_widget(p, area);
 }
 
@@ -1700,7 +2264,7 @@ fn draw_event_stream(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, focu
         String::new()
     };
     let title = format!(" Live Stream · filter:{filter}{scroll_hint} ");
-    let p = Paragraph::new(lines).block(rounded_block(&title, focused));
+    let p = Paragraph::new(lines).block(rounded_block(title, focused));
     f.render_widget(p, area);
 }
 
@@ -1764,8 +2328,8 @@ fn draw_footer(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
 
     let line = Line::from(vec![
         Span::raw(" "),
-        key("1-4"),
-        dim(" tabs  "),
+        key("1-5"),
+        dim(" dashboards  "),
         key("Tab"),
         dim(" focus  "),
         key("↑/↓"),
@@ -1788,12 +2352,12 @@ fn draw_footer(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect) {
 }
 
 fn draw_help_modal(f: &mut ratatui::Frame<'_>, area: Rect) {
-    let modal = centered_rect(64, 18, area);
+    let modal = centered_rect(66, 18, area);
     f.render_widget(Clear, modal);
     let rows = vec![
         (
-            "1 / 2 / 3 / 4",
-            "Switch views (Overview, Fleet, Transfers, Logs)",
+            "1 / 2 / 3 / 4 / 5",
+            "Overview, Metrics (2x2 Graphs), Fleet, Transfers, Logs",
         ),
         (
             "Tab / Shift+Tab",
@@ -1819,7 +2383,7 @@ fn draw_help_modal(f: &mut ratatui::Frame<'_>, area: Rect) {
         .map(|(k, desc)| {
             Line::from(vec![
                 Span::styled(
-                    format!("  {k:<20}"),
+                    format!("  {k:<21}"),
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(desc, Style::default().fg(TEXT_HI)),

@@ -135,7 +135,6 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Real-time Build Mesh dashboard TUI (streams nodes, LAN latency, cache waterfall, jobs, and live events).
-    #[command(alias = "top")]
     Dash,
 
     /// List or inspect registered machines in the CloudBuild Mesh Hub.
@@ -3166,7 +3165,6 @@ fn default_state_dir() -> Result<PathBuf> {
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "dash",
-    "top",
     "nodes",
     "status",
     "daemon",
