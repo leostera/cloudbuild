@@ -41,6 +41,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(750);
 const PEER_PROBE_TIMEOUT_MS: u64 = 450;
 const MAX_EVENT_HISTORY: usize = 250;
 const MAX_TRANSFER_HISTORY: usize = 120;
+const DAEMON_METRICS_WINDOW: usize = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferRecord {
@@ -141,6 +142,174 @@ pub enum LocalRouteResponse {
     Hub,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalMetricsSnapshot {
+    pub node_load: BTreeMap<String, Vec<f64>>,
+    pub node_ram_pct: BTreeMap<String, Vec<f64>>,
+    pub peer_rtt_ms: BTreeMap<String, Vec<f64>>,
+    pub hub_rtt_ms: Vec<f64>,
+    pub up_kib: Vec<f64>,
+    pub down_kib: Vec<f64>,
+    pub cache_kib: Vec<f64>,
+    pub active_jobs: Vec<f64>,
+    pub throughput_spark: Vec<u64>,
+    pub cache_hits: u64,
+    pub cache_stores: u64,
+    pub lan_routes: u64,
+    pub total_transferred_bytes: u64,
+}
+
+#[derive(Default)]
+struct DaemonMetrics {
+    node_load: BTreeMap<String, VecDeque<f64>>,
+    node_ram_pct: BTreeMap<String, VecDeque<f64>>,
+    peer_rtt_ms: BTreeMap<String, VecDeque<f64>>,
+    hub_rtt_ms: VecDeque<f64>,
+    up_kib: VecDeque<f64>,
+    down_kib: VecDeque<f64>,
+    cache_kib: VecDeque<f64>,
+    active_jobs: VecDeque<f64>,
+    throughput_spark: VecDeque<u64>,
+    up_bytes_bucket: u64,
+    down_bytes_bucket: u64,
+    cache_bytes_bucket: u64,
+    cache_hits: u64,
+    cache_stores: u64,
+    lan_routes: u64,
+    total_transferred_bytes: u64,
+}
+
+impl DaemonMetrics {
+    fn push_f64(q: &mut VecDeque<f64>, v: f64) {
+        if q.len() >= DAEMON_METRICS_WINDOW {
+            q.pop_front();
+        }
+        q.push_back(v);
+    }
+
+    fn push_u64(q: &mut VecDeque<u64>, v: u64) {
+        if q.len() >= DAEMON_METRICS_WINDOW {
+            q.pop_front();
+        }
+        q.push_back(v);
+    }
+
+    fn record_event(&mut self, ev: &MeshEvent) {
+        if ev.kind == "cache" {
+            if ev.message.starts_with("HIT ") {
+                self.cache_hits = self.cache_hits.saturating_add(1);
+            } else if ev.message.starts_with("STORE ") {
+                self.cache_stores = self.cache_stores.saturating_add(1);
+            }
+        } else if ev.kind == "route" && ev.message.contains("direct LAN") {
+            self.lan_routes = self.lan_routes.saturating_add(1);
+        }
+    }
+
+    fn record_transfer_delta(&mut self, tr: &TransferRecord, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        self.total_transferred_bytes = self.total_transferred_bytes.saturating_add(delta);
+        if tr.kind == "cache" {
+            self.cache_bytes_bucket = self.cache_bytes_bucket.saturating_add(delta);
+        } else if tr.from == "local" {
+            self.up_bytes_bucket = self.up_bytes_bucket.saturating_add(delta);
+        } else {
+            self.down_bytes_bucket = self.down_bytes_bucket.saturating_add(delta);
+        }
+    }
+
+    fn sample_from_snapshot(&mut self, snap: Option<&LocalNodesSnapshot>) {
+        let mut total_jobs: u32 = 0;
+        if let Some(s) = snap {
+            for n in &s.nodes {
+                if !n.online {
+                    continue;
+                }
+                let id = n.node_id.as_str().to_owned();
+                if let Some(t) = &n.telemetry {
+                    total_jobs = total_jobs.saturating_add(t.active_jobs);
+                    Self::push_f64(
+                        self.node_load.entry(id.clone()).or_default(),
+                        t.load_avg_1m as f64,
+                    );
+                    if n.capabilities.total_memory_mb > 0 {
+                        let used = n
+                            .capabilities
+                            .total_memory_mb
+                            .saturating_sub(t.free_memory_mb);
+                        let pct = (used as f64 / n.capabilities.total_memory_mb as f64) * 100.0;
+                        Self::push_f64(
+                            self.node_ram_pct.entry(id).or_default(),
+                            pct.clamp(0.0, 100.0),
+                        );
+                    }
+                }
+            }
+            for c in &s.containers {
+                total_jobs = total_jobs.saturating_add(c.active_sessions);
+            }
+            for (id, probe) in &s.direct_peers {
+                if probe.direct {
+                    Self::push_f64(
+                        self.peer_rtt_ms.entry(id.clone()).or_default(),
+                        probe.latency_ms as f64,
+                    );
+                }
+            }
+            if let Some(ms) = s.upstream_rtt_ms {
+                Self::push_f64(&mut self.hub_rtt_ms, ms as f64);
+            }
+        }
+
+        let up_kib = self.up_bytes_bucket as f64 / 1024.0;
+        let down_kib = self.down_bytes_bucket as f64 / 1024.0;
+        let cache_kib = self.cache_bytes_bucket as f64 / 1024.0;
+        let total_kib =
+            (self.up_bytes_bucket + self.down_bytes_bucket + self.cache_bytes_bucket) / 1024;
+        self.up_bytes_bucket = 0;
+        self.down_bytes_bucket = 0;
+        self.cache_bytes_bucket = 0;
+
+        Self::push_f64(&mut self.up_kib, up_kib);
+        Self::push_f64(&mut self.down_kib, down_kib);
+        Self::push_f64(&mut self.cache_kib, cache_kib);
+        Self::push_f64(&mut self.active_jobs, total_jobs as f64);
+        Self::push_u64(&mut self.throughput_spark, total_kib);
+    }
+
+    fn snapshot(&self) -> LocalMetricsSnapshot {
+        LocalMetricsSnapshot {
+            node_load: self
+                .node_load
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().copied().collect()))
+                .collect(),
+            node_ram_pct: self
+                .node_ram_pct
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().copied().collect()))
+                .collect(),
+            peer_rtt_ms: self
+                .peer_rtt_ms
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().copied().collect()))
+                .collect(),
+            hub_rtt_ms: self.hub_rtt_ms.iter().copied().collect(),
+            up_kib: self.up_kib.iter().copied().collect(),
+            down_kib: self.down_kib.iter().copied().collect(),
+            cache_kib: self.cache_kib.iter().copied().collect(),
+            active_jobs: self.active_jobs.iter().copied().collect(),
+            throughput_spark: self.throughput_spark.iter().copied().collect(),
+            cache_hits: self.cache_hits,
+            cache_stores: self.cache_stores,
+            lan_routes: self.lan_routes,
+            total_transferred_bytes: self.total_transferred_bytes,
+        }
+    }
+}
+
 #[derive(Default)]
 struct HotState {
     nodes: Option<LocalNodesSnapshot>,
@@ -148,6 +317,7 @@ struct HotState {
     jobs: Vec<JobSummary>,
     events: VecDeque<MeshEvent>,
     transfers: VecDeque<TransferRecord>,
+    metrics: DaemonMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +339,7 @@ impl ControlState {
     async fn push_event(&self, ev: MeshEvent) {
         {
             let mut guard = self.hot.write().await;
+            guard.metrics.record_event(&ev);
             if guard.events.len() >= MAX_EVENT_HISTORY {
                 guard.events.pop_front();
             }
@@ -180,9 +351,13 @@ impl ControlState {
     async fn upsert_transfer(&self, tr: TransferRecord) {
         {
             let mut guard = self.hot.write().await;
-            if let Some(existing) = guard.transfers.iter_mut().find(|t| t.id == tr.id) {
-                *existing = tr.clone();
+            if let Some(pos) = guard.transfers.iter().position(|t| t.id == tr.id) {
+                let prev = guard.transfers[pos].bytes;
+                let delta = tr.bytes.saturating_sub(prev);
+                guard.metrics.record_transfer_delta(&tr, delta);
+                guard.transfers[pos] = tr.clone();
             } else {
+                guard.metrics.record_transfer_delta(&tr, tr.bytes);
                 if guard.transfers.len() >= MAX_TRANSFER_HISTORY {
                     guard.transfers.pop_front();
                 }
@@ -535,6 +710,12 @@ pub async fn serve_local_control_forever(
     let bg = state.clone();
     tokio::spawn(async move {
         refresh_once(&bg, true).await;
+        // Immediately seed the first metrics sample as soon as the initial snapshot lands.
+        {
+            let mut guard = bg.hot.write().await;
+            let snap = guard.nodes.clone();
+            guard.metrics.sample_from_snapshot(snap.as_ref());
+        }
         let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick: u64 = 0;
@@ -545,10 +726,27 @@ pub async fn serve_local_control_forever(
         }
     });
 
+    // Dedicated 1Hz time-series metrics sampler so `cloudbuild dash` opens immediately
+    // with preloaded Grafana curves instead of starting empty at 0.
+    let metrics_bg = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let mut guard = metrics_bg.hot.write().await;
+            if guard.nodes.is_some() {
+                let snap = guard.nodes.clone();
+                guard.metrics.sample_from_snapshot(snap.as_ref());
+            }
+        }
+    });
+
     let router = Router::new()
         .route("/local/nodes", get(handle_local_nodes))
         .route("/local/cache", get(handle_local_cache))
         .route("/local/jobs", get(handle_local_jobs))
+        .route("/local/metrics", get(handle_local_metrics))
         .route(
             "/local/transfers",
             get(handle_local_transfers_get).post(handle_local_transfers_post),
@@ -585,6 +783,11 @@ async fn handle_local_transfers_post(
 async fn handle_local_jobs(State(state): State<ControlState>) -> impl IntoResponse {
     let guard = state.hot.read().await;
     Json(guard.jobs.clone())
+}
+
+async fn handle_local_metrics(State(state): State<ControlState>) -> impl IntoResponse {
+    let guard = state.hot.read().await;
+    Json(guard.metrics.snapshot())
 }
 
 async fn handle_local_events_get(State(state): State<ControlState>) -> impl IntoResponse {
@@ -805,10 +1008,15 @@ async fn local_http(method: Method, path: &str, body: Bytes) -> Option<Bytes> {
         }
         Some(resp.into_body().collect().await.ok()?.to_bytes())
     };
-    tokio::time::timeout(Duration::from_millis(120), fut)
+    tokio::time::timeout(Duration::from_millis(400), fut)
         .await
         .ok()
         .flatten()
+}
+
+pub async fn try_local_metrics() -> Option<LocalMetricsSnapshot> {
+    let bytes = local_http(Method::GET, "/local/metrics", Bytes::new()).await?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 pub async fn try_local_nodes() -> Option<LocalNodesSnapshot> {

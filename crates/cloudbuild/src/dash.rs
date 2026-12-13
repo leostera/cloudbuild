@@ -37,9 +37,9 @@ use tokio::sync::mpsc;
 use crate::client::fetch_mesh_nodes;
 use crate::config::{Config, DEFAULT_RBE_LISTEN, HostConfig};
 use crate::local_mesh::{
-    DEFAULT_LOCAL_CONTROL_LISTEN, DirectPeerProbe, JobSummary, LiveStreamItem, MeshEvent,
-    TransferRecord, fetch_recent_jobs, try_local_cache, try_local_events, try_local_jobs,
-    try_local_nodes, try_local_transfers,
+    DEFAULT_LOCAL_CONTROL_LISTEN, DirectPeerProbe, JobSummary, LiveStreamItem,
+    LocalMetricsSnapshot, MeshEvent, TransferRecord, fetch_recent_jobs, try_local_cache,
+    try_local_events, try_local_jobs, try_local_metrics, try_local_nodes, try_local_transfers,
 };
 use crate::relay::{ResolvedCacheTierInfo, build_tiered_cas, probe_http_health};
 
@@ -129,6 +129,15 @@ struct RingSeries {
 }
 
 impl RingSeries {
+    fn from_tail(slice: &[f64]) -> Self {
+        let start = slice.len().saturating_sub(SERIES_WINDOW);
+        let mut points = VecDeque::with_capacity(SERIES_WINDOW);
+        for &v in &slice[start..] {
+            points.push_back(v);
+        }
+        Self { points }
+    }
+
     fn push(&mut self, v: f64) {
         if self.points.is_empty() {
             // Seed a short baseline so charts render crisp lines immediately on frame 1.
@@ -170,6 +179,7 @@ enum DashMsg {
         tiers: Vec<ResolvedCacheTierInfo>,
         jobs: Vec<JobSummary>,
         transfers: Vec<TransferRecord>,
+        metrics: Option<Box<LocalMetricsSnapshot>>,
         rbe_up: bool,
         control_up: bool,
         upstream_rtt_ms: Option<u64>,
@@ -220,6 +230,7 @@ struct DashApp {
     lan_routes: u64,
     total_transferred_bytes: u64,
     seeded_once: bool,
+    daemon_metrics_active: bool,
     // Interactive mouse hit boxes
     tab_bar_rect: Rect,
     fleet_rect: Rect,
@@ -275,6 +286,7 @@ impl DashApp {
             lan_routes: 0,
             total_transferred_bytes: 0,
             seeded_once: false,
+            daemon_metrics_active: false,
             tab_bar_rect: Rect::default(),
             fleet_rect: Rect::default(),
             events_rect: Rect::default(),
@@ -368,7 +380,86 @@ impl DashApp {
         self.throughput_spark.push_back(total_kib);
     }
 
+    fn apply_daemon_metrics(&mut self, m: LocalMetricsSnapshot) {
+        self.daemon_metrics_active = true;
+        self.seeded_once = true;
+        self.node_load_series = m
+            .node_load
+            .into_iter()
+            .map(|(k, v)| (k, RingSeries::from_tail(&v)))
+            .collect();
+        self.node_ram_pct_series = m
+            .node_ram_pct
+            .into_iter()
+            .map(|(k, v)| (k, RingSeries::from_tail(&v)))
+            .collect();
+        self.peer_rtt_series = m
+            .peer_rtt_ms
+            .into_iter()
+            .map(|(k, v)| (k, RingSeries::from_tail(&v)))
+            .collect();
+        self.hub_rtt_series = RingSeries::from_tail(&m.hub_rtt_ms);
+        self.up_kib_series = RingSeries::from_tail(&m.up_kib);
+        self.down_kib_series = RingSeries::from_tail(&m.down_kib);
+        self.cache_kib_series = RingSeries::from_tail(&m.cache_kib);
+        self.jobs_series = RingSeries::from_tail(&m.active_jobs);
+
+        self.throughput_spark.clear();
+        let start = m.throughput_spark.len().saturating_sub(SERIES_WINDOW);
+        let slice = &m.throughput_spark[start..];
+        let pad = SERIES_WINDOW.saturating_sub(slice.len());
+        for _ in 0..pad {
+            self.throughput_spark.push_back(0);
+        }
+        for &v in slice {
+            self.throughput_spark.push_back(v);
+        }
+
+        self.cache_hits = m.cache_hits;
+        self.cache_stores = m.cache_stores;
+        self.lan_routes = m.lan_routes;
+        self.total_transferred_bytes = m.total_transferred_bytes;
+    }
+
+    fn apply_msg(&mut self, msg: DashMsg) {
+        match msg {
+            DashMsg::Snapshot {
+                nodes,
+                containers,
+                direct_peers,
+                tiers,
+                jobs,
+                transfers,
+                metrics,
+                rbe_up,
+                control_up,
+                upstream_rtt_ms,
+            } => {
+                self.nodes = nodes;
+                self.containers = containers;
+                self.direct_peers = direct_peers;
+                self.tiers = tiers;
+                self.jobs = jobs;
+                for tr in transfers {
+                    self.upsert_transfer(tr);
+                }
+                if let Some(m) = metrics {
+                    self.apply_daemon_metrics(*m);
+                }
+                self.rbe_up = rbe_up;
+                self.control_up = control_up;
+                self.upstream_rtt_ms = upstream_rtt_ms;
+                self.clamp_selection();
+            }
+            DashMsg::Event(ev) => self.push_event(ev),
+            DashMsg::Transfer(tr) => self.upsert_transfer(tr),
+        }
+    }
+
     fn tick_metrics(&mut self) {
+        if self.daemon_metrics_active {
+            return;
+        }
         if (!self.seeded_once && !self.nodes.is_empty())
             || self.last_sample.elapsed() >= Duration::from_secs(1)
         {
@@ -596,16 +687,17 @@ async fn poll_snapshot(cfg: &Config, host: &HostConfig, force_hub: bool) -> Dash
         .map(|r| r.listen.as_str())
         .unwrap_or(DEFAULT_RBE_LISTEN);
 
-    let (rbe_up, local_nodes, local_cache, local_jobs, local_xfers) = if !force_hub {
+    let (rbe_up, local_nodes, local_cache, local_jobs, local_xfers, local_metrics) = if !force_hub {
         tokio::join!(
             check_tcp_open(rbe_addr),
             try_local_nodes(),
             try_local_cache(),
             try_local_jobs(),
             try_local_transfers(),
+            try_local_metrics(),
         )
     } else {
-        (check_tcp_open(rbe_addr).await, None, None, None, None)
+        (check_tcp_open(rbe_addr).await, None, None, None, None, None)
     };
 
     let mut control_up = false;
@@ -647,6 +739,9 @@ async fn poll_snapshot(cfg: &Config, host: &HostConfig, force_hub: bool) -> Dash
     };
 
     let transfers = local_xfers.unwrap_or_default();
+    if local_metrics.is_some() {
+        control_up = true;
+    }
 
     DashMsg::Snapshot {
         nodes,
@@ -655,21 +750,24 @@ async fn poll_snapshot(cfg: &Config, host: &HostConfig, force_hub: bool) -> Dash
         tiers,
         jobs,
         transfers,
+        metrics: local_metrics.map(Box::new),
         rbe_up,
         control_up,
         upstream_rtt_ms,
     }
 }
 
-async fn spawn_sse_listener(tx: mpsc::UnboundedSender<DashMsg>) {
-    if let Some(history) = try_local_events().await {
-        for ev in history {
-            let _ = tx.send(DashMsg::Event(ev));
+async fn spawn_sse_listener(tx: mpsc::UnboundedSender<DashMsg>, replay_history: bool) {
+    if replay_history {
+        if let Some(history) = try_local_events().await {
+            for ev in history {
+                let _ = tx.send(DashMsg::Event(ev));
+            }
         }
-    }
-    if let Some(xfers) = try_local_transfers().await {
-        for tr in xfers {
-            let _ = tx.send(DashMsg::Transfer(tr));
+        if let Some(xfers) = try_local_transfers().await {
+            for tr in xfers {
+                let _ = tx.send(DashMsg::Transfer(tr));
+            }
         }
     }
 
@@ -750,6 +848,28 @@ pub async fn run_dash(
         orig_hook(info);
     }));
 
+    let host_label = format!("{} · {}", host_name, host.url);
+    let self_node_id = cfg
+        .agent
+        .as_ref()
+        .and_then(|a| a.name.as_ref().map(|n| n.as_str().to_owned()));
+    let mut app = DashApp::new(host_label, self_node_id);
+
+    // Instant pre-hydration from the local daemon (<5ms on loopback) BEFORE frame 0 draws,
+    // so every Braille graph, fleet row, transfer, and event is already populated on startup!
+    if let Ok((snap, history)) = tokio::time::timeout(Duration::from_millis(450), async {
+        tokio::join!(poll_snapshot(&cfg, &host, false), try_local_events())
+    })
+    .await
+    {
+        app.apply_msg(snap);
+        if let Some(evs) = history {
+            for ev in evs {
+                app.push_event(ev);
+            }
+        }
+    }
+
     let (tx, mut rx) = mpsc::unbounded_channel::<DashMsg>();
     let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel::<bool>();
 
@@ -757,8 +877,6 @@ pub async fn run_dash(
     let cfg_poll = cfg.clone();
     let host_poll = host.clone();
     let poll_task = tokio::spawn(async move {
-        let initial = poll_snapshot(&cfg_poll, &host_poll, false).await;
-        let _ = tx_poll.send(initial);
         let mut ticker = tokio::time::interval(POLL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -777,7 +895,7 @@ pub async fn run_dash(
     });
 
     let tx_ping = tx.clone();
-    let sse_task = tokio::spawn(spawn_sse_listener(tx));
+    let sse_task = tokio::spawn(spawn_sse_listener(tx, false));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -787,51 +905,9 @@ pub async fn run_dash(
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let host_label = format!("{} · {}", host_name, host.url);
-    let self_node_id = cfg
-        .agent
-        .as_ref()
-        .and_then(|a| a.name.as_ref().map(|n| n.as_str().to_owned()));
-    let mut app = DashApp::new(host_label, self_node_id);
-    app.push_event(MeshEvent {
-        ts_epoch_ms: now_ms(),
-        kind: "system".to_owned(),
-        level: "ok".to_owned(),
-        source: "dash".to_owned(),
-        message: "telemetry online · press [2] for full 2x2 Grafana graphs · [?] for help"
-            .to_owned(),
-    });
-
     loop {
         while let Ok(msg) = rx.try_recv() {
-            match msg {
-                DashMsg::Snapshot {
-                    nodes,
-                    containers,
-                    direct_peers,
-                    tiers,
-                    jobs,
-                    transfers,
-                    rbe_up,
-                    control_up,
-                    upstream_rtt_ms,
-                } => {
-                    app.nodes = nodes;
-                    app.containers = containers;
-                    app.direct_peers = direct_peers;
-                    app.tiers = tiers;
-                    app.jobs = jobs;
-                    for tr in transfers {
-                        app.upsert_transfer(tr);
-                    }
-                    app.rbe_up = rbe_up;
-                    app.control_up = control_up;
-                    app.upstream_rtt_ms = upstream_rtt_ms;
-                    app.clamp_selection();
-                }
-                DashMsg::Event(ev) => app.push_event(ev),
-                DashMsg::Transfer(tr) => app.upsert_transfer(tr),
-            }
+            app.apply_msg(msg);
         }
         app.tick_metrics();
 
@@ -970,7 +1046,7 @@ pub async fn run_dash(
 async fn run_dash_ndjson(cfg: Config, host: HostConfig) -> Result<i32> {
     let (tx, mut rx) = mpsc::unbounded_channel::<DashMsg>();
     let tx_sse = tx.clone();
-    let sse_task = tokio::spawn(spawn_sse_listener(tx_sse));
+    let sse_task = tokio::spawn(spawn_sse_listener(tx_sse, true));
     let poll_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
