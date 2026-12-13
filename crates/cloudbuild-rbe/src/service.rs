@@ -22,8 +22,8 @@ use crate::cas::{
     CasStore, EMPTY_SHA256, digest_of, sha256_hex, validate_digest, verify_bytes_match_digest,
 };
 use crate::executor::{
-    ActionExecRequest, ActionExecutor, collect_directory_tree, materialize_input_tree,
-    upload_output_directory,
+    ActionExecRequest, ActionExecutor, MissingBlobError, collect_directory_tree,
+    materialize_input_tree, upload_output_directory,
 };
 use crate::platform::platform_to_route_constraints;
 use crate::proto::build::bazel::remote::execution::v2::{
@@ -236,6 +236,63 @@ fn make_done_operation(
             TYPE_URL_EXEC_RESP,
             &exec_resp,
         ))),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PreconditionViolation {
+    #[prost(string, tag = "1")]
+    r#type: String,
+    #[prost(string, tag = "2")]
+    subject: String,
+    #[prost(string, tag = "3")]
+    description: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PreconditionFailure {
+    #[prost(message, repeated, tag = "1")]
+    violations: Vec<PreconditionViolation>,
+}
+
+const TYPE_URL_PRECONDITION_FAILURE: &str = "type.googleapis.com/google.rpc.PreconditionFailure";
+
+fn make_missing_blob_operation(
+    name: &str,
+    action_digest: &Digest,
+    missing_digest: &Digest,
+    label: &str,
+) -> Operation {
+    let meta = ExecuteOperationMetadata {
+        stage: execution_stage::Value::Completed as i32,
+        action_digest: Some(action_digest.clone()),
+        stdout_stream_name: String::new(),
+        stderr_stream_name: String::new(),
+        digest_function: digest_function::Value::Sha256 as i32,
+    };
+    let failure = PreconditionFailure {
+        violations: vec![PreconditionViolation {
+            r#type: "MISSING".to_owned(),
+            subject: format!(
+                "blobs/{}/{}",
+                missing_digest.hash, missing_digest.size_bytes
+            ),
+            description: format!("missing CAS blob ({label})"),
+        }],
+    };
+    let status = RpcStatus {
+        code: 9, // FAILED_PRECONDITION
+        message: format!(
+            "missing CAS blob {}/{} ({label})",
+            missing_digest.hash, missing_digest.size_bytes
+        ),
+        details: vec![pack_any(TYPE_URL_PRECONDITION_FAILURE, &failure)],
+    };
+    Operation {
+        name: name.to_owned(),
+        metadata: Some(pack_any(TYPE_URL_EXEC_META, &meta)),
+        done: true,
+        result: Some(operation::Result::Error(status)),
     }
 }
 
@@ -884,12 +941,7 @@ async fn run_execute_pipeline(
         Ok(Some(b)) => b,
         Ok(None) => {
             emit(
-                make_error_operation(
-                    &op_name,
-                    &action_digest,
-                    9, // FAILED_PRECONDITION per REAPI for missing CAS blobs
-                    format!("missing Action blob {}", action_digest.hash),
-                ),
+                make_missing_blob_operation(&op_name, &action_digest, &action_digest, "Action"),
                 &gw,
                 &tx,
             )
@@ -944,12 +996,7 @@ async fn run_execute_pipeline(
         Ok(Some(b)) => b,
         Ok(None) => {
             emit(
-                make_error_operation(
-                    &op_name,
-                    &action_digest,
-                    9,
-                    format!("missing Command blob {}", cmd_digest.hash),
-                ),
+                make_missing_blob_operation(&op_name, &action_digest, &cmd_digest, "Command"),
                 &gw,
                 &tx,
             )
@@ -1008,12 +1055,17 @@ async fn run_execute_pipeline(
     let input_tree = match materialize_input_tree(gw.cas.as_ref(), &root_digest).await {
         Ok(t) => t,
         Err(e) => {
-            emit(
-                make_error_operation(&op_name, &action_digest, 9, e.to_string()),
-                &gw,
-                &tx,
-            )
-            .await;
+            let op = if let Some(missing) = e.downcast_ref::<MissingBlobError>() {
+                make_missing_blob_operation(
+                    &op_name,
+                    &action_digest,
+                    &missing.digest,
+                    &missing.label,
+                )
+            } else {
+                make_error_operation(&op_name, &action_digest, 9, e.to_string())
+            };
+            emit(op, &gw, &tx).await;
             return;
         }
     };

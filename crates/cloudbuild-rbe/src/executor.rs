@@ -95,6 +95,27 @@ fn validate_entry_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Structured error returned when an input blob is missing from CAS during materialization,
+/// enabling `RbeService` to emit REAPI v2.2 `google.rpc.PreconditionFailure` (`type="MISSING"`)
+/// so Bazel automatically uploads the missing blob and retries transparently.
+#[derive(Debug, Clone)]
+pub struct MissingBlobError {
+    pub digest: Digest,
+    pub label: String,
+}
+
+impl std::fmt::Display for MissingBlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "missing input blob {}/{} ({})",
+            self.digest.hash, self.digest.size_bytes, self.label
+        )
+    }
+}
+
+impl std::error::Error for MissingBlobError {}
+
 /// Recursively materialize a REAPI `input_root_digest` from CAS into an [`InputTree`].
 pub async fn materialize_input_tree(cas: &dyn CasStore, root_digest: &Digest) -> Result<InputTree> {
     validate_digest(root_digest)?;
@@ -110,10 +131,16 @@ pub async fn materialize_input_tree(cas: &dyn CasStore, root_digest: &Digest) ->
         if depth > MAX_TREE_DEPTH {
             bail!("REAPI input directory tree exceeded max depth {MAX_TREE_DEPTH}");
         }
-        let dir_bytes = cas
-            .get_cas(&digest)
-            .await?
-            .ok_or_else(|| anyhow!("missing input Directory blob {}", digest.hash))?;
+        let dir_bytes = cas.get_cas(&digest).await?.ok_or_else(|| {
+            anyhow::Error::new(MissingBlobError {
+                digest: digest.clone(),
+                label: if prefix.is_empty() {
+                    "input_root_digest".to_owned()
+                } else {
+                    prefix.clone()
+                },
+            })
+        })?;
         let dir = Directory::decode(dir_bytes.as_ref())
             .with_context(|| format!("failed to decode Directory {}", digest.hash))?;
 
@@ -122,10 +149,12 @@ pub async fn materialize_input_tree(cas: &dyn CasStore, root_digest: &Digest) ->
             let f_digest = f
                 .digest
                 .ok_or_else(|| anyhow!("FileNode {:?} missing digest", f.name))?;
-            let bytes = cas
-                .get_cas(&f_digest)
-                .await?
-                .ok_or_else(|| anyhow!("missing input file blob {} ({})", f_digest.hash, f.name))?;
+            let bytes = cas.get_cas(&f_digest).await?.ok_or_else(|| {
+                anyhow::Error::new(MissingBlobError {
+                    digest: f_digest.clone(),
+                    label: f.name.clone(),
+                })
+            })?;
             let rel_path = if prefix.is_empty() {
                 f.name
             } else {

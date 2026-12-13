@@ -12,11 +12,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
-use http::{HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
+use http::{HeaderName, HeaderValue, Method, StatusCode};
 use sha2::{Digest as Sha2Digest, Sha256};
-use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
 
@@ -160,47 +157,54 @@ impl LocalBlobCache {
 }
 
 /// HTTP/HTTPS CAS + Action Cache client talking to CloudBuild's `/cas/{sha256}` & `/ac/{sha256}`.
+///
+/// Uses a pooled HTTP/2 + keep-alive `reqwest::Client` (with OS native TLS roots) and a bounded
+/// concurrency semaphore so bursty Bazel `FindMissingBlobs` / `get_cas` calls multiplex over
+/// persistent connections instead of opening hundreds of parallel TCP+TLS handshakes.
 pub struct HttpR2Cas {
     cfg: HttpR2CasConfig,
+    client: reqwest::Client,
+    sem: Arc<tokio::sync::Semaphore>,
     cache: Arc<RwLock<LocalBlobCache>>,
 }
 
 impl HttpR2Cas {
     pub fn new(cfg: HttpR2CasConfig) -> Self {
+        let connect_timeout = Duration::from_millis(cfg.connect_timeout_ms.unwrap_or(5_000));
+        let client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .expect("build reqwest CAS client");
         Self {
             cfg,
+            client,
+            sem: Arc::new(tokio::sync::Semaphore::new(24)),
             cache: Arc::new(RwLock::new(LocalBlobCache::new())),
         }
     }
 
     async fn send(&self, method: Method, path: &str, body: Bytes) -> Result<(StatusCode, Bytes)> {
+        let _permit = self
+            .sem
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("CAS semaphore closed"))?;
         let base = self.cfg.base_url.trim_end_matches('/');
         let full_url = format!("{base}{path}");
-        let uri: Uri = full_url
-            .parse()
-            .with_context(|| format!("invalid CAS URL {full_url:?}"))?;
-        let scheme = uri.scheme_str().unwrap_or("http");
-        let host = uri
-            .host()
-            .ok_or_else(|| anyhow!("missing host in CAS URL {full_url:?}"))?
-            .to_owned();
-        let port = uri
-            .port_u16()
-            .unwrap_or(if scheme == "https" { 443 } else { 80 });
-        let authority = uri
-            .authority()
-            .map(|a| a.as_str().to_owned())
-            .unwrap_or_else(|| format!("{host}:{port}"));
-        let path_and_query = uri
-            .path_and_query()
-            .map(|pq| pq.as_str().to_owned())
-            .unwrap_or_else(|| "/".to_owned());
-
         let is_head = method == Method::HEAD;
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(&path_and_query)
-            .header(http::header::HOST, &authority);
+        let request_timeout = if is_head {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(20)
+        };
+
+        let mut req_builder = self
+            .client
+            .request(method, &full_url)
+            .timeout(request_timeout);
 
         if let Some(tok) = &self.cfg.bearer_token {
             req_builder = req_builder.header(
@@ -227,47 +231,19 @@ impl HttpR2Cas {
             );
         }
 
-        let req = req_builder.body(Full::new(body))?;
-        let connect_timeout = Duration::from_millis(self.cfg.connect_timeout_ms.unwrap_or(5_000));
-        let request_timeout = if is_head {
-            Duration::from_secs(5)
-        } else {
-            Duration::from_secs(20)
-        };
-        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port)))
+        if !body.is_empty() {
+            req_builder = req_builder.body(body);
+        }
+
+        let resp = req_builder
+            .send()
             .await
-            .with_context(|| format!("timed out connecting to {host}:{port}"))?
-            .with_context(|| format!("failed to connect to {host}:{port}"))?;
-
-        let (status, bytes) = tokio::time::timeout(request_timeout, async {
-            let resp = if scheme == "https" {
-                let connector = native_tls::TlsConnector::new()?;
-                let connector = tokio_native_tls::TlsConnector::from(connector);
-                let tls = connector
-                    .connect(&host, tcp)
-                    .await
-                    .with_context(|| format!("TLS handshake failed with {host}"))?;
-                let (mut sender, conn) =
-                    hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                sender.send_request(req).await?
-            } else {
-                let (mut sender, conn) =
-                    hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                sender.send_request(req).await?
-            };
-
-            let status = resp.status();
-            let bytes = resp.into_body().collect().await?.to_bytes();
-            Ok::<_, anyhow::Error>((status, bytes))
-        })
-        .await
-        .with_context(|| format!("timed out waiting for CAS response from {host}:{port}"))??;
+            .with_context(|| format!("CAS request to {full_url} failed"))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .with_context(|| format!("reading CAS response body from {full_url}"))?;
         Ok((status, bytes))
     }
 }
