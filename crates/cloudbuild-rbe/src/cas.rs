@@ -96,7 +96,7 @@ pub trait CasStore: Send + Sync {
                 let ok = self.contains_cas(&d).await?;
                 Ok::<_, anyhow::Error>((d, ok))
             })
-            .buffer_unordered(16)
+            .buffer_unordered(64)
             .collect::<Vec<_>>()
             .await;
 
@@ -196,6 +196,7 @@ impl HttpR2Cas {
             .map(|pq| pq.as_str().to_owned())
             .unwrap_or_else(|| "/".to_owned());
 
+        let is_head = method == Method::HEAD;
         let mut req_builder = Request::builder()
             .method(method)
             .uri(&path_and_query)
@@ -228,35 +229,45 @@ impl HttpR2Cas {
 
         let req = req_builder.body(Full::new(body))?;
         let connect_timeout = Duration::from_millis(self.cfg.connect_timeout_ms.unwrap_or(5_000));
+        let request_timeout = if is_head {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(20)
+        };
         let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port)))
             .await
             .with_context(|| format!("timed out connecting to {host}:{port}"))?
             .with_context(|| format!("failed to connect to {host}:{port}"))?;
 
-        let resp = if scheme == "https" {
-            let connector = native_tls::TlsConnector::new()?;
-            let connector = tokio_native_tls::TlsConnector::from(connector);
-            let tls = connector
-                .connect(&host, tcp)
-                .await
-                .with_context(|| format!("TLS handshake failed with {host}"))?;
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await?
-        } else {
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await?
-        };
+        let (status, bytes) = tokio::time::timeout(request_timeout, async {
+            let resp = if scheme == "https" {
+                let connector = native_tls::TlsConnector::new()?;
+                let connector = tokio_native_tls::TlsConnector::from(connector);
+                let tls = connector
+                    .connect(&host, tcp)
+                    .await
+                    .with_context(|| format!("TLS handshake failed with {host}"))?;
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                sender.send_request(req).await?
+            } else {
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                sender.send_request(req).await?
+            };
 
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await?.to_bytes();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await?.to_bytes();
+            Ok::<_, anyhow::Error>((status, bytes))
+        })
+        .await
+        .with_context(|| format!("timed out waiting for CAS response from {host}:{port}"))??;
         Ok((status, bytes))
     }
 }
@@ -432,7 +443,9 @@ pub struct DiskCasStore {
     root: PathBuf,
     max_bytes: u64,
     tmp_seq: AtomicU64,
-    evict_lock: Mutex<()>,
+    evict_lock: Arc<Mutex<()>>,
+    bytes_since_evict: AtomicU64,
+    last_evict_at: std::sync::Mutex<Option<Instant>>,
 }
 
 impl DiskCasStore {
@@ -446,7 +459,9 @@ impl DiskCasStore {
             root,
             max_bytes,
             tmp_seq: AtomicU64::new(1),
-            evict_lock: Mutex::new(()),
+            evict_lock: Arc::new(Mutex::new(())),
+            bytes_since_evict: AtomicU64::new(0),
+            last_evict_at: std::sync::Mutex::new(None),
         })
     }
 
@@ -470,19 +485,81 @@ impl DiskCasStore {
         self.root.join(bucket).join(&hash[..2]).join(hash)
     }
 
-    fn atomic_write(&self, dest: &Path, data: &[u8]) -> Result<()> {
+    fn atomic_write_path(dest: &Path, tmp_seq: u64, data: &[u8]) -> Result<()> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp = dest.with_extension(format!("tmp-{pid}-{seq}"));
-        fs::write(&tmp, data).with_context(|| format!("writing temp blob {}", tmp.display()))?;
+        let tmp = dest.with_extension(format!("tmp-{pid}-{tmp_seq}"));
+        if let Err(err) = fs::write(&tmp, data) {
+            if err.kind() == std::io::ErrorKind::NotFound
+                && let Some(parent) = dest.parent()
+            {
+                let _ = fs::create_dir_all(parent);
+                fs::write(&tmp, data)
+                    .with_context(|| format!("writing temp blob {}", tmp.display()))?;
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Err(err).with_context(|| format!("writing temp blob {}", tmp.display()));
+            }
+        }
         if let Err(err) = fs::rename(&tmp, dest) {
             let _ = fs::remove_file(&tmp);
+            // Content-addressed blob already materialized concurrently by another writer.
+            if dest.is_file() {
+                return Ok(());
+            }
             return Err(err).with_context(|| format!("renaming temp blob to {}", dest.display()));
         }
         Ok(())
+    }
+
+    async fn atomic_write_async(&self, dest: PathBuf, data: Bytes) -> Result<()> {
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        if data.len() < 64 * 1024 {
+            Self::atomic_write_path(&dest, seq, &data)
+        } else {
+            tokio::task::spawn_blocking(move || Self::atomic_write_path(&dest, seq, &data))
+                .await
+                .context("disk CAS write task panicked")?
+        }
+    }
+
+    /// Schedule a background LRU quota sweep at most once every 30s or 128 MiB written.
+    /// Never blocks the caller's gRPC/HTTP write path.
+    fn maybe_schedule_eviction(&self, written_bytes: u64) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let acc = self
+            .bytes_since_evict
+            .fetch_add(written_bytes, Ordering::Relaxed)
+            .saturating_add(written_bytes);
+        let due_by_bytes = acc >= 128 * 1024 * 1024 || acc >= self.max_bytes / 4;
+        let due_by_time = self
+            .last_evict_at
+            .lock()
+            .map(|g| g.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)))
+            .unwrap_or(false);
+        if !due_by_bytes && !due_by_time {
+            return;
+        }
+        let Ok(guard) = Arc::clone(&self.evict_lock).try_lock_owned() else {
+            return;
+        };
+        self.bytes_since_evict.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = self.last_evict_at.lock() {
+            *g = Some(Instant::now());
+        }
+        let root = self.root.clone();
+        let max_bytes = self.max_bytes;
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = enforce_quota_in_dir(&root, max_bytes);
+            })
+            .await;
+        });
     }
 
     /// Touch file mtime on read hits so LRU eviction retains hot blobs.
@@ -514,29 +591,7 @@ impl DiskCasStore {
 
     /// Enforce `used_bytes <= max_bytes` by evicting oldest entries by `mtime` down to 90% of cap.
     pub fn enforce_quota_sync(&self) -> Result<u64> {
-        if self.max_bytes == 0 {
-            return Ok(0);
-        }
-        let mut entries = collect_disk_entries(&self.root.join("cas"));
-        entries.extend(collect_disk_entries(&self.root.join("ac")));
-        let mut total: u64 = entries.iter().map(|e| e.len).sum();
-        if total <= self.max_bytes {
-            return Ok(0);
-        }
-        // Sort oldest mtime first (LRU).
-        entries.sort_by_key(|e| e.mtime);
-        let target = (self.max_bytes * 9) / 10;
-        let mut evicted_bytes = 0u64;
-        for entry in entries {
-            if total <= target {
-                break;
-            }
-            if fs::remove_file(&entry.path).is_ok() {
-                total = total.saturating_sub(entry.len);
-                evicted_bytes = evicted_bytes.saturating_add(entry.len);
-            }
-        }
-        Ok(evicted_bytes)
+        enforce_quota_in_dir(&self.root, self.max_bytes)
     }
 
     /// Put a CAS blob by hex SHA-256 (used by HTTP storage/relay servers too).
@@ -587,6 +642,32 @@ struct DiskEntry {
     path: PathBuf,
     len: u64,
     mtime: SystemTime,
+}
+
+fn enforce_quota_in_dir(root: &Path, max_bytes: u64) -> Result<u64> {
+    if max_bytes == 0 {
+        return Ok(0);
+    }
+    let mut entries = collect_disk_entries(&root.join("cas"));
+    entries.extend(collect_disk_entries(&root.join("ac")));
+    let mut total: u64 = entries.iter().map(|e| e.len).sum();
+    if total <= max_bytes {
+        return Ok(0);
+    }
+    // Sort oldest mtime first (LRU).
+    entries.sort_by_key(|e| e.mtime);
+    let target = (max_bytes * 9) / 10;
+    let mut evicted_bytes = 0u64;
+    for entry in entries {
+        if total <= target {
+            break;
+        }
+        if fs::remove_file(&entry.path).is_ok() {
+            total = total.saturating_sub(entry.len);
+            evicted_bytes = evicted_bytes.saturating_add(entry.len);
+        }
+    }
+    Ok(evicted_bytes)
 }
 
 fn collect_disk_entries(dir: &Path) -> Vec<DiskEntry> {
@@ -669,11 +750,9 @@ impl CasStore for DiskCasStore {
             Self::touch_mtime(&path);
             return Ok(());
         }
-        self.atomic_write(&path, &data)?;
-        if self.max_bytes > 0 {
-            let _guard = self.evict_lock.lock().await;
-            let _ = self.enforce_quota_sync();
-        }
+        let len = data.len() as u64;
+        self.atomic_write_async(path, data).await?;
+        self.maybe_schedule_eviction(len);
         Ok(())
     }
 
@@ -693,11 +772,9 @@ impl CasStore for DiskCasStore {
     async fn put_ac(&self, action_hash: &str, data: Bytes) -> Result<()> {
         let hash = Self::validate_hex64(action_hash)?;
         let path = self.blob_path("ac", &hash);
-        self.atomic_write(&path, &data)?;
-        if self.max_bytes > 0 {
-            let _guard = self.evict_lock.lock().await;
-            let _ = self.enforce_quota_sync();
-        }
+        let len = data.len() as u64;
+        self.atomic_write_async(path, data).await?;
+        self.maybe_schedule_eviction(len);
         Ok(())
     }
 }

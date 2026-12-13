@@ -41,7 +41,7 @@ pub fn apply_manifest(
         if !desired.contains_key(rel) {
             let full = rel.join_under(src_root);
             if full.symlink_metadata().is_ok() {
-                fs::remove_file(&full)
+                remove_file_forcing_writable(&full)
                     .with_context(|| format!("removing stale file {}", full.display()))?;
                 stats.deleted += 1;
                 prune_empty_parents(&full, src_root);
@@ -64,10 +64,12 @@ pub fn apply_manifest(
                             continue;
                         }
                     } else if meta.file_type().is_symlink() {
-                        fs::remove_file(&dest)?;
+                        remove_file_forcing_writable(&dest)?;
                     } else if meta.is_dir() {
-                        fs::remove_dir_all(&dest)?;
+                        remove_dir_all_forcing_writable(&dest)?;
                     }
+                    // Ensure an existing read-only file can be overwritten cleanly.
+                    make_path_writable(&dest);
                 }
                 cas.copy_to(*hash, &dest)
                     .with_context(|| format!("materializing {}", rel))?;
@@ -86,9 +88,9 @@ pub fn apply_manifest(
                         continue;
                     }
                     if meta.is_dir() {
-                        fs::remove_dir_all(&dest)?;
+                        remove_dir_all_forcing_writable(&dest)?;
                     } else {
-                        fs::remove_file(&dest)?;
+                        remove_file_forcing_writable(&dest)?;
                     }
                 }
                 if let Some(parent) = dest.parent() {
@@ -101,6 +103,81 @@ pub fn apply_manifest(
     }
 
     Ok(stats)
+}
+
+#[cfg(unix)]
+fn make_path_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let mode = meta.permissions().mode();
+        let wanted = if meta.is_dir() {
+            mode | 0o700
+        } else {
+            mode | 0o600
+        };
+        if wanted != mode {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(wanted));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_path_writable(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn remove_file_forcing_writable(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Some(parent) = path.parent() {
+                make_path_writable(parent);
+            }
+            make_path_writable(path);
+            fs::remove_file(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn make_tree_writable(dir: &Path) {
+    make_path_writable(dir);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.is_dir() {
+                    make_tree_writable(&p);
+                } else {
+                    make_path_writable(&p);
+                }
+            }
+        }
+    }
+}
+
+fn remove_dir_all_forcing_writable(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Some(parent) = dir.parent() {
+                make_path_writable(parent);
+            }
+            make_tree_writable(dir);
+            fs::remove_dir_all(dir)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn validate_symlink_target(link_path: &RelPath, target: &str) -> Result<()> {

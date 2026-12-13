@@ -991,6 +991,7 @@ pub async fn run_remote_exec(
             let art_paths: Vec<RelPath> = exec_result
                 .artifacts
                 .iter()
+                .filter(|a| !a.is_dir && a.symlink_target.is_none())
                 .map(|a| a.path.clone())
                 .collect();
             let label = format!(
@@ -1056,6 +1057,14 @@ pub async fn run_remote_exec(
             });
             let mut recvd_bytes: u64 = 0;
             for art in &exec_result.artifacts {
+                if art.is_dir {
+                    let dest = art.path.join_under(&ws_root);
+                    let _ = std::fs::create_dir_all(&dest);
+                    continue;
+                }
+                if art.symlink_target.is_some() {
+                    continue;
+                }
                 let dest = art.path.join_under(&ws_root);
                 rpc.download_artifact(&scanned.workspace_id, &art.path, &dest)
                     .await?;

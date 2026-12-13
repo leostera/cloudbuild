@@ -251,6 +251,21 @@ async fn execute_on_rpc(
         }
     }
 
+    // Collect declared output paths to clean before execution so reused workspaces never leak
+    // stale artifacts from prior actions (and pre-create parent dirs per REAPI spec).
+    let mut clean_outputs: BTreeSet<String> = BTreeSet::new();
+    for out_p in req
+        .output_files
+        .iter()
+        .chain(req.output_directories.iter())
+        .chain(req.output_paths.iter())
+    {
+        let full = join_workdir(&req.working_dir, out_p);
+        if !full.is_empty() {
+            clean_outputs.insert(full);
+        }
+    }
+
     // Build artifact_dirs for recursive output directory discovery on the remote host.
     let mut artifact_dir_set: BTreeSet<String> = BTreeSet::new();
     for d in req.output_directories.iter().chain(req.output_paths.iter()) {
@@ -269,17 +284,28 @@ async fn execute_on_rpc(
         .transpose()
         .context("invalid working_directory")?;
 
-    // 3. Execute command (on POSIX, fold mkdir + symlink setup into one zero-overhead sh -c exec).
+    // 3. Execute command (on POSIX, fold cleanup + mkdir + symlink setup into one zero-overhead sh -c exec).
     let exec_start = SystemTime::now();
     let mut stdout_buf = String::new();
     let mut stderr_buf = String::new();
 
     let (program, args) = if !is_windows {
-        let needs_shell = !mkdirs.is_empty()
+        let needs_shell = !clean_outputs.is_empty()
+            || !mkdirs.is_empty()
             || !req.input_tree.symlinks.is_empty()
             || (req.command_args[0].contains('/') && !req.command_args[0].starts_with('/'));
         if needs_shell {
             let mut setup_parts = Vec::new();
+            if !clean_outputs.is_empty() {
+                let quoted_clean: Vec<String> =
+                    clean_outputs.iter().map(|p| posix_quote(p)).collect();
+                // chmod u+rwx first so read-only npm extracted directories can be cleaned cleanly.
+                setup_parts.push(format!(
+                    "(chmod -R u+rwx {} 2>/dev/null || true) && rm -rf {}",
+                    quoted_clean.join(" "),
+                    quoted_clean.join(" ")
+                ));
+            }
             if !mkdirs.is_empty() {
                 let quoted_dirs: Vec<String> = mkdirs.iter().map(|d| posix_quote(d)).collect();
                 setup_parts.push(format!("mkdir -p {}", quoted_dirs.join(" ")));
@@ -376,11 +402,25 @@ async fn execute_on_rpc(
         let ws_prefix = join_workdir(&req.working_dir, out_dir);
         let match_prefix = format!("{ws_prefix}/");
         let mut dir_files = Vec::new();
+        let mut dir_symlinks = Vec::new();
+        let mut has_dir_marker = false;
         for art in &discovered {
             let p = art.path.as_str();
-            if p.starts_with(&match_prefix) {
+            if art.is_dir && p == ws_prefix {
+                has_dir_marker = true;
+                continue;
+            }
+            if !p.starts_with(&match_prefix) || art.is_dir {
+                continue;
+            }
+            let rel_within_wd = strip_workdir(&req.working_dir, p);
+            if let Some(target) = &art.symlink_target {
+                dir_symlinks.push(cloudbuild_rbe::InputSymlink {
+                    rel_path: rel_within_wd,
+                    target: target.clone(),
+                });
+            } else {
                 let (bytes, meta) = rpc.download_artifact_bytes(ws_id, &art.path).await?;
-                let rel_within_wd = strip_workdir(&req.working_dir, p);
                 dir_files.push(CollectedOutputFile {
                     path: rel_within_wd,
                     bytes: Bytes::from(bytes),
@@ -388,11 +428,15 @@ async fn execute_on_rpc(
                 });
             }
         }
-        if !dir_files.is_empty() || exec_res.exit_code == 0 {
+        if has_dir_marker
+            || !dir_files.is_empty()
+            || !dir_symlinks.is_empty()
+            || exec_res.exit_code == 0
+        {
             output_directories.push(CollectedOutputDir {
                 path: out_dir.clone(),
                 files: dir_files,
-                symlinks: Vec::new(),
+                symlinks: dir_symlinks,
             });
         }
     }
@@ -416,29 +460,41 @@ async fn execute_on_rpc(
         }
     }
 
-    // 4c. Unified REAPI v2.1+ output_paths (may be a file OR a directory!)
+    // 4c. Unified REAPI v2.1+ output_paths (may be a file OR a directory — including empty dirs & symlinks!)
     for out_path in &req.output_paths {
         let ws_path = join_workdir(&req.working_dir, out_path);
         let dir_prefix = format!("{ws_path}/");
+        let has_dir_marker = discovered
+            .iter()
+            .any(|a| a.is_dir && a.path.as_str() == ws_path);
         let matching_children: Vec<_> = discovered
             .iter()
-            .filter(|a| a.path.as_str().starts_with(&dir_prefix))
+            .filter(|a| !a.is_dir && a.path.as_str().starts_with(&dir_prefix))
             .collect();
 
-        if !matching_children.is_empty() {
+        if has_dir_marker || !matching_children.is_empty() {
             let mut dir_files = Vec::new();
+            let mut dir_symlinks = Vec::new();
             for art in matching_children {
-                let (bytes, meta) = rpc.download_artifact_bytes(ws_id, &art.path).await?;
-                dir_files.push(CollectedOutputFile {
-                    path: strip_workdir(&req.working_dir, art.path.as_str()),
-                    bytes: Bytes::from(bytes),
-                    executable: meta.mode & 0o111 != 0,
-                });
+                let rel_within_wd = strip_workdir(&req.working_dir, art.path.as_str());
+                if let Some(target) = &art.symlink_target {
+                    dir_symlinks.push(cloudbuild_rbe::InputSymlink {
+                        rel_path: rel_within_wd,
+                        target: target.clone(),
+                    });
+                } else {
+                    let (bytes, meta) = rpc.download_artifact_bytes(ws_id, &art.path).await?;
+                    dir_files.push(CollectedOutputFile {
+                        path: rel_within_wd,
+                        bytes: Bytes::from(bytes),
+                        executable: meta.mode & 0o111 != 0,
+                    });
+                }
             }
             output_directories.push(CollectedOutputDir {
                 path: out_path.clone(),
                 files: dir_files,
-                symlinks: Vec::new(),
+                symlinks: dir_symlinks,
             });
         } else if let Ok(rel) = RelPath::parse(&ws_path) {
             match rpc.download_artifact_bytes(ws_id, &rel).await {

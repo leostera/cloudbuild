@@ -153,15 +153,26 @@ mod tests {
         assert!(caps.execution_capabilities.unwrap().exec_enabled);
         assert_eq!(caps.high_api_version.unwrap().minor, 2);
 
-        // 2. Upload input file via ByteStream.Write and read back via ByteStream.Read
+        // 2. QueryWriteStatus before upload must return committed_size=0, complete=false (never NOT_FOUND)
         let input_bytes = b"hello-bazel-input".to_vec();
         let input_digest = digest_of(&input_bytes);
         let mut bs_cli = ByteStreamClient::new(channel.clone());
+        let write_resource = format!(
+            "uploads/u1/blobs/{}/{}",
+            input_digest.hash, input_digest.size_bytes
+        );
+        let q_before = bs_cli
+            .query_write_status(crate::proto::google::bytestream::QueryWriteStatusRequest {
+                resource_name: write_resource.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(q_before.committed_size, 0);
+        assert!(!q_before.complete);
+
         let write_req = WriteRequest {
-            resource_name: format!(
-                "uploads/u1/blobs/{}/{}",
-                input_digest.hash, input_digest.size_bytes
-            ),
+            resource_name: write_resource.clone(),
             write_offset: 0,
             finish_write: true,
             data: input_bytes.clone(),
@@ -172,6 +183,16 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(wresp.committed_size, input_bytes.len() as i64);
+
+        let q_after = bs_cli
+            .query_write_status(crate::proto::google::bytestream::QueryWriteStatusRequest {
+                resource_name: write_resource,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(q_after.committed_size, input_bytes.len() as i64);
+        assert!(q_after.complete);
 
         let mut rstream = bs_cli
             .read(ReadRequest {

@@ -11,10 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use bytes::Bytes;
 use cloudbuild_protocol::RouteConstraints;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use prost::Message;
 use tokio::sync::{RwLock, broadcast, mpsc};
-use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, warn};
@@ -371,32 +370,39 @@ impl ContentAddressableStorage for RbeService {
         request: Request<BatchUpdateBlobsRequest>,
     ) -> Result<Response<BatchUpdateBlobsResponse>, Status> {
         let req = request.into_inner();
-        let mut responses = Vec::with_capacity(req.requests.len());
-
-        for item in req.requests {
-            let Some(digest) = item.digest else {
-                responses.push(batch_update_blobs_response::Response {
-                    digest: None,
-                    status: Some(err_rpc_status(3, "missing digest")),
-                });
-                continue;
-            };
-            if item.compressor != 0 {
-                responses.push(batch_update_blobs_response::Response {
-                    digest: Some(digest),
-                    status: Some(err_rpc_status(12, "only IDENTITY compression is supported")),
-                });
-                continue;
-            }
-            let status = match self.0.cas.put_cas(&digest, Bytes::from(item.data)).await {
-                Ok(()) => ok_rpc_status(),
-                Err(e) => err_rpc_status(3, e.to_string()),
-            };
-            responses.push(batch_update_blobs_response::Response {
-                digest: Some(digest),
-                status: Some(status),
-            });
-        }
+        let cas = Arc::clone(&self.0.cas);
+        let responses = futures_util::stream::iter(req.requests)
+            .map(|item| {
+                let cas = Arc::clone(&cas);
+                async move {
+                    let Some(digest) = item.digest else {
+                        return batch_update_blobs_response::Response {
+                            digest: None,
+                            status: Some(err_rpc_status(3, "missing digest")),
+                        };
+                    };
+                    if item.compressor != 0 {
+                        return batch_update_blobs_response::Response {
+                            digest: Some(digest),
+                            status: Some(err_rpc_status(
+                                12,
+                                "only IDENTITY compression is supported",
+                            )),
+                        };
+                    }
+                    let status = match cas.put_cas(&digest, Bytes::from(item.data)).await {
+                        Ok(()) => ok_rpc_status(),
+                        Err(e) => err_rpc_status(3, e.to_string()),
+                    };
+                    batch_update_blobs_response::Response {
+                        digest: Some(digest),
+                        status: Some(status),
+                    }
+                }
+            })
+            .buffered(32)
+            .collect::<Vec<_>>()
+            .await;
 
         Ok(Response::new(BatchUpdateBlobsResponse { responses }))
     }
@@ -406,36 +412,36 @@ impl ContentAddressableStorage for RbeService {
         request: Request<BatchReadBlobsRequest>,
     ) -> Result<Response<BatchReadBlobsResponse>, Status> {
         let req = request.into_inner();
-        let mut responses = Vec::with_capacity(req.digests.len());
-
-        for digest in req.digests {
-            match self.0.cas.get_cas(&digest).await {
-                Ok(Some(data)) => {
-                    responses.push(batch_read_blobs_response::Response {
-                        digest: Some(digest),
-                        data: data.to_vec(),
-                        status: Some(ok_rpc_status()),
-                        compressor: compressor::Value::Identity as i32,
-                    });
+        let cas = Arc::clone(&self.0.cas);
+        let responses = futures_util::stream::iter(req.digests)
+            .map(|digest| {
+                let cas = Arc::clone(&cas);
+                async move {
+                    match cas.get_cas(&digest).await {
+                        Ok(Some(data)) => batch_read_blobs_response::Response {
+                            digest: Some(digest),
+                            data: data.to_vec(),
+                            status: Some(ok_rpc_status()),
+                            compressor: compressor::Value::Identity as i32,
+                        },
+                        Ok(None) => batch_read_blobs_response::Response {
+                            digest: Some(digest),
+                            data: Vec::new(),
+                            status: Some(err_rpc_status(5, "blob not found")),
+                            compressor: compressor::Value::Identity as i32,
+                        },
+                        Err(e) => batch_read_blobs_response::Response {
+                            digest: Some(digest),
+                            data: Vec::new(),
+                            status: Some(err_rpc_status(13, e.to_string())),
+                            compressor: compressor::Value::Identity as i32,
+                        },
+                    }
                 }
-                Ok(None) => {
-                    responses.push(batch_read_blobs_response::Response {
-                        digest: Some(digest),
-                        data: Vec::new(),
-                        status: Some(err_rpc_status(5, "blob not found")),
-                        compressor: compressor::Value::Identity as i32,
-                    });
-                }
-                Err(e) => {
-                    responses.push(batch_read_blobs_response::Response {
-                        digest: Some(digest),
-                        data: Vec::new(),
-                        status: Some(err_rpc_status(13, e.to_string())),
-                        compressor: compressor::Value::Identity as i32,
-                    });
-                }
-            }
-        }
+            })
+            .buffered(32)
+            .collect::<Vec<_>>()
+            .await;
 
         Ok(Response::new(BatchReadBlobsResponse { responses }))
     }
@@ -549,7 +555,15 @@ impl ByteStream for RbeService {
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res?;
             if !chunk.resource_name.is_empty() && expected_digest.is_none() {
-                expected_digest = Some(parse_bytestream_write_resource(&chunk.resource_name)?);
+                let d = parse_bytestream_write_resource(&chunk.resource_name)?;
+                // REAPI v2.2: if the blob is already committed in CAS, short-circuit immediately
+                // so concurrent Bazel uploaders don't re-stream duplicate megabytes.
+                if chunk.write_offset == 0 && self.0.cas.contains_cas(&d).await.unwrap_or(false) {
+                    return Ok(Response::new(WriteResponse {
+                        committed_size: d.size_bytes,
+                    }));
+                }
+                expected_digest = Some(d);
             }
             if chunk.write_offset != buf.len() as i64 {
                 return Err(Status::invalid_argument(format!(
@@ -603,7 +617,12 @@ impl ByteStream for RbeService {
                 complete: true,
             }))
         } else {
-            Err(Status::not_found("upload not started"))
+            // Per REAPI v2.2 & ByteStream spec: report 0 committed bytes (incomplete) so Bazel
+            // cleanly starts/retries from offset 0 instead of failing the build with Exit 34 NOT_FOUND.
+            Ok(Response::new(QueryWriteStatusResponse {
+                committed_size: 0,
+                complete: false,
+            }))
         }
     }
 }

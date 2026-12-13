@@ -268,6 +268,12 @@ pub struct ArtifactMeta {
     pub len: u64,
     pub mode: u32,
     pub executable: bool,
+    /// When set, this entry is a symbolic link pointing to `symlink_target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+    /// When true, this entry represents a directory marker (e.g. an empty declared output dir).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dir: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

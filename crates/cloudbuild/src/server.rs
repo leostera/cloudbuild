@@ -1184,15 +1184,18 @@ async fn ensure_js_dependencies(
     Ok(())
 }
 
-/// Collect files inside generic output directories (e.g. `dist/` for Vite builds),
+/// Collect files, symlinks, and directory markers inside explicitly requested output directories
+/// (e.g. `dist/` for Vite builds, `NpmPackageExtract` / `CopyToDirectory` tree artifacts for RBE),
 /// resolving each directory under `cwd` (or `src_dir`) and returning paths relative to `src_dir`.
+///
+/// NOTE: Intentionally does NOT filter by `mtime >= since` because tarball extractors (such as
+/// `NpmPackageExtract`) and `cp -p` preserve historical archive mtimes (e.g. 1985-10-26).
 fn collect_workspace_artifact_dirs(
     src_dir: &Path,
     cwd: &Path,
     dirs: &[RelPath],
-    since: SystemTime,
+    _since: SystemTime,
 ) -> Vec<ArtifactMeta> {
-    let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
     let mut out = Vec::new();
     for rel_dir in dirs {
         let cwd_candidate = rel_dir.join_under(cwd);
@@ -1201,13 +1204,54 @@ fn collect_workspace_artifact_dirs(
         } else {
             rel_dir.join_under(src_dir)
         };
-        collect_tree_rec(src_dir, &full_dir, cutoff, &mut out);
+        if !full_dir.is_dir() {
+            continue;
+        }
+        // Emit an explicit directory marker so callers (e.g. REAPI v2.1+ output_paths)
+        // recognize even empty or symlink-only output directories cleanly.
+        if let Ok(rel_os) = full_dir.strip_prefix(src_dir)
+            && let Ok(dir_rel) = RelPath::from_os_relative(rel_os)
+        {
+            out.push(ArtifactMeta {
+                path: dir_rel,
+                hash: ContentHash::from_bytes(*blake3::hash(b"").as_bytes()),
+                len: 0,
+                mode: 0o040755,
+                executable: false,
+                symlink_target: None,
+                is_dir: true,
+            });
+        }
+        collect_tree_rec(src_dir, &full_dir, &mut out);
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
 
-fn collect_tree_rec(root: &Path, dir: &Path, cutoff: SystemTime, out: &mut Vec<ArtifactMeta>) {
+#[cfg(unix)]
+fn ensure_readable_artifact_entry(path: &Path, meta: &fs::Metadata) {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    let wanted = if meta.is_dir() {
+        mode | 0o700
+    } else {
+        mode | 0o400
+    };
+    if wanted != mode {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(wanted));
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_readable_artifact_entry(_path: &Path, _meta: &fs::Metadata) {}
+
+fn collect_tree_rec(root: &Path, dir: &Path, out: &mut Vec<ArtifactMeta>) {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        ensure_readable_artifact_entry(dir, &meta);
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1216,16 +1260,33 @@ fn collect_tree_rec(root: &Path, dir: &Path, cutoff: SystemTime, out: &mut Vec<A
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            let Ok(target) = fs::read_link(&path) else {
+                continue;
+            };
+            let Ok(rel_os) = path.strip_prefix(root) else {
+                continue;
+            };
+            let Ok(rel_path) = RelPath::from_os_relative(rel_os) else {
+                continue;
+            };
+            out.push(ArtifactMeta {
+                path: rel_path,
+                hash: ContentHash::from_bytes(*blake3::hash(b"").as_bytes()),
+                len: 0,
+                mode: 0o120777,
+                executable: false,
+                symlink_target: Some(target.to_string_lossy().into_owned()),
+                is_dir: false,
+            });
+            continue;
+        }
+        ensure_readable_artifact_entry(&path, &meta);
         if meta.is_dir() {
-            collect_tree_rec(root, &path, cutoff, out);
+            collect_tree_rec(root, &path, out);
             continue;
         }
         if !meta.is_file() {
-            continue;
-        }
-        if let Ok(mtime) = meta.modified()
-            && mtime < cutoff
-        {
             continue;
         }
         let Ok(rel_os) = path.strip_prefix(root) else {
@@ -1248,6 +1309,8 @@ fn collect_tree_rec(root: &Path, dir: &Path, cutoff: SystemTime, out: &mut Vec<A
             len,
             mode,
             executable,
+            symlink_target: None,
+            is_dir: false,
         });
     }
 }
@@ -1328,6 +1391,8 @@ fn collect_profile_dir(
             len,
             mode,
             executable,
+            symlink_target: None,
+            is_dir: false,
         });
     }
 }
