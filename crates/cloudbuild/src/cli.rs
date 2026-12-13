@@ -260,10 +260,40 @@ enum Commands {
         action: Option<HostAction>,
     },
 
-    /// Manage tiered cache targets (`status`, `add`, `rm`, `prune`).
+    /// Manage tiered cache targets (`status`, `add`, `rm`, `prune`, `push`).
     Cache {
         #[command(subcommand)]
         action: CacheAction,
+    },
+
+    /// Lazy-mount cached dependency trees (`node_modules`, `.venv`) via NFSv3/FUSE with L2 LAN + R2 tiering.
+    Mount {
+        /// Project directory (auto-detects lockfile) or explicit mountpoint when `--tree` is set.
+        path: Option<PathBuf>,
+
+        /// Explicit remote tree manifest name (skips lockfile auto-detection).
+        #[arg(long)]
+        tree: Option<String>,
+
+        /// Unmount an active VFS mountpoint.
+        #[arg(long)]
+        unmount: bool,
+
+        /// Show active VFS mounts and L1/L2-LAN/R2 cache hit stats.
+        #[arg(long)]
+        status: bool,
+
+        /// Run the VFS NFSv3/FUSE daemon in the foreground.
+        #[arg(long, hide = true)]
+        daemon: bool,
+
+        /// Inspect VFS mounts and socket health.
+        #[arg(long)]
+        doctor: bool,
+
+        /// Clean up stale sockets or orphaned OS mounts (with `--doctor`).
+        #[arg(long)]
+        fix: bool,
     },
 
     /// Run any command remotely (e.g. `cloudbuild -- cargo test` or `cloudbuild exec --artifact-dir dist -- bun run build`).
@@ -398,6 +428,17 @@ enum CacheAction {
     Rm { name: String },
     /// Enforce local disk CAS/AC LRU quota immediately and report reclaimed bytes.
     Prune,
+    /// Pack and publish a local dependency directory (`node_modules`, `.venv`) as a CCFS0003 VFS tree.
+    Push {
+        /// Project directory (auto-detects lockfile) or explicit source directory when `--tree` is set.
+        path: Option<PathBuf>,
+        /// Explicit tree manifest name (skips lockfile auto-detection).
+        #[arg(long)]
+        tree: Option<String>,
+        /// Concurrent blob uploads (default 16).
+        #[arg(long, default_value_t = 16)]
+        concurrency: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -743,6 +784,33 @@ async fn run() -> Result<i32> {
         }
         Commands::Cache { action } => {
             handle_cache_action(cli.host.as_deref(), action, cli.fresh, json).await
+        }
+        Commands::Mount {
+            path,
+            tree,
+            unmount,
+            status,
+            daemon,
+            doctor,
+            fix,
+        } => {
+            let cfg = Config::load()?;
+            crate::vfs_cmd::run_mount_command(
+                &cfg,
+                cli.host.as_deref(),
+                crate::vfs_cmd::MountOptions {
+                    path,
+                    tree,
+                    unmount,
+                    status,
+                    daemon,
+                    doctor,
+                    fix,
+                },
+                json,
+            )
+            .await?;
+            Ok(0)
         }
         Commands::Tags { action } => handle_tags_action(action, json),
         Commands::Daemon { action } => {
@@ -1363,6 +1431,24 @@ async fn handle_daemon_action(
                         serve_local_control_forever(ctrl_addr, ctrl_host, ctrl_node).await
                     {
                         tracing::warn!(listen = %ctrl_addr, err = %err, "local mesh control listener failed");
+                    }
+                });
+            }
+
+            // On Unix hosts, also host the lazy NFSv3/FUSE VFS daemon (`~/.cloudbuild/vfs.sock`)
+            // so `cloudbuild mount` is instant and automatically uses L2 LAN storage peers.
+            #[cfg(unix)]
+            {
+                let vfs_cfg = cfg.clone();
+                let vfs_host = host_flag.map(str::to_owned);
+                tokio::spawn(async move {
+                    // Brief delay so local_mesh populates LAN storage peers before VFS queries them.
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    if let Err(err) =
+                        crate::vfs_cmd::spawn_embedded_vfs_daemon(&vfs_cfg, vfs_host.as_deref())
+                            .await
+                    {
+                        tracing::debug!(err = %err, "embedded VFS daemon exited");
                     }
                 });
             }
@@ -2077,6 +2163,24 @@ async fn handle_cache_action(
                     evicted as f64 / (1024.0 * 1024.0)
                 ));
             }
+            Ok(0)
+        }
+        CacheAction::Push {
+            path,
+            tree,
+            concurrency,
+        } => {
+            crate::vfs_cmd::run_push_tree_command(
+                &cfg,
+                host_flag,
+                crate::vfs_cmd::PushTreeOptions {
+                    path,
+                    tree,
+                    concurrency,
+                },
+                json,
+            )
+            .await?;
             Ok(0)
         }
     }

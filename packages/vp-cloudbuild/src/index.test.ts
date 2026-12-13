@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildCloudBuildArgs,
+  buildVfsMountArgs,
   inferBuildCommand,
   isRemoteOffloadBypassed,
 } from "./index.ts";
@@ -60,5 +61,17 @@ describe("vp-cloudbuild", () => {
       "vp",
       "build",
     ]);
+  });
+
+  test("builds lazy VFS mount args cleanly without PATH shims", () => {
+    expect(buildVfsMountArgs({ host: "cf" }, "/repo")).toEqual([
+      "--host",
+      "cf",
+      "mount",
+      "/repo",
+    ]);
+    expect(
+      buildVfsMountArgs({ mountTree: "pnpm-darwin-arm64-abc123" }, "/repo/node_modules"),
+    ).toEqual(["mount", "--tree", "pnpm-darwin-arm64-abc123", "/repo/node_modules"]);
   });
 });

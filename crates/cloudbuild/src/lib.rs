@@ -10,3 +10,4 @@ pub mod rustc_wrapper;
 pub mod server;
 pub mod shim;
 pub mod ui;
+pub mod vfs_cmd;

@@ -18,11 +18,13 @@ use crate::push::Remote;
 use crate::vfs::FsStatsSnapshot;
 
 pub fn socket_path() -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("CLOUDCACHE_SOCKET") {
+    if let Ok(p) =
+        std::env::var("CLOUDBUILD_VFS_SOCKET").or_else(|_| std::env::var("CLOUDCACHE_SOCKET"))
+    {
         return Ok(PathBuf::from(p));
     }
     let home = std::env::var("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join(".cloudcache").join("daemon.sock"))
+    Ok(PathBuf::from(home).join(".cloudbuild").join("vfs.sock"))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,6 +68,8 @@ pub struct DaemonStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonCacheStats {
     pub local_hits: u64,
+    pub lan_hits: u64,
+    pub lan_bytes: u64,
     pub remote_fetches: u64,
     pub remote_bytes: u64,
     pub evictions: u64,
@@ -76,6 +80,8 @@ impl From<CacheStatsSnapshot> for DaemonCacheStats {
     fn from(s: CacheStatsSnapshot) -> Self {
         Self {
             local_hits: s.local_hits,
+            lan_hits: s.lan_hits,
+            lan_bytes: s.lan_bytes,
             remote_fetches: s.remote_fetches,
             remote_bytes: s.remote_bytes,
             evictions: s.evictions,
@@ -179,13 +185,44 @@ impl DaemonState {
 }
 
 pub async fn run_daemon() -> Result<()> {
+    let state = load_state()?;
+    run_daemon_with_state(state).await
+}
+
+pub async fn run_daemon_configured(
+    remote: Option<String>,
+    auth: HttpAuth,
+    lan_peers: Vec<String>,
+    cache_dir: PathBuf,
+    max_bytes: u64,
+) -> Result<()> {
+    let blobs = Arc::new(BlobStore::new(
+        cache_dir.join("blobs"),
+        max_bytes,
+        remote.clone(),
+        &auth,
+    )?);
+    blobs.set_lan_peers(lan_peers);
+    let state = DaemonState {
+        remote,
+        auth,
+        cache_dir,
+        max_bytes,
+        blobs,
+        mounts: BTreeMap::new(),
+        next_mount_id: 1,
+    };
+    run_daemon_with_state(state).await
+}
+
+async fn run_daemon_with_state(state: DaemonState) -> Result<()> {
     let sock = socket_path()?;
     claim_socket(&sock).await?;
-    let state = Arc::new(Mutex::new(load_state()?));
+    let state = Arc::new(Mutex::new(state));
     let listener = UnixListener::bind(&sock)
-        .with_context(|| format!("bind daemon socket {}", sock.display()))?;
+        .with_context(|| format!("bind VFS daemon socket {}", sock.display()))?;
     eprintln!(
-        "cloudcache daemon listening on {} (pid {})",
+        "cloudbuild vfs daemon listening on {} (pid {})",
         sock.display(),
         std::process::id()
     );
@@ -570,12 +607,12 @@ pub async fn ensure_daemon_running() -> Result<PathBuf> {
     let log_err = log_file.try_clone()?;
 
     Command::new(exe)
-        .args(["daemon", "--foreground"])
+        .args(["mount", "--daemon"])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
         .spawn()
-        .context("spawn background cloudcache daemon")?;
+        .context("spawn background cloudbuild VFS daemon")?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut backoff = Duration::from_millis(15);

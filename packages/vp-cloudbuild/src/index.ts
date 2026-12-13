@@ -1,8 +1,14 @@
 import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 
 export interface CloudBuildPluginOptions {
   /** Enable/disable remote offload (default: true; always bypassed when CLOUDBUILD=local). */
   enabled?: boolean;
+  /** Lazily mount cached `node_modules` via `cloudbuild mount` before dev/build if absent (zero PATH shims). */
+  autoMount?: boolean;
+  /** Explicit VFS tree manifest name for `autoMount` (defaults to lockfile auto-detection). */
+  mountTree?: string;
   /** CloudBuild host alias from ~/.config/cloudbuild/config.toml (defaults to default_host). */
   host?: string;
   /** Pin to a specific mesh node id (e.g. "linux_01", "mac-01"). */
@@ -113,9 +119,45 @@ export function runRemote(command: string[], options: CloudBuildPluginOptions = 
   return res.status ?? 1;
 }
 
+/** Build the exact `cloudbuild mount` CLI argv for lazy VFS dependency mounting. */
+export function buildVfsMountArgs(
+  options: CloudBuildPluginOptions,
+  rootDir?: string,
+): string[] {
+  const args: string[] = [];
+  if (options.host) args.push("--host", options.host);
+  args.push("mount");
+  if (options.mountTree) args.push("--tree", options.mountTree);
+  if (rootDir) args.push(rootDir);
+  return args;
+}
+
+/** Best-effort lazy VFS mount of `node_modules` when `autoMount: true` and directory is absent/empty. */
+export function maybeAutoMountVfs(
+  options: CloudBuildPluginOptions,
+  rootDir: string = process.cwd(),
+): boolean {
+  if (!options.autoMount) return false;
+  const nm = join(rootDir, "node_modules");
+  if (existsSync(nm)) {
+    try {
+      if (readdirSync(nm).length > 0) return false;
+    } catch {
+      return false;
+    }
+  }
+  const bin = options.bin ?? "cloudbuild";
+  const args = buildVfsMountArgs(options, options.mountTree ? nm : rootDir);
+  const res = spawnSync(bin, args, { stdio: "inherit" });
+  return !res.error && res.status === 0;
+}
+
 /**
  * Vite & Vite+ (`vp`) plugin that offloads `vp build` / `vite build` to CloudBuild Mesh
  * or Cloudflare Containers and fetches `dist/` back transparently.
+ *
+ * When `autoMount: true`, also lazily mounts cached `node_modules` via `cloudbuild mount`
+ * (NFSv3/FUSE with L2 LAN + R2 tiering) — zero PATH shims required.
  *
  * On the remote node, CloudBuild sets `CLOUDBUILD=local`, so the plugin automatically
  * becomes a no-op and lets the remote build execute natively with zero recursion.
@@ -132,6 +174,9 @@ export function cloudbuild(options: CloudBuildPluginOptions = {}): MinimalVitePl
       isBuild = config.command === "build";
       if (config.build?.outDir) {
         outDir = config.build.outDir;
+      }
+      if (options.autoMount && !isRemoteOffloadBypassed()) {
+        maybeAutoMountVfs(options, config.root ?? process.cwd());
       }
     },
     buildStart() {
