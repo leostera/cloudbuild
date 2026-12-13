@@ -237,7 +237,6 @@ enum Commands {
     Status,
 
     /// Manage the local CloudBuild daemon (`install`, `uninstall`, `run`, `status`).
-    #[command(alias = "agent")]
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
@@ -256,7 +255,6 @@ enum Commands {
     },
 
     /// Manage remote build hosts (`ls`, `add`, `rm`, `default`). Defaults to `ls`.
-    #[command(alias = "hosts")]
     Host {
         #[command(subcommand)]
         action: Option<HostAction>,
@@ -3490,11 +3488,9 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "nodes",
     "status",
     "daemon",
-    "agent",
     "bind",
     "config",
     "host",
-    "hosts",
     "cache",
     "exec",
     "shim",
@@ -3605,9 +3601,13 @@ mod tests {
         assert_eq!(bare, v(&["cloudbuild", "ls"]));
         assert!(Cli::try_parse_from(bare).is_err());
 
-        // `cloudbuild hosts` parses cleanly as `Commands::Host { action: None }`!
-        let hosts = normalize_cli_args(v(&["cloudbuild", "hosts"]));
-        assert!(Cli::try_parse_from(hosts).is_ok());
+        // `cloudbuild host` parses cleanly; removed aliases (`agent`, `hosts`, `rbe`, `cargo`) are rejected!
+        let host_cmd = normalize_cli_args(v(&["cloudbuild", "host"]));
+        assert!(Cli::try_parse_from(host_cmd).is_ok());
+        assert!(Cli::try_parse_from(normalize_cli_args(v(&["cloudbuild", "hosts"]))).is_err());
+        assert!(
+            Cli::try_parse_from(normalize_cli_args(v(&["cloudbuild", "agent", "status"]))).is_err()
+        );
 
         // `cloudbuild rbe` and `cloudbuild cargo` were removed; both are strictly rejected!
         assert!(Cli::try_parse_from(normalize_cli_args(v(&["cloudbuild", "rbe"]))).is_err());
