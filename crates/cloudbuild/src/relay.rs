@@ -130,6 +130,7 @@ fn build_relay_router(state: RelayState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/direct/ws", get(handle_direct_ws))
+        .route("/direct/docker/ws", get(handle_direct_docker_ws))
         .route("/direct/info", get(handle_direct_info))
         .route("/direct/blobs", post(handle_direct_blobs_put))
         .route("/direct/artifacts", post(handle_direct_artifacts_get))
@@ -198,6 +199,7 @@ async fn handle_healthz(State(state): State<RelayState>) -> impl IntoResponse {
         relay: bool,
         caching: bool,
         direct: bool,
+        docker: bool,
     }
     let stats = state.cfg.storage.as_ref().map(|s| s.stats());
     let body = HealthBody {
@@ -209,8 +211,54 @@ async fn handle_healthz(State(state): State<RelayState>) -> impl IntoResponse {
         relay: state.cfg.upstream.is_some(),
         caching: state.cfg.caching && state.cfg.storage.is_some(),
         direct: state.cfg.compute_state.is_some(),
+        docker: crate::docker_proxy::local_docker_socket_path().is_some(),
     };
     (StatusCode::OK, axum::Json(body))
+}
+
+/// Authenticated raw Docker Unix socket tunnel (`/direct/docker/ws`) for Mesh Docker Proxy.
+async fn handle_direct_docker_ws(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let expected_tok = state
+        .cfg
+        .inbound_token
+        .clone()
+        .or_else(|| state.cfg.upstream.as_ref().and_then(|u| u.resolved_token()));
+    let Some(expected) = expected_tok.filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::FORBIDDEN,
+            "direct docker proxy requires a configured mesh or relay token",
+        )
+            .into_response();
+    };
+    if !check_inbound_auth(&headers, Some(&expected)) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    #[cfg(unix)]
+    {
+        let Some(docker_sock) = crate::docker_proxy::local_docker_socket_path() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "docker daemon socket not available on this node",
+            )
+                .into_response();
+        };
+        ws.on_upgrade(move |socket| {
+            crate::docker_proxy::bridge_axum_ws_to_docker(socket, docker_sock)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ws;
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            "docker proxy bridge requires a unix host",
+        )
+            .into_response()
+    }
 }
 
 /// Direct LAN/Tailscale P2P compute WebSocket (`/direct/ws`) — skips Cloudflare MeshHub hairpin!

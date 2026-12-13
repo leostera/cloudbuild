@@ -3,6 +3,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod dash;
+pub mod docker_proxy;
 pub mod local_mesh;
 pub mod rbe;
 pub mod relay;

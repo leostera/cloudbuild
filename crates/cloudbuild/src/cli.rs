@@ -1436,7 +1436,7 @@ async fn handle_daemon_action(
             }
 
             // On Unix hosts, also host the lazy NFSv3/FUSE VFS daemon (`~/.cloudbuild/vfs.sock`)
-            // so `cloudbuild mount` is instant and automatically uses L2 LAN storage peers.
+            // and Mesh Docker Proxy (`~/.cloudbuild/docker.sock` -> remote linux/x86_64 Docker peer).
             #[cfg(unix)]
             {
                 let vfs_cfg = cfg.clone();
@@ -1449,6 +1449,19 @@ async fn handle_daemon_action(
                             .await
                     {
                         tracing::debug!(err = %err, "embedded VFS daemon exited");
+                    }
+                });
+
+                let docker_host = host.clone();
+                let docker_self_node = Some(node_id.as_str().to_owned());
+                tokio::spawn(async move {
+                    if let Err(err) = crate::docker_proxy::serve_mesh_docker_proxy_forever(
+                        docker_host,
+                        docker_self_node,
+                    )
+                    .await
+                    {
+                        tracing::debug!(err = %err, "mesh docker proxy exited");
                     }
                 });
             }
