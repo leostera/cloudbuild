@@ -50,6 +50,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var latestSnapshot: LocalNodesSnapshot?
     private var loadHistory: [Double] = Array(repeating: 0.0, count: 8)
+    private var lastLaunchAt: Date = .distantPast
     private let controlBase = ProcessInfo.processInfo.environment["CLOUDBUILD_LOCAL_CONTROL"]
         ?? "127.0.0.1:8981"
 
@@ -197,7 +198,64 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
         return "cloudbuild"
     }
 
+    private func isDashRunning() -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        proc.arguments = ["-f", "cloudbuild dash"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    private func focusExistingDashWindow() {
+        let terminalApps = ["Ghostty", "WezTerm", "kitty", "iTerm2", "Terminal"]
+        for appName in terminalApps {
+            if let running = NSWorkspace.shared.runningApplications.first(where: {
+                $0.localizedName == appName
+            }) {
+                running.activate(options: [.activateAllWindows])
+                // Raise the specific window titled "cloudbuild dash" if Accessibility permits.
+                let script = """
+                tell application "System Events"
+                    if exists process "\(appName)" then
+                        tell process "\(appName)"
+                            set frontmost to true
+                            repeat with w in windows
+                                if name of w contains "cloudbuild dash" then
+                                    perform action "AXRaise" of w
+                                    exit repeat
+                                end if
+                            end repeat
+                        end tell
+                    end if
+                end tell
+                """
+                runOsaScript(script)
+                return
+            }
+        }
+    }
+
     private func openDashInTerminal() {
+        // Focus existing window instead of spawning a duplicate!
+        if isDashRunning() {
+            focusExistingDashWindow()
+            return
+        }
+        // Debounce rapid double-clicks while the terminal window is launching.
+        let now = Date()
+        if now.timeIntervalSince(lastLaunchAt) < 1.5 {
+            focusExistingDashWindow()
+            return
+        }
+        lastLaunchAt = now
+
         let bin = resolveCloudbuildBinary()
         let fm = FileManager.default
 

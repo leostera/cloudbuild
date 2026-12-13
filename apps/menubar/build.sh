@@ -61,8 +61,9 @@ cat > "${AGENT_PLIST}" <<PLIST
 PLIST
 
 UID_NUM="$(id -u)"
-launchctl bootout "gui/${UID_NUM}/dev.cloudbuild.menubar" 2>/dev/null || true
-launchctl bootstrap "gui/${UID_NUM}" "${AGENT_PLIST}"
+if ! launchctl print "gui/${UID_NUM}/dev.cloudbuild.menubar" >/dev/null 2>&1; then
+  launchctl bootstrap "gui/${UID_NUM}" "${AGENT_PLIST}"
+fi
 launchctl kickstart -k "gui/${UID_NUM}/dev.cloudbuild.menubar"
 
 echo "Installed & launched: ${APP_DIR}"
