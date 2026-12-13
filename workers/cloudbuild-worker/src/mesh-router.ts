@@ -64,6 +64,7 @@ export interface RouteConstraints {
   readonly gpu: boolean;
   readonly min_memory_mb?: number | undefined;
   readonly fallback: FallbackPolicy;
+  readonly avoid_node?: string | undefined;
 }
 
 export type RouteDecision =
@@ -170,6 +171,7 @@ export function parseConstraintsFromHeaders(
   }
 
   const fallback = parseFallbackPolicy(headers.get("X-Cloudbuild-Fallback"));
+  const rawAvoid = headers.get("X-Cloudbuild-Avoid-Node")?.trim();
 
   return {
     ok: true,
@@ -181,6 +183,7 @@ export function parseConstraintsFromHeaders(
       gpu,
       min_memory_mb: minMemoryMb,
       fallback,
+      avoid_node: rawAvoid && NODE_ID_RE.test(rawAvoid) ? rawAvoid : undefined,
     },
   };
 }
@@ -357,20 +360,45 @@ export function routeBuild(
   }
 
   if (eligible.length > 0) {
-    eligible.sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return a.node.node_id.localeCompare(b.node.node_id);
-    });
-    const best = eligible[0]!;
-    const warm = best.node.telemetry?.warm_workspaces.includes(workspaceId)
-      ? " (warm workspace)"
-      : "";
-    return {
-      kind: "agent",
-      node_id: best.node.node_id,
-      score: best.score,
-      reason: `selected mesh node ${best.node.node_id} score=${best.score}${warm}`,
-    };
+    const avoid = constraints.avoid_node && !constraints.node ? constraints.avoid_node : undefined;
+    const preferred = avoid ? eligible.filter((e) => e.node.node_id !== avoid) : eligible;
+    const lastResort = avoid ? eligible.filter((e) => e.node.node_id === avoid) : [];
+
+    if (preferred.length > 0) {
+      preferred.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.node.node_id.localeCompare(b.node.node_id);
+      });
+      const best = preferred[0]!;
+      const warm = best.node.telemetry?.warm_workspaces.includes(workspaceId)
+        ? " (warm workspace)"
+        : "";
+      return {
+        kind: "agent",
+        node_id: best.node.node_id,
+        score: best.score,
+        reason: `selected mesh node ${best.node.node_id} score=${best.score}${warm}`,
+      };
+    }
+
+    // Only the requesting local node matched: prefer Cloudflare Container if allowed,
+    // otherwise fall back to the local node as an absolute last resort.
+    const fallback = canUseContainerFallback(constraints);
+    if (fallback.allowed) {
+      return {
+        kind: "container",
+        reason: `bursting to Cloudflare Container (avoiding local node ${avoid})`,
+      };
+    }
+    if (lastResort.length > 0) {
+      const best = lastResort[0]!;
+      return {
+        kind: "agent",
+        node_id: best.node.node_id,
+        score: best.score,
+        reason: `last-resort local node ${best.node.node_id} (no other eligible peer)`,
+      };
+    }
   }
 
   const fallback = canUseContainerFallback(constraints);

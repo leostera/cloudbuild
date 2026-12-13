@@ -6,6 +6,8 @@ import { MeshHub } from "./mesh-hub.ts";
 import {
   handleBazelR2Cache,
   handleSignedDownload,
+  handleSyncPackTransfer,
+  handleSyncPresign,
   hydrateJobArtifacts,
   type JobRecord,
 } from "./r2-storage.ts";
@@ -39,7 +41,14 @@ export default {
       });
     }
 
+    // Self-authenticating presigned R2 pack transfer URLs (PUT/GET verified by HMAC token + expiry).
+    if (url.pathname.startsWith("/sync/packs/")) {
+      const token = url.pathname.slice("/sync/packs/".length);
+      return handleSyncPackTransfer(request, env, token);
+    }
+
     const isWs = url.pathname === "/ws";
+    const isSyncPresign = url.pathname === "/sync/presign";
     const isMcp = url.pathname === "/mcp";
     const isMcpUpload = url.pathname.startsWith("/mcp/uploads/");
     const isMcpDownload = url.pathname.startsWith("/mcp/downloads/");
@@ -54,6 +63,7 @@ export default {
 
     if (
       !isWs &&
+      !isSyncPresign &&
       !isMcp &&
       !isMcpUpload &&
       !isMcpDownload &&
@@ -67,6 +77,10 @@ export default {
     const auth = await authorizeRequest(request, env);
     if (!auth.ok) {
       return new Response(auth.reason, { status: auth.status });
+    }
+
+    if (isSyncPresign) {
+      return handleSyncPresign(request, env, url.origin);
     }
 
     if (isMcp) {

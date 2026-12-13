@@ -563,3 +563,162 @@ export async function handleBazelR2Cache(request: Request, env: WorkerEnv): Prom
 
   return new Response("method not allowed", { status: 405 });
 }
+
+// --- Bulk LZ4 Sync Pack Presigned URLs (client -> R2 -> container/agent; zero WS file transfer!) ---
+
+interface SyncPackTokenPayload {
+  k: string;
+  op: "put" | "get";
+  exp: number;
+}
+
+const SYNC_PACK_TTL_SECONDS = 900; // 15 minutes
+
+/**
+ * `POST /sync/presign`
+ * Accepts `{ packs: [{ hash: string }] }` (64-char hex BLAKE3 pack hashes) and returns
+ * `{ packs: [{ hash, already_present, put_url, get_url, expires_at }] }`.
+ *
+ * Uses native AWS SigV4 R2 presigned URLs when R2 S3 keys are configured, or zero-config
+ * HMAC-signed streaming Worker->R2 URLs otherwise.
+ */
+export async function handleSyncPresign(
+  request: Request,
+  env: WorkerEnv,
+  origin: string,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("method not allowed", { status: 405 });
+  }
+  if (!env.ARTIFACTS) {
+    return Response.json({ error: "R2 ARTIFACTS bucket not configured" }, { status: 503 });
+  }
+
+  let body: { packs?: Array<{ hash?: string }> };
+  try {
+    body = (await request.json()) as { packs?: Array<{ hash?: string }> };
+  } catch {
+    return Response.json({ error: "invalid JSON body" }, { status: 400 });
+  }
+
+  const reqPacks = Array.isArray(body.packs) ? body.packs : [];
+  if (reqPacks.length === 0 || reqPacks.length > 512) {
+    return Response.json({ error: "packs must contain 1..512 entries" }, { status: 400 });
+  }
+
+  const presignCfg = getR2PresignConfig(env);
+  const expMs = Date.now() + SYNC_PACK_TTL_SECONDS * 1000;
+  const expiresAtIso = new Date(expMs).toISOString();
+
+  const results = await Promise.all(
+    reqPacks.map(async (item) => {
+      const hash = typeof item?.hash === "string" ? item.hash.trim().toLowerCase() : "";
+      if (!SHA256_RE.test(hash)) {
+        throw new Error(`invalid pack hash: ${hash}`);
+      }
+      const key = `sync-packs/${hash}.lz4`;
+      const head = await env.ARTIFACTS!.head(key);
+      const already_present = head !== null;
+
+      if (presignCfg) {
+        const [putSigned, getSigned] = await Promise.all([
+          already_present
+            ? Promise.resolve(null)
+            : presignR2Url(presignCfg, {
+                method: "PUT",
+                key,
+                expiresInSeconds: SYNC_PACK_TTL_SECONDS,
+              }),
+          presignR2Url(presignCfg, {
+            method: "GET",
+            key,
+            expiresInSeconds: SYNC_PACK_TTL_SECONDS,
+          }),
+        ]);
+        return {
+          hash,
+          already_present,
+          put_url: putSigned?.url ?? null,
+          get_url: getSigned.url,
+          expires_at: getSigned.expiresAt,
+        };
+      }
+
+      const [putTok, getTok] = await Promise.all([
+        already_present
+          ? Promise.resolve(null)
+          : signToken<SyncPackTokenPayload>(env, { k: key, op: "put", exp: expMs }),
+        signToken<SyncPackTokenPayload>(env, { k: key, op: "get", exp: expMs }),
+      ]);
+      return {
+        hash,
+        already_present,
+        put_url: putTok ? `${origin}/sync/packs/${putTok}` : null,
+        get_url: `${origin}/sync/packs/${getTok}`,
+        expires_at: expiresAtIso,
+      };
+    }),
+  ).catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    return { error: message };
+  });
+
+  if (!Array.isArray(results)) {
+    return Response.json(results, { status: 400 });
+  }
+  return Response.json({ ok: true, packs: results });
+}
+
+/**
+ * `PUT /sync/packs/:token` and `GET /sync/packs/:token`
+ * Self-authenticating presigned streaming endpoints backed directly by `env.ARTIFACTS` R2.
+ */
+export async function handleSyncPackTransfer(
+  request: Request,
+  env: WorkerEnv,
+  token: string,
+): Promise<Response> {
+  if (!env.ARTIFACTS) {
+    return new Response("R2 ARTIFACTS bucket not configured", { status: 503 });
+  }
+  const payload = await verifyToken<SyncPackTokenPayload>(env, token);
+  if (!payload || typeof payload.k !== "string" || !payload.k.startsWith("sync-packs/")) {
+    return new Response("invalid or tampered presigned token", { status: 403 });
+  }
+  if (Date.now() > payload.exp) {
+    return new Response("presigned URL expired", { status: 403 });
+  }
+
+  if (request.method === "PUT") {
+    if (payload.op !== "put") {
+      return new Response("token not authorized for PUT", { status: 403 });
+    }
+    if (!request.body) {
+      return new Response("missing request body", { status: 400 });
+    }
+    await env.ARTIFACTS.put(payload.k, request.body, {
+      httpMetadata: { contentType: "application/x-cloudbuild-blobs-lz4" },
+    });
+    return Response.json({ ok: true, key: payload.k });
+  }
+
+  if (request.method === "GET") {
+    if (payload.op !== "get") {
+      return new Response("token not authorized for GET", { status: 403 });
+    }
+    const obj = await env.ARTIFACTS.get(payload.k);
+    if (!obj) {
+      return new Response("pack not found", { status: 404 });
+    }
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/x-cloudbuild-blobs-lz4",
+        "Content-Length": String(obj.size),
+        "Cache-Control": "private, max-age=600",
+      },
+    });
+  }
+
+  return new Response("method not allowed", { status: 405 });
+}

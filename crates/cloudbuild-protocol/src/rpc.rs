@@ -9,6 +9,7 @@ pub mod methods {
     pub const HOST_INFO: &str = "host.info";
     pub const WORKSPACE_DIFF: &str = "workspace.diff";
     pub const BLOB_PUT: &str = "blob.put";
+    pub const BLOB_FETCH_PACKS: &str = "blob.fetch_packs";
     pub const WORKSPACE_APPLY: &str = "workspace.apply";
     pub const EXEC_RUN: &str = "exec.run";
     pub const EXEC_CANCEL: &str = "exec.cancel";
@@ -325,6 +326,23 @@ pub struct ArtifactGetResult {
     pub hash: ContentHash,
     pub len: u64,
     pub mode: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackRef {
+    pub hash: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobFetchPacksParams {
+    pub packs: Vec<PackRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobFetchPacksResult {
+    pub stored_blobs: u64,
+    pub bytes: u64,
 }
 
 #[cfg(test)]

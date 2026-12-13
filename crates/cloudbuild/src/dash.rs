@@ -2426,6 +2426,7 @@ fn draw_transfers_panel(f: &mut ratatui::Frame<'_>, app: &DashApp, area: Rect, f
                     String::new()
                 };
                 let (badge, route_color) = match tr.kind.as_str() {
+                    "sync-r2" => ("R2LZ4", CYAN),
                     "sync-lz4" => ("LZ4  ", CYAN),
                     "artifact-lz4" => ("ART  ", MAGENTA),
                     "rsync-ssh" => ("RSYNC", ACCENT),

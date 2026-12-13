@@ -5,12 +5,12 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use cloudbuild_protocol::{
-    ArtifactGetParams, ArtifactGetResult, BinaryFrame, BlobPutParams, BlobPutResult, ColorMode,
-    ContentHash, DEFAULT_CHUNK_SIZE, ExecCancelParams, ExecOutputParams, ExecRunParams,
-    ExecRunResult, FallbackPolicy, FrameKind, HostInfoResult, JsonRpcMessage, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, NodesListResponse, OutputStream, RelPath, RequestId,
-    RouteConstraints, WorkspaceApplyParams, WorkspaceApplyResult, WorkspaceDiffParams,
-    WorkspaceDiffResult, WorkspaceId, methods,
+    ArtifactGetParams, ArtifactGetResult, BinaryFrame, BlobFetchPacksParams, BlobFetchPacksResult,
+    BlobPutParams, BlobPutResult, ColorMode, ContentHash, DEFAULT_CHUNK_SIZE, ExecCancelParams,
+    ExecOutputParams, ExecRunParams, ExecRunResult, FallbackPolicy, FrameKind, HostInfoResult,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, NodesListResponse,
+    OutputStream, PackRef, RelPath, RequestId, RouteConstraints, WorkspaceApplyParams,
+    WorkspaceApplyResult, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceId, methods,
 };
 use cloudbuild_sync::{find_workspace_root, scan_workspace};
 use futures_util::{SinkExt, StreamExt};
@@ -189,6 +189,19 @@ impl RpcClient {
             req.headers_mut()
                 .insert("X-Cloudbuild-Fallback", HeaderValue::from_static("none"));
         }
+        // Automatically hint the MeshHub to avoid routing back to the local machine unless
+        // no other remote peer or container can satisfy the constraints (RBE + CLI offload).
+        if constraints.node.is_none()
+            && let Some(self_id) = Config::load()
+                .ok()
+                .and_then(|c| c.agent)
+                .and_then(|a| a.name)
+        {
+            req.headers_mut().insert(
+                "X-Cloudbuild-Avoid-Node",
+                HeaderValue::from_str(self_id.as_str())?,
+            );
+        }
 
         let (ws, resp) = match connect_async(req).await {
             Ok(pair) => pair,
@@ -306,6 +319,13 @@ impl RpcClient {
         params: &WorkspaceDiffParams,
     ) -> Result<WorkspaceDiffResult> {
         let id = self.send_request(methods::WORKSPACE_DIFF, params).await?;
+        self.read_response(id).await
+    }
+
+    pub async fn fetch_packs(&mut self, packs: Vec<PackRef>) -> Result<BlobFetchPacksResult> {
+        let id = self
+            .send_request(methods::BLOB_FETCH_PACKS, &BlobFetchPacksParams { packs })
+            .await?;
         self.read_response(id).await
     }
 
@@ -784,6 +804,29 @@ pub async fn run_remote_exec(
             } else {
                 false
             };
+
+            // Cloud / WAN Fast-Path 3 (AUTOMATIC): parallel presigned R2 URL LZ4 packs
+            // (eliminates slow WebSocket file streaming completely!).
+            let bulk_uploaded =
+                if !bulk_uploaded && (uploaded_blobs >= 2 || total_sync_bytes >= 32 * 1024) {
+                    match try_presigned_pack_upload(
+                        host,
+                        &mut rpc,
+                        &scanned.workspace_id,
+                        &target_peer_name,
+                        &diff.missing_blobs,
+                        &scanned.hash_to_path,
+                        total_sync_bytes,
+                        &xfer_id,
+                    )
+                    .await
+                    {
+                        Ok(true) => true,
+                        Ok(false) | Err(_) => false,
+                    }
+                } else {
+                    bulk_uploaded
+                };
 
             if !bulk_uploaded {
                 let label = format!("{} ({uploaded_blobs} files)", scanned.workspace_id.as_str());
@@ -1483,4 +1526,311 @@ fn parse_rsync_transferred_bytes(stats: &str) -> Option<u64> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Cloud / WAN Bulk Sync via Presigned R2 URLs (LZ4-compressed parallel packs)
+// ---------------------------------------------------------------------------
+
+const PRESIGN_PACK_TARGET_RAW_BYTES: usize = 8 * 1024 * 1024; // ~8 MiB raw -> ~2 MiB LZ4 wire per pack
+const PRESIGN_UPLOAD_CONCURRENCY: usize = 6;
+
+struct PreparedPack {
+    hash: String,
+    lz4_bytes: Vec<u8>,
+    raw_bytes: u64,
+    blob_count: usize,
+}
+
+#[derive(Deserialize)]
+struct PresignResponse {
+    packs: Vec<PresignedPackEntry>,
+}
+
+#[derive(Deserialize)]
+struct PresignedPackEntry {
+    hash: String,
+    already_present: bool,
+    put_url: Option<String>,
+    get_url: String,
+}
+
+async fn http_request_url(
+    method: hyper::Method,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Vec<u8>,
+) -> Result<(u16, Bytes)> {
+    let uri: hyper::Uri = url.parse().with_context(|| format!("invalid URL {url}"))?;
+    let scheme = uri.scheme_str().unwrap_or("https");
+    let host = uri.host().context("URL missing host")?.to_owned();
+    let port = uri
+        .port_u16()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .unwrap_or_else(|| format!("{host}:{port}"));
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+
+    let mut builder = hyper::Request::builder()
+        .method(method)
+        .uri(&pq)
+        .header(hyper::header::HOST, &authority)
+        .header(hyper::header::CONTENT_LENGTH, body.len());
+    for (k, v) in headers {
+        builder = builder.header(*k, v.as_str());
+    }
+    let req = builder.body(Full::new(Bytes::from(body)))?;
+
+    let tcp = TcpStream::connect((host.as_str(), port))
+        .await
+        .with_context(|| format!("connecting to {host}:{port}"))?;
+
+    let resp = if scheme == "https" {
+        let connector = native_tls::TlsConnector::new()?;
+        let connector = tokio_native_tls::TlsConnector::from(connector);
+        let tls = connector.connect(&host, tcp).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await?
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await?
+    };
+
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    Ok((status, bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_presigned_pack_upload(
+    host: &HostConfig,
+    rpc: &mut RpcClient,
+    workspace_id: &WorkspaceId,
+    target_peer_name: &str,
+    missing: &[ContentHash],
+    hash_to_path: &BTreeMap<ContentHash, std::path::PathBuf>,
+    total_raw_bytes: u64,
+    xfer_id: &str,
+) -> Result<bool> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::Semaphore;
+
+    let started = std::time::Instant::now();
+    let base_url = host.http_base_url()?;
+    let missing_owned: Vec<(ContentHash, std::path::PathBuf)> = missing
+        .iter()
+        .filter_map(|h| hash_to_path.get(h).map(|p| (*h, p.clone())))
+        .collect();
+    if missing_owned.len() != missing.len() {
+        return Ok(false);
+    }
+
+    // 1. Pack missing blobs into ~8 MiB raw LZ4-compressed packs in a blocking thread.
+    let packs: Vec<PreparedPack> =
+        tokio::task::spawn_blocking(move || -> Result<Vec<PreparedPack>> {
+            let mut out = Vec::new();
+            let mut cur_entries: Vec<(ContentHash, Vec<u8>)> = Vec::new();
+            let mut cur_raw = 0usize;
+
+            let flush = |entries: &mut Vec<(ContentHash, Vec<u8>)>,
+                         raw_acc: &mut usize,
+                         out: &mut Vec<PreparedPack>| {
+                if entries.is_empty() {
+                    return;
+                }
+                let blob_count = entries.len();
+                let raw_bytes = *raw_acc as u64;
+                let mut raw = Vec::with_capacity(4 + blob_count * 36 + *raw_acc);
+                raw.extend_from_slice(&(blob_count as u32).to_le_bytes());
+                for (h, bytes) in entries.drain(..) {
+                    raw.extend_from_slice(h.as_bytes());
+                    raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    raw.extend_from_slice(&bytes);
+                }
+                *raw_acc = 0;
+                let lz4_bytes = lz4_flex::compress_prepend_size(&raw);
+                let hash = blake3::hash(&lz4_bytes).to_hex().to_string();
+                out.push(PreparedPack {
+                    hash,
+                    lz4_bytes,
+                    raw_bytes,
+                    blob_count,
+                });
+            };
+
+            for (h, path) in missing_owned {
+                let bytes = std::fs::read(&path)
+                    .with_context(|| format!("reading {} for pack", path.display()))?;
+                if !cur_entries.is_empty() && cur_raw + bytes.len() > PRESIGN_PACK_TARGET_RAW_BYTES
+                {
+                    flush(&mut cur_entries, &mut cur_raw, &mut out);
+                }
+                cur_raw += bytes.len();
+                cur_entries.push((h, bytes));
+            }
+            flush(&mut cur_entries, &mut cur_raw, &mut out);
+            Ok(out)
+        })
+        .await??;
+
+    if packs.is_empty() {
+        return Ok(true);
+    }
+
+    // 2. Ask the hub for presigned PUT + GET URLs (and R2 dedupe hits!) in one round-trip.
+    let presign_url = format!("{base_url}/sync/presign");
+    let req_body = serde_json::to_vec(&serde_json::json!({
+        "packs": packs.iter().map(|p| serde_json::json!({ "hash": p.hash })).collect::<Vec<_>>()
+    }))?;
+    let mut auth_headers: Vec<(&str, String)> =
+        vec![("content-type", "application/json".to_owned())];
+    if let Some(tok) = host.resolved_token() {
+        auth_headers.push(("authorization", format!("Bearer {tok}")));
+    }
+    if let Some(id) = &host.cf_access_client_id {
+        auth_headers.push(("cf-access-client-id", id.clone()));
+    }
+    if let Some(sec) = &host.cf_access_client_secret {
+        auth_headers.push(("cf-access-client-secret", sec.clone()));
+    }
+    let (status, resp_bytes) =
+        http_request_url(hyper::Method::POST, &presign_url, &auth_headers, req_body).await?;
+    if status != 200 {
+        return Ok(false);
+    }
+    let presigned: PresignResponse = serde_json::from_slice(&resp_bytes)?;
+    if presigned.packs.len() != packs.len() {
+        return Ok(false);
+    }
+
+    let total_packs = packs.len();
+    let total_wire: u64 = packs.iter().map(|p| p.lz4_bytes.len() as u64).sum();
+    let r2_hits = presigned.packs.iter().filter(|p| p.already_present).count();
+
+    emit_local_transfer_bg(TransferRecord {
+        id: xfer_id.to_owned(),
+        ts_epoch_ms: 0,
+        from: "local".to_owned(),
+        to: "r2".to_owned(),
+        kind: "sync-r2".to_owned(),
+        label: format!(
+            "{} ({} files · {} packs, {} wire)",
+            workspace_id.as_str(),
+            missing.len(),
+            total_packs,
+            fmt_bytes_short(total_wire)
+        ),
+        bytes: 0,
+        total_bytes: Some(total_raw_bytes),
+        duration_ms: 0,
+        status: "active".to_owned(),
+    });
+
+    // 3. Upload all non-cached packs 6-way in parallel straight to their presigned PUT URLs.
+    let sem = Arc::new(Semaphore::new(PRESIGN_UPLOAD_CONCURRENCY));
+    let done_raw = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+    let mut pack_refs = Vec::with_capacity(total_packs);
+
+    for (pack, signed) in packs.into_iter().zip(presigned.packs) {
+        pack_refs.push(PackRef {
+            hash: signed.hash,
+            url: signed.get_url,
+        });
+        if signed.already_present {
+            done_raw.fetch_add(pack.raw_bytes, Ordering::Relaxed);
+            continue;
+        }
+        let Some(put_url) = signed.put_url else {
+            return Ok(false);
+        };
+        let permit = Arc::clone(&sem).acquire_owned().await?;
+        let done_counter = Arc::clone(&done_raw);
+        let xid = xfer_id.to_owned();
+        let ws_name = workspace_id.as_str().to_owned();
+        let total_files = missing.len();
+        let pack_raw = pack.raw_bytes;
+        let _pack_blobs = pack.blob_count;
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let (st, body) = http_request_url(
+                hyper::Method::PUT,
+                &put_url,
+                &[(
+                    "content-type",
+                    "application/x-cloudbuild-blobs-lz4".to_owned(),
+                )],
+                pack.lz4_bytes,
+            )
+            .await?;
+            if !(200..300).contains(&st) {
+                bail!(
+                    "presigned PUT failed HTTP {st}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+            let so_far = done_counter.fetch_add(pack_raw, Ordering::Relaxed) + pack_raw;
+            emit_local_transfer_bg(TransferRecord {
+                id: xid,
+                ts_epoch_ms: 0,
+                from: "local".to_owned(),
+                to: "r2".to_owned(),
+                kind: "sync-r2".to_owned(),
+                label: format!(
+                    "{ws_name} ({total_files} files · {total_packs} packs, {} wire)",
+                    fmt_bytes_short(total_wire)
+                ),
+                bytes: so_far,
+                total_bytes: Some(total_raw_bytes),
+                duration_ms: started.elapsed().as_millis() as u64,
+                status: "active".to_owned(),
+            });
+            Ok::<(), anyhow::Error>(())
+        }));
+    }
+
+    for h in handles {
+        h.await??;
+    }
+
+    // 4. Tell the remote container/agent to pull all packs directly from R2 in parallel!
+    let fetch_res = rpc.fetch_packs(pack_refs).await;
+    match fetch_res {
+        Ok(_) => {
+            emit_local_transfer(TransferRecord {
+                id: xfer_id.to_owned(),
+                ts_epoch_ms: 0,
+                from: "local".to_owned(),
+                to: format!("r2->{target_peer_name}"),
+                kind: "sync-r2".to_owned(),
+                label: format!(
+                    "{} ({} files · {} packs, {} wire, {} r2-hit)",
+                    workspace_id.as_str(),
+                    missing.len(),
+                    total_packs,
+                    fmt_bytes_short(total_wire),
+                    r2_hits
+                ),
+                bytes: total_raw_bytes,
+                total_bytes: Some(total_raw_bytes),
+                duration_ms: started.elapsed().as_millis() as u64,
+                status: "done".to_owned(),
+            })
+            .await;
+            Ok(true)
+        }
+        Err(_) => Ok(false),
+    }
 }

@@ -17,13 +17,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json};
 use axum::routing::get;
 use cloudbuild_protocol::{
-    ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BinaryFrame, BlobPutParams, BlobPutResult,
-    ColorMode, ContentHash, DEFAULT_CHUNK_SIZE, DigestFunction, ExecCancelParams, ExecOutputParams,
-    ExecPhase, ExecRunParams, ExecRunResult, ExecStateParams, FrameKind, HostInfoResult,
-    JsonRpcError, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    ManifestEntryKind, OutputStream, PROTOCOL_VERSION, RelPath, RequestId, RunnerKind,
-    WorkspaceApplyParams, WorkspaceApplyResult, WorkspaceDiffParams, WorkspaceDiffResult,
-    WorkspaceId, error_codes, methods,
+    ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BinaryFrame, BlobFetchPacksParams,
+    BlobFetchPacksResult, BlobPutParams, BlobPutResult, ColorMode, ContentHash, DEFAULT_CHUNK_SIZE,
+    DigestFunction, ExecCancelParams, ExecOutputParams, ExecPhase, ExecRunParams, ExecRunResult,
+    ExecStateParams, FrameKind, HostInfoResult, JsonRpcError, JsonRpcMessage, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, ManifestEntryKind, OutputStream, PROTOCOL_VERSION, RelPath,
+    RequestId, RunnerKind, WorkspaceApplyParams, WorkspaceApplyResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, WorkspaceId, error_codes, methods,
 };
 use cloudbuild_sync::{BlobWriter, CasError, CasStore, apply_manifest, hash_file};
 use futures_util::{SinkExt, StreamExt};
@@ -566,6 +566,42 @@ async fn handle_request(ctx: &mut ConnectionContext, req: JsonRpcRequest) {
             ) {
                 send_json(&ctx.out_tx, &resp).await;
             }
+        }
+        methods::BLOB_FETCH_PACKS => {
+            let params: BlobFetchPacksParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INVALID_PARAMS,
+                        e.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let state = Arc::clone(&ctx.state);
+            let out_tx = ctx.out_tx.clone();
+            let req_id = req.id;
+            tokio::spawn(async move {
+                match fetch_and_store_lz4_packs(&state, &params.packs).await {
+                    Ok((stored_blobs, bytes)) => {
+                        if let Ok(resp) = JsonRpcResponse::ok(
+                            req_id,
+                            BlobFetchPacksResult {
+                                stored_blobs,
+                                bytes,
+                            },
+                        ) {
+                            send_json(&out_tx, &resp).await;
+                        }
+                    }
+                    Err(e) => {
+                        send_err(&out_tx, req_id, error_codes::INTERNAL_ERROR, e.to_string()).await;
+                    }
+                }
+            });
         }
         methods::BLOB_PUT => {
             let params: BlobPutParams = match serde_json::from_value(req.params) {
@@ -1465,4 +1501,133 @@ fn detect_host_info(opts: &ServeOptions) -> HostInfoResult {
         tools,
         images: opts.docker_image.iter().cloned().collect(),
     }
+}
+
+async fn http_get_presigned(url: &str) -> Result<Vec<u8>> {
+    use http::{Method, Request, Uri};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let uri: Uri = url
+        .parse()
+        .with_context(|| format!("invalid pack url {url}"))?;
+    let scheme = uri.scheme_str().unwrap_or("https");
+    let host = uri.host().context("pack url missing host")?.to_owned();
+    let port = uri
+        .port_u16()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .unwrap_or_else(|| format!("{host}:{port}"));
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(&pq)
+        .header(http::header::HOST, &authority)
+        .body(Full::new(Bytes::new()))?;
+
+    let tcp = TcpStream::connect((host.as_str(), port))
+        .await
+        .with_context(|| format!("connecting to {host}:{port} for pack download"))?;
+
+    let resp = if scheme == "https" {
+        let connector = native_tls::TlsConnector::new()?;
+        let connector = tokio_native_tls::TlsConnector::from(connector);
+        let tls = connector.connect(&host, tcp).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await?
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await?
+    };
+
+    let status = resp.status();
+    let body = resp.into_body().collect().await?.to_bytes();
+    if !status.is_success() {
+        anyhow::bail!(
+            "pack download HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&body)
+        );
+    }
+    Ok(body.to_vec())
+}
+
+async fn fetch_and_store_lz4_packs(
+    state: &Arc<ServerState>,
+    packs: &[cloudbuild_protocol::PackRef],
+) -> Result<(u64, u64)> {
+    use tokio::sync::Semaphore;
+
+    let sem = Arc::new(Semaphore::new(6));
+    let mut handles = Vec::with_capacity(packs.len());
+
+    for pack in packs {
+        let permit = Arc::clone(&sem).acquire_owned().await?;
+        let st = Arc::clone(state);
+        let url = pack.url.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let compressed = http_get_presigned(&url).await?;
+            let raw = tokio::task::spawn_blocking(move || {
+                lz4_flex::decompress_size_prepended(&compressed)
+                    .map_err(|e| anyhow::anyhow!("lz4 decompress failed: {e}"))
+            })
+            .await??;
+
+            // Unpack `[count:u32 LE][hash:32][len:u32 LE][bytes]...` and verify BLAKE3 into CAS.
+            let stored = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
+                if raw.len() < 4 {
+                    anyhow::bail!("truncated lz4 pack header");
+                }
+                let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+                let mut pos = 4usize;
+                let mut stored_blobs = 0u64;
+                let mut stored_bytes = 0u64;
+                for _ in 0..count {
+                    if pos + 36 > raw.len() {
+                        anyhow::bail!("truncated lz4 pack entry header");
+                    }
+                    let mut hash_bytes = [0u8; 32];
+                    hash_bytes.copy_from_slice(&raw[pos..pos + 32]);
+                    let len =
+                        u32::from_le_bytes(raw[pos + 32..pos + 36].try_into().unwrap()) as usize;
+                    pos += 36;
+                    if pos + len > raw.len() {
+                        anyhow::bail!("truncated lz4 pack entry body");
+                    }
+                    let hash = ContentHash::from_bytes(hash_bytes);
+                    st.put_verified_blob(hash, &raw[pos..pos + len])
+                        .map_err(|e| anyhow::anyhow!("CAS store failed: {e}"))?;
+                    pos += len;
+                    stored_blobs += 1;
+                    stored_bytes += len as u64;
+                }
+                Ok((stored_blobs, stored_bytes))
+            })
+            .await??;
+            Ok::<(u64, u64), anyhow::Error>(stored)
+        }));
+    }
+
+    let mut total_blobs = 0u64;
+    let mut total_bytes = 0u64;
+    for h in handles {
+        let (b, n) = h.await??;
+        total_blobs += b;
+        total_bytes += n;
+    }
+    Ok((total_blobs, total_bytes))
 }

@@ -13,11 +13,12 @@ pub use mesh::{
     OsKind, RelayCapability, RouteConstraints, StorageCapability,
 };
 pub use rpc::{
-    ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BlobPutParams, BlobPutResult, ColorMode,
-    DigestFunction, ExecCancelParams, ExecOutputParams, ExecPhase, ExecRunParams, ExecRunResult,
-    ExecStateParams, HostInfoResult, JsonRpcError, JsonRpcMessage, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, OutputStream, RequestId, RunnerKind, WorkspaceApplyParams,
-    WorkspaceApplyResult, WorkspaceDiffParams, WorkspaceDiffResult, error_codes, methods,
+    ArtifactGetParams, ArtifactGetResult, ArtifactMeta, BlobFetchPacksParams, BlobFetchPacksResult,
+    BlobPutParams, BlobPutResult, ColorMode, DigestFunction, ExecCancelParams, ExecOutputParams,
+    ExecPhase, ExecRunParams, ExecRunResult, ExecStateParams, HostInfoResult, JsonRpcError,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, OutputStream, PackRef,
+    RequestId, RunnerKind, WorkspaceApplyParams, WorkspaceApplyResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, error_codes, methods,
 };
 pub use types::{
     ContentHash, HostName, Manifest, ManifestEntry, ManifestEntryKind, RelPath, ValidationError,
