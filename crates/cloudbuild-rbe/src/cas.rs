@@ -820,8 +820,14 @@ impl CasStore for DiskCasStore {
         }
         let path = self.blob_path("cas", &hash);
         if path.is_file() {
-            Self::touch_mtime(&path);
-            return Ok(());
+            let existing_valid = fs::read(&path)
+                .ok()
+                .is_some_and(|b| verify_bytes_match_digest(digest, &b).is_ok());
+            if existing_valid {
+                Self::touch_mtime(&path);
+                return Ok(());
+            }
+            warn!(hash = %hash, path = %path.display(), "overwriting corrupted CAS blob on disk");
         }
         let len = data.len() as u64;
         self.atomic_write_async(path, data).await?;
@@ -1079,7 +1085,20 @@ impl CasStore for TieredCasStore {
             }
             match tier.store.get_cas(digest).await {
                 Ok(Some(bytes)) => {
-                    verify_bytes_match_digest(digest, &bytes)?;
+                    if let Err(err) = verify_bytes_match_digest(digest, &bytes) {
+                        warn!(
+                            tier = %tier.name,
+                            hash = %digest.hash,
+                            err = %err,
+                            "cache tier returned corrupted CAS blob; continuing waterfall"
+                        );
+                        tier.store.invalidate_cas(digest).await;
+                        tier.mark_failed(&err).await;
+                        if !tier.is_local {
+                            last_remote_err = Some(err);
+                        }
+                        continue;
+                    }
                     tier.mark_ok().await;
                     debug!(tier = %tier.name, hash = %digest.hash, "tiered CAS hit");
                     // Backfill earlier writable tiers (e.g. L3 -> L1 local disk).

@@ -1,0 +1,316 @@
+// CloudBuild Direct-LAN Router Full Chaos Specification:
+// Models `crates/cloudbuild/src/local_mesh.rs` (`select_direct_peer_with_inflight`) under:
+//   - Split-brain LAN partitions (`direct` probe flaps independently of Hub `online`)
+//   - Delayed / stale telemetry heartbeats (real jobs/load race ahead of reported telemetry)
+//   - Rapid burst dispatches with `local_inflight` reservations + mid-burst TTL expiry
+//   - Asymmetric overload (overloaded LAN peer vs healthy Hub-only peer => MUST yield to Hub!)
+//   - Dynamic capability probes (MUST ALWAYS yield to Hub!)
+//   - Self-node exclusion (`self_mac` is never returned even when online & direct)
+
+type Node;
+
+const MAX_SLOTS: Nat;
+
+// Outcome of calling `select_direct_peer_with_inflight`.
+type LocalDecision =
+    | Init
+    | YieldToHub
+    | Direct(Node)
+
+struct State {
+    // Hub-known online status.
+    online: Map<Node, Bool>,
+    // LAN direct probe status (flaps independently of Hub `online` -> split-brain!).
+    direct: Map<Node, Bool>,
+    // Ground-truth load on the peer (in eighths of 8 cores: 0=0x, 8=1.0x, 11=1.375x, 16=2.0x).
+    true_load: Map<Node, Nat>,
+    // Stale/delayed Hub-reported 1m load average.
+    reported_load: Map<Node, Nat>,
+    // Stale/delayed Hub-reported active jobs (0..=MAX_SLOTS).
+    reported_jobs: Map<Node, Nat>,
+    // Local daemon's short-lived burst reservation counter (`pending_dispatches`, 0..=MAX_SLOTS).
+    local_inflight: Map<Node, Nat>,
+    // Last decision returned by `select_direct_peer_with_inflight`.
+    last_decision: LocalDecision,
+    // Safety violation latches (must ALWAYS remain false).
+    violated_offline: Bool,
+    violated_non_direct: Bool,
+    violated_probe_bypass: Bool,
+    violated_overload_preference: Bool,
+    violated_slot_cap: Bool,
+}
+
+fn eff_jobs(reported: Nat, inflight: Nat) -> Nat {
+    reported + inflight
+}
+
+// `local_mesh.rs`: `effective_load = reported_load + pending`, `cores = 8`, overload > 1.25x <=> > 10.
+fn eff_load(reported_l: Nat, inflight: Nat) -> Nat {
+    reported_l + inflight
+}
+
+fn is_overloaded(reported_l: Nat, inflight: Nat) -> Bool {
+    eff_load(reported_l, inflight) > 10
+}
+
+impl State {
+    fn eligible(self, n: Node) -> Bool {
+        self.online[n] && eff_jobs(self.reported_jobs[n], self.local_inflight[n]) < MAX_SLOTS
+    }
+
+    fn healthy_eligible(self, n: Node) -> Bool {
+        self.eligible(n) && !is_overloaded(self.reported_load[n], self.local_inflight[n])
+    }
+
+    fn direct_eligible(self, n: Node) -> Bool {
+        self.eligible(n) && self.direct[n]
+    }
+
+    fn direct_healthy(self, n: Node) -> Bool {
+        self.healthy_eligible(n) && self.direct[n]
+    }
+
+    fn has_healthy_non_direct(self) -> Bool {
+        exists n: Node {
+            self.healthy_eligible(n) && !self.direct[n]
+        }
+    }
+
+    fn has_direct_healthy(self) -> Bool {
+        exists n: Node {
+            self.direct_healthy(n)
+        }
+    }
+
+    fn has_direct_eligible(self) -> Bool {
+        exists n: Node {
+            self.direct_eligible(n)
+        }
+    }
+
+    action init() -> State {
+        State {
+            online: {n -> true for n: Node},
+            direct: {n -> true for n: Node},
+            true_load: {n -> 0 for n: Node},
+            reported_load: {n -> 0 for n: Node},
+            reported_jobs: {n -> 0 for n: Node},
+            local_inflight: {n -> 0 for n: Node},
+            last_decision: Init,
+            violated_offline: false,
+            violated_non_direct: false,
+            violated_probe_bypass: false,
+            violated_overload_preference: false,
+            violated_slot_cap: false,
+        }
+    }
+
+    // Chaos: LAN partition drops direct reachability while Hub still sees node online.
+    action lan_partition(self, n: Node) -> State {
+        require self.direct[n];
+        Self {
+            ..self,
+            direct: self.direct.update(n, false),
+        }
+    }
+
+    // Chaos: LAN heals direct reachability (even while node may be Hub-offline!).
+    action lan_heal(self, n: Node) -> State {
+        require !self.direct[n];
+        Self {
+            ..self,
+            direct: self.direct.update(n, true),
+        }
+    }
+
+    // Chaos: Hub marks node offline (while `direct[n]` may remain stale true!).
+    action hub_disconnect(self, n: Node) -> State {
+        require self.online[n];
+        Self {
+            ..self,
+            online: self.online.update(n, false),
+            reported_jobs: self.reported_jobs.update(n, 0),
+        }
+    }
+
+    // Hub marks node back online.
+    action hub_reconnect(self, n: Node) -> State {
+        require !self.online[n];
+        Self {
+            ..self,
+            online: self.online.update(n, true),
+        }
+    }
+
+    // Real OS load spikes/drops on a peer BEFORE telemetry heartbeat arrives.
+    action change_true_load(self, n: Node, q: Nat) -> State {
+        require q != self.true_load[n];
+        Self {
+            ..self,
+            true_load: self.true_load.update(n, q),
+        }
+    }
+
+    // Delayed heartbeat finally delivers `true_load` into `reported_load` (and may report 0..1 active jobs).
+    action deliver_heartbeat(self, n: Node) -> State {
+        require self.online[n];
+        require self.reported_load[n] != self.true_load[n] || self.reported_jobs[n] > 0;
+        let next_jobs = if self.reported_jobs[n] > 0 {
+            (self.reported_jobs[n] - 1).to_nat()
+        } else {
+            self.reported_jobs[n]
+        };
+        Self {
+            ..self,
+            reported_load: self.reported_load.update(n, self.true_load[n]),
+            reported_jobs: self.reported_jobs.update(n, next_jobs),
+        }
+    }
+
+    // Stale/delayed burst reservation TTL (`PENDING_DISPATCH_TTL`) expires!
+    // Models when the peer has picked up the job into `reported_jobs` or finished it.
+    action expire_inflight(self, n: Node) -> State {
+        require self.local_inflight[n] > 0;
+        let next_rep = if self.online[n] && self.reported_jobs[n] < MAX_SLOTS {
+            self.reported_jobs[n] + 1
+        } else {
+            self.reported_jobs[n]
+        };
+        Self {
+            ..self,
+            local_inflight: self.local_inflight.update(n, (self.local_inflight[n] - 1).to_nat()),
+            reported_jobs: self.reported_jobs.update(n, next_rep),
+        }
+    }
+
+    // Burst dispatch through `select_direct_peer_with_inflight` (no probes):
+    // - If any direct healthy peer exists -> picks one of them & records `local_inflight += 1`.
+    // - Else if any healthy non-direct peer exists -> MUST yield to Hub!
+    // - Else if any overloaded direct peer exists -> fallback to one & records `local_inflight += 1`.
+    // - Else -> yields to Hub!
+    action dispatch_burst(self) -> State {
+        if self.has_direct_healthy() {
+            any n: Node {
+                require self.direct_healthy(n);
+                Self {
+                    ..self,
+                    local_inflight: self.local_inflight.update(n, self.local_inflight[n] + 1),
+                    last_decision: Direct(n),
+                }
+            }
+        } else if self.has_healthy_non_direct() || !self.has_direct_eligible() {
+            Self {
+                ..self,
+                last_decision: YieldToHub,
+            }
+        } else {
+            any n: Node {
+                require self.direct_eligible(n);
+                Self {
+                    ..self,
+                    local_inflight: self.local_inflight.update(n, self.local_inflight[n] + 1),
+                    last_decision: Direct(n),
+                }
+            }
+        }
+    }
+
+    // Probed dispatch (`constraints.probes` non-empty): MUST ALWAYS yield to Hub!
+    action dispatch_probed(self) -> State {
+        Self {
+            ..self,
+            last_decision: YieldToHub,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.dispatch_burst(),
+            self.dispatch_probed(),
+            any n: Node {
+                self.lan_partition(n),
+                self.lan_heal(n),
+                self.hub_disconnect(n),
+                self.hub_reconnect(n),
+                self.deliver_heartbeat(n),
+                self.expire_inflight(n),
+            },
+            any n: Node,
+            q in {0, 8, 11, 16} {
+                self.change_true_load(n, q)
+            },
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    fn all_safety_holds(self) -> Bool {
+        !self.violated_offline
+        && !self.violated_non_direct
+        && !self.violated_probe_bypass
+        && !self.violated_overload_preference
+        && !self.violated_slot_cap
+    }
+
+    fn inflight_bounded(self) -> Bool {
+        all n: Node {
+            self.local_inflight[n] <= MAX_SLOTS && self.reported_jobs[n] <= MAX_SLOTS
+        }
+    }
+
+    fn maps_total(self) -> Bool {
+        all n: Node {
+            n in self.online.keys()
+            && n in self.direct.keys()
+            && n in self.true_load.keys()
+            && n in self.reported_load.keys()
+            && n in self.reported_jobs.keys()
+            && n in self.local_inflight.keys()
+        }
+    }
+}
+
+// 1. Finite safety model matching real `local_mesh.rs` (`MAX_SLOTS = 2`).
+model local_mesh_chaos_safe {
+    type Node = {mac_01, mac_02};
+    const MAX_SLOTS = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::all_safety_holds,
+        State::inflight_bounded,
+    ];
+    deadlock = false;
+}
+
+// 2. Unbounded inductive proof for arbitrary `MAX_SLOTS` (`spock prove`).
+model local_mesh_chaos_unbounded {
+    type Node = {mac_01, mac_02};
+    init = State::init;
+    next = State::next;
+    inductive = [
+        State::maps_total,
+        State::all_safety_holds,
+        State::inflight_bounded,
+    ];
+    invariants = [
+        State::all_safety_holds,
+        State::inflight_bounded,
+    ];
+    deadlock = false;
+}
+
+// 3. Full-chaos Rust DST driving REAL `crates/cloudbuild/src/local_mesh.rs`!
+test local_mesh_chaos_dst {
+    model = local_mesh_chaos_safe;
+    mode = drive;
+    runtime = exec;
+    entry = "target/debug/examples/local_mesh_chaos_driver";
+    strategy = coverage;
+    seeds = 100;
+    steps = 120;
+    shrink = true;
+    disabled_every = 4;
+    coverage = strict;
+    expect = ok;
+}

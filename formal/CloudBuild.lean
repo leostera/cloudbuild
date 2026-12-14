@@ -228,6 +228,7 @@ inductive TierKind where
 
 inductive TierResult where
   | found
+  | corrupt
   | notFound
   | transientErr
   | coolingDown
@@ -244,14 +245,18 @@ inductive CasGetOutcome where
   | transientErr
   deriving Repr, DecidableEq
 
-/-- Exact waterfall semantics of `TieredCasStore::get_cas` (commit `420a38c`):
-    walks tiers in order tracking whether any remote tier failed or was in cooldown. -/
+/-- Exact waterfall semantics of `TieredCasStore::get_cas`:
+    walks tiers in order; corrupted blobs are rejected (never served!), increment the tier's
+    failure streak, mark remote error, and continue the waterfall to later tiers! -/
 def tieredGetLoop (sawRemoteErr : Bool) : List TierProbe → CasGetOutcome
   | [] => if sawRemoteErr then .transientErr else .notFound
   | t :: rest =>
     match t.outcome with
     | .found => .found
     | .notFound => tieredGetLoop sawRemoteErr rest
+    | .corrupt =>
+      let err' := sawRemoteErr || (t.kind == .remote)
+      tieredGetLoop err' rest
     | .transientErr =>
       let err' := sawRemoteErr || (t.kind == .remote)
       tieredGetLoop err' rest
@@ -270,14 +275,15 @@ private theorem tieredGetLoop_true_never_notFound :
     · exact tieredGetLoop_true_never_notFound rest
     · exact tieredGetLoop_true_never_notFound rest
     · exact tieredGetLoop_true_never_notFound rest
+    · exact tieredGetLoop_true_never_notFound rest
 
 /-- Theorem 5 (No False `MISSING` Across Arbitrary Tier Waterfalls):
-    For ANY list of cache tiers `tiers`, if ANY remote tier fails (`transientErr`) or is in
-    `coolingDown`, `tieredGet tiers` NEVER returns `.notFound` (it can only return `.found`
-    from another healthy tier or `.transientErr` -> gRPC `UNAVAILABLE`). -/
+    For ANY list of cache tiers `tiers`, if ANY remote tier fails (`transientErr`), returns
+    corrupted bytes (`corrupt`), or is in `coolingDown`, `tieredGet tiers` NEVER returns
+    `.notFound` (it can only return `.found` from another healthy tier or `.transientErr`). -/
 theorem tiered_get_never_false_missing (tiers : List TierProbe)
     (hRemoteFault : ∃ t ∈ tiers, t.kind = .remote ∧
-      (t.outcome = .transientErr ∨ t.outcome = .coolingDown)) :
+      (t.outcome = .transientErr ∨ t.outcome = .coolingDown ∨ t.outcome = .corrupt)) :
     tieredGet tiers ≠ .notFound := by
   unfold tieredGet
   induction tiers with
@@ -289,15 +295,18 @@ theorem tiered_get_never_false_missing (tiers : List TierProbe)
     cases List.mem_cons.mp hmem with
     | inl hEq =>
       subst hEq
-      cases hout with
-      | inl hErr =>
-        simp [tieredGetLoop, hErr, hkind]
+      rcases hout with hErr | hCool | hCorrupt
+      · simp [tieredGetLoop, hErr, hkind]
         exact tieredGetLoop_true_never_notFound tl
-      | inr hCool =>
-        simp [tieredGetLoop, hCool, hkind]
+      · simp [tieredGetLoop, hCool, hkind]
+        exact tieredGetLoop_true_never_notFound tl
+      · simp [tieredGetLoop, hCorrupt, hkind]
         exact tieredGetLoop_true_never_notFound tl
     | inr hInTl =>
       cases hHd : hd.outcome <;> simp [tieredGetLoop, hHd]
+      · cases hK : hd.kind
+        · change tieredGetLoop false tl ≠ .notFound; exact ih ⟨t, hInTl, hkind, hout⟩
+        · change tieredGetLoop true tl ≠ .notFound; exact tieredGetLoop_true_never_notFound tl
       · exact ih ⟨t, hInTl, hkind, hout⟩
       · cases hK : hd.kind
         · change tieredGetLoop false tl ≠ .notFound; exact ih ⟨t, hInTl, hkind, hout⟩
@@ -305,6 +314,28 @@ theorem tiered_get_never_false_missing (tiers : List TierProbe)
       · cases hK : hd.kind
         · change tieredGetLoop false tl ≠ .notFound; exact ih ⟨t, hInTl, hkind, hout⟩
         · change tieredGetLoop true tl ≠ .notFound; exact tieredGetLoop_true_never_notFound tl
+
+/-- Theorem 8 (Corrupt-Tier Survival / Waterfall Recovery):
+    If an earlier tier (e.g. L1 disk or L2 LAN peer) returns `.corrupt` while a later tier
+    (e.g. L3 R2) holds `.found`, `tieredGet` ALWAYS recovers and returns `.found`! -/
+theorem tiered_get_recovers_past_corrupt_tiers (prefixTiers suffixTiers : List TierProbe)
+    (hNoEarlyHit : ∀ t ∈ prefixTiers, t.outcome ≠ .found) :
+    ∀ b, tieredGetLoop b (prefixTiers ++ ⟨.remote, .found⟩ :: suffixTiers) = .found := by
+  induction prefixTiers with
+  | nil =>
+    intro b
+    simp [tieredGetLoop]
+  | cons hd tl ih =>
+    intro b
+    have hNotFound : hd.outcome ≠ .found := hNoEarlyHit hd List.mem_cons_self
+    have hTl : ∀ t ∈ tl, t.outcome ≠ .found := fun t ht =>
+      hNoEarlyHit t (List.mem_cons_of_mem hd ht)
+    cases hHd : hd.outcome
+    · exact absurd hHd hNotFound
+    · simp [tieredGetLoop, hHd]; exact ih hTl _
+    · simp [tieredGetLoop, hHd]; exact ih hTl _
+    · simp [tieredGetLoop, hHd]; exact ih hTl _
+    · simp [tieredGetLoop, hHd]; exact ih hTl _
 
 /-- `ByteStream.Write` short-circuit predicate (`contains_cas_local`) vs post-write L1 state. -/
 def shouldSkipByteStreamWrite (l1Has : Bool) (_remoteKnownPresent : Bool) : Bool :=

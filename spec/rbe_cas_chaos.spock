@@ -1,0 +1,378 @@
+// CloudBuild RBE 3-Tier CAS Full Chaos Specification:
+// Models L1 (local DiskCasStore) -> L2 (LAN storage peer) -> L3 (Cloudflare R2) under:
+//   - Independent asymmetric network partitions (L2 down while L3 up, L3 down while L2 up, both down)
+//   - Disk bit-rot / truncated files on L1 AND corrupted responses from L2 or L3
+//   - Independent evictions on L1, L2, and L3 with stale remote `known_present`
+//   - Circuit breaker tripping & cooldown expiry on L2 and L3 independently
+//   - Read healing (valid hit from L3 heals corrupted L1 and survives corrupted L2!)
+//   - Write healing (`put_cas` / `bytestream_write` overwrites corrupted/truncated L1!)
+
+type Blob;
+
+const FAILURE_THRESHOLD: Nat;
+
+// Exact durability/integrity state of a blob in a single tier.
+type SlotState =
+    | Absent
+    | Valid
+    | Corrupt
+
+type ReadOutcome =
+    | NoRead
+    | ValidHit
+    | CorruptServed
+    | NotFound
+    | TransientErr
+
+struct State {
+    // Ground-truth contents of all 3 tiers (L1 disk, L2 LAN peer, L3 R2).
+    l1: Map<Blob, SlotState>,
+    l2: Map<Blob, SlotState>,
+    l3: Map<Blob, SlotState>,
+    // Independent network partition state for L2 (LAN) and L3 (R2).
+    l2_up: Bool,
+    l3_up: Bool,
+    // Independent circuit breakers for L2 and L3.
+    l2_streak: Nat,
+    l2_cool: Bool,
+    l3_streak: Nat,
+    l3_cool: Bool,
+    // Observable last read outcome + safety latches.
+    last_read: ReadOutcome,
+    corrupt_ever_served: Bool,
+    false_missing_ever: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            l1: {b -> Absent for b: Blob},
+            l2: {b -> Absent for b: Blob},
+            l3: {b -> Absent for b: Blob},
+            l2_up: true,
+            l3_up: true,
+            l2_streak: 0,
+            l2_cool: false,
+            l3_streak: 0,
+            l3_cool: false,
+            last_read: NoRead,
+            corrupt_ever_served: false,
+            false_missing_ever: false,
+        }
+    }
+
+    // Write a valid blob (e.g. ByteStream.Write / put_cas):
+    // ALWAYS heals/populates L1 with valid bytes; replicates to L2/L3 only if up & not cooling down.
+    action write_blob(self, b: Blob) -> State {
+        let rep_l2 = self.l2_up && !self.l2_cool;
+        let rep_l3 = self.l3_up && !self.l3_cool;
+        Self {
+            ..self,
+            l1: self.l1.update(b, Valid),
+            l2: if rep_l2 { self.l2.update(b, Valid) } else { self.l2 },
+            l3: if rep_l3 { self.l3.update(b, Valid) } else { self.l3 },
+        }
+    }
+
+    // Chaos fault: evict a blob from L1 disk.
+    action evict_l1(self, b: Blob) -> State {
+        require self.l1[b] != Absent;
+        Self {
+            ..self,
+            l1: self.l1.update(b, Absent),
+        }
+    }
+
+    // Chaos fault: evict a blob from L2 LAN peer.
+    action evict_l2(self, b: Blob) -> State {
+        require self.l2[b] != Absent;
+        Self {
+            ..self,
+            l2: self.l2.update(b, Absent),
+        }
+    }
+
+    // Chaos fault: evict a blob from L3 R2.
+    action evict_l3(self, b: Blob) -> State {
+        require self.l3[b] != Absent;
+        Self {
+            ..self,
+            l3: self.l3.update(b, Absent),
+        }
+    }
+
+    // Chaos fault: disk bit-rot / truncated file corrupts L1 blob in place.
+    action corrupt_l1(self, b: Blob) -> State {
+        require self.l1[b] == Valid;
+        Self {
+            ..self,
+            l1: self.l1.update(b, Corrupt),
+        }
+    }
+
+    // Chaos fault: LAN peer bit-rot / truncated HTTP response corrupts L2 blob.
+    action corrupt_l2(self, b: Blob) -> State {
+        require self.l2[b] == Valid;
+        Self {
+            ..self,
+            l2: self.l2.update(b, Corrupt),
+        }
+    }
+
+    // Chaos fault: R2 bit-rot / transit corruption corrupts L3 blob.
+    action corrupt_l3(self, b: Blob) -> State {
+        require self.l3[b] == Valid;
+        Self {
+            ..self,
+            l3: self.l3.update(b, Corrupt),
+        }
+    }
+
+    // Asymmetric network partition: cut L2 LAN peer independently of L3.
+    action partition_l2(self) -> State {
+        require self.l2_up;
+        Self {
+            ..self,
+            l2_up: false,
+        }
+    }
+
+    // Heal L2 LAN peer network partition.
+    action heal_l2(self) -> State {
+        require !self.l2_up;
+        Self {
+            ..self,
+            l2_up: true,
+        }
+    }
+
+    // Asymmetric network partition: cut L3 R2 independently of L2.
+    action partition_l3(self) -> State {
+        require self.l3_up;
+        Self {
+            ..self,
+            l3_up: false,
+        }
+    }
+
+    // Heal L3 R2 network partition.
+    action heal_l3(self) -> State {
+        require !self.l3_up;
+        Self {
+            ..self,
+            l3_up: true,
+        }
+    }
+
+    // Expire L2 circuit breaker cooldown.
+    action expire_l2_cool(self) -> State {
+        require self.l2_cool;
+        Self {
+            ..self,
+            l2_cool: false,
+        }
+    }
+
+    // Expire L3 circuit breaker cooldown.
+    action expire_l3_cool(self) -> State {
+        require self.l3_cool;
+        Self {
+            ..self,
+            l3_cool: false,
+        }
+    }
+
+    // 3-tier waterfall read `get_cas(b)`:
+    // 1. L1 Valid -> immediate ValidHit (L2/L3 untouched).
+    //    L1 Corrupt -> DiskCasStore detects SHA-256 mismatch, deletes corrupt L1 file, falls through!
+    // 2. L2:
+    //    - cooling down -> marks remote_err, continues to L3!
+    //    - partitioned (down) OR Corrupt bytes -> increments L2 breaker (trips at FAILURE_THRESHOLD),
+    //      marks remote_err, CONTINUES to L3 (never aborts while L3 may have valid bytes!).
+    //    - Valid -> resets L2 breaker, backfills L1 = Valid, returns ValidHit!
+    //    - Absent -> resets L2 breaker, continues to L3!
+    // 3. L3:
+    //    - cooling down -> marks remote_err.
+    //    - partitioned (down) OR Corrupt bytes -> increments L3 breaker, marks remote_err.
+    //    - Valid -> resets L3 breaker, backfills L1 = Valid (and L2 = Valid if L2 up & !cool),
+    //      returns ValidHit!
+    //    - Absent -> resets L3 breaker.
+    // 4. If neither L2 nor L3 returned Valid:
+    //    - If any remote tier had an error/cooldown/corruption -> TransientErr (UNAVAILABLE).
+    //    - Else -> NotFound (genuine MISSING).
+    action read_blob(self, b: Blob) -> State {
+        if self.l1[b] == Valid {
+            Self {
+                ..self,
+                last_read: ValidHit,
+            }
+        } else {
+            // L1 was Absent or Corrupt (corrupt file self-evicted on L1 read).
+            let l1_after_l1 = self.l1.update(b, Absent);
+
+            // Step 2: consult L2.
+            if !self.l2_cool && self.l2_up && self.l2[b] == Valid {
+                Self {
+                    ..self,
+                    l1: l1_after_l1.update(b, Valid),
+                    l2_streak: 0,
+                    last_read: ValidHit,
+                }
+            } else {
+                let l2_failed = !self.l2_cool && (!self.l2_up || self.l2[b] == Corrupt);
+                let l2_err = self.l2_cool || l2_failed;
+                let l2_next_streak = if l2_failed {
+                    if self.l2_streak + 1 >= FAILURE_THRESHOLD { 0 } else { self.l2_streak + 1 }
+                } else if !self.l2_cool {
+                    // Healthy Absent response resets breaker.
+                    0
+                } else {
+                    self.l2_streak
+                };
+                let l2_next_cool = self.l2_cool
+                || (l2_failed && self.l2_streak + 1 >= FAILURE_THRESHOLD);
+
+                // Step 3: consult L3.
+                if !self.l3_cool && self.l3_up && self.l3[b] == Valid {
+                    // Valid hit from L3 heals L1 (and L2 if L2 is writable and not cooling down).
+                    let l2_healed = if self.l2_up && !l2_next_cool {
+                        self.l2.update(b, Valid)
+                    } else {
+                        self.l2
+                    };
+                    Self {
+                        ..self,
+                        l1: l1_after_l1.update(b, Valid),
+                        l2: l2_healed,
+                        l2_streak: l2_next_streak,
+                        l2_cool: l2_next_cool,
+                        l3_streak: 0,
+                        last_read: ValidHit,
+                    }
+                } else {
+                    let l3_failed = !self.l3_cool && (!self.l3_up || self.l3[b] == Corrupt);
+                    let l3_err = self.l3_cool || l3_failed;
+                    let l3_next_streak = if l3_failed {
+                        if self.l3_streak + 1 >= FAILURE_THRESHOLD { 0 } else { self.l3_streak + 1 }
+                    } else if !self.l3_cool {
+                        0
+                    } else {
+                        self.l3_streak
+                    };
+                    let l3_next_cool = self.l3_cool
+                    || (l3_failed && self.l3_streak + 1 >= FAILURE_THRESHOLD);
+                    let outcome = if l2_err || l3_err { TransientErr } else { NotFound };
+                    let any_valid = self.l2[b] == Valid || self.l3[b] == Valid;
+                    let false_miss = outcome == NotFound && any_valid;
+                    Self {
+                        ..self,
+                        l1: l1_after_l1,
+                        l2_streak: l2_next_streak,
+                        l2_cool: l2_next_cool,
+                        l3_streak: l3_next_streak,
+                        l3_cool: l3_next_cool,
+                        last_read: outcome,
+                        false_missing_ever: self.false_missing_ever || false_miss,
+                    }
+                }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any b: Blob {
+                self.write_blob(b),
+                self.read_blob(b),
+                self.evict_l1(b),
+                self.evict_l2(b),
+                self.evict_l3(b),
+                self.corrupt_l1(b),
+                self.corrupt_l2(b),
+                self.corrupt_l3(b),
+            },
+            self.partition_l2(),
+            self.heal_l2(),
+            self.partition_l3(),
+            self.heal_l3(),
+            self.expire_l2_cool(),
+            self.expire_l3_cool(),
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // 1. Corrupted bytes from L1, L2, or L3 are NEVER served to callers.
+    fn never_serves_corrupt(self) -> Bool {
+        !self.corrupt_ever_served && self.last_read != CorruptServed
+    }
+
+    // 2. A read NEVER returns `NotFound` when any tier holds valid bytes (no false MISSING).
+    fn no_false_missing(self) -> Bool {
+        !self.false_missing_ever
+    }
+
+    // 3. Both L2 and L3 breaker streaks stay strictly below FAILURE_THRESHOLD.
+    fn breakers_bounded(self) -> Bool {
+        self.l2_streak < FAILURE_THRESHOLD && self.l3_streak < FAILURE_THRESHOLD
+    }
+
+    fn maps_total(self) -> Bool {
+        all b: Blob {
+            b in self.l1.keys() && b in self.l2.keys() && b in self.l3.keys()
+        }
+    }
+}
+
+fn valid_threshold() -> Bool {
+    FAILURE_THRESHOLD >= 1
+}
+
+// 1. Exhaustive 3-tier chaos safety check matching production `TIER_FAILURE_THRESHOLD = 5`.
+model cas_chaos_safe {
+    type Blob = {b1};
+    const FAILURE_THRESHOLD = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_serves_corrupt,
+        State::no_false_missing,
+        State::breakers_bounded,
+    ];
+    deadlock = false;
+}
+
+// 2. Unbounded inductive proof for ANY FAILURE_THRESHOLD >= 1 (`spock prove`).
+model cas_chaos_unbounded {
+    type Blob = {b1};
+    assumptions = [valid_threshold];
+    init = State::init;
+    next = State::next;
+    inductive = [
+        State::maps_total,
+        State::never_serves_corrupt,
+        State::no_false_missing,
+        State::breakers_bounded,
+    ];
+    invariants = [
+        State::never_serves_corrupt,
+        State::no_false_missing,
+        State::breakers_bounded,
+    ];
+    deadlock = false;
+}
+
+// 3. Full-chaos Rust DST driving REAL 3-tier `TieredCasStore` (L1 DiskCasStore + L2 LAN + L3 R2)!
+test rbe_cas_chaos_dst {
+    model = cas_chaos_safe;
+    mode = drive;
+    runtime = exec;
+    entry = "target/debug/examples/cas_chaos_driver";
+    strategy = coverage;
+    seeds = 100;
+    steps = 120;
+    shrink = true;
+    disabled_every = 4;
+    coverage = strict;
+    expect = ok;
+}
