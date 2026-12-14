@@ -63,6 +63,7 @@ export interface ContainerHandle {
 }
 
 export interface WorkerEnv extends AuthEnv {
+  ASSETS?: Fetcher;
   BUILD_BOX: DurableObjectNamespace<BuildBox>;
   MESH_HUB?: DurableObjectNamespace<MeshHub>;
   JOB_HUB?: DurableObjectNamespace<JobHub>;

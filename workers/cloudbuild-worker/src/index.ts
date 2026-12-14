@@ -60,7 +60,14 @@ export default {
       request.method === "GET" &&
       (url.pathname === "/" ||
         url.pathname === "/ui" ||
-        url.pathname.startsWith("/ui/"));
+        url.pathname.startsWith("/ui/") ||
+        url.pathname === "/nodes" ||
+        url.pathname === "/cache" ||
+        url.pathname === "/settings" ||
+        url.pathname === "/mcp-info" ||
+        url.pathname.startsWith("/assets/") ||
+        url.pathname.startsWith("/fonts/") ||
+        url.pathname === "/favicon.svg");
     const isControlApi = url.pathname.startsWith("/api/control/");
     const isVfsApi = !isControlApi && url.pathname.startsWith("/api/");
     const isWs = url.pathname === "/ws";
@@ -100,6 +107,13 @@ export default {
     }
 
     if (isDashboard) {
+      if (env.ASSETS) {
+        const res = await env.ASSETS.fetch(request);
+        if (res.status === 404 && !url.pathname.includes(".")) {
+          return env.ASSETS.fetch(new Request(new URL("/index.html", url), request));
+        }
+        return res;
+      }
       return renderDashboardResponse(request, env);
     }
 

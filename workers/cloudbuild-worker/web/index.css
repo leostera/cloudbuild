@@ -1,0 +1,116 @@
+@import "tailwindcss";
+@import "@cloudflare/kumo/styles";
+@source "../node_modules/@cloudflare/kumo/dist/**/*.{js,jsx,ts,tsx}";
+
+@font-face {
+  font-family: "Bricolage";
+  src: url("/fonts/bricolage.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+}
+
+:root,
+[data-mode="light"] {
+  color-scheme: light;
+  --cb-paper: #fafafa;
+  --cb-surface: #ffffff;
+  --cb-sidebar: #f4f4f5;
+  --cb-sidebar-hover: #ebebee;
+  --cb-sidebar-active: #e4e4e7;
+  --cb-row-selected: #f4f4f5;
+  --cb-ink: #111315;
+  --cb-ink-2: #52525b;
+  --cb-ink-3: #71717a;
+  --cb-hair: #e4e4e7;
+  --cb-hair-strong: #d4d4d8;
+  --cb-brand: #3b6f99;
+  --cb-brand-deep: #2c5577;
+  --cb-term-bg: #111315;
+  --cb-term-head: #181a1e;
+  --cb-term-border: #272a30;
+  --cb-term-ink: #eceef0;
+  --cb-term-dim: #8b909a;
+  --font-display: "Bricolage", ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif;
+
+  --color-kumo-brand: #3b6f99;
+  --color-kumo-canvas: #fafafa;
+  --color-kumo-base: #ffffff;
+  --color-kumo-elevated: #f4f4f5;
+  --color-kumo-hairline: #e4e4e7;
+  --color-kumo-default: #111315;
+  --color-kumo-subtle: #52525b;
+}
+
+[data-mode="dark"] {
+  color-scheme: dark;
+  --cb-paper: #0e0f11;
+  --cb-surface: #141619;
+  --cb-sidebar: #111215;
+  --cb-sidebar-hover: #1b1d22;
+  --cb-sidebar-active: #23262d;
+  --cb-row-selected: #1b1d22;
+  --cb-ink: #f4f4f5;
+  --cb-ink-2: #a1a1aa;
+  --cb-ink-3: #71717a;
+  --cb-hair: #262930;
+  --cb-hair-strong: #353942;
+  --cb-brand: #6ea8d8;
+  --cb-brand-deep: #90c2ea;
+  --cb-term-bg: #0c0d0f;
+  --cb-term-head: #131518;
+  --cb-term-border: #23262d;
+  --cb-term-ink: #eceef0;
+  --cb-term-dim: #8b909a;
+
+  --color-kumo-brand: #6ea8d8;
+  --color-kumo-canvas: #0e0f11;
+  --color-kumo-base: #141619;
+  --color-kumo-elevated: #1b1d22;
+  --color-kumo-hairline: #262930;
+  --color-kumo-default: #f4f4f5;
+  --color-kumo-subtle: #a1a1aa;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
+
+  .cb-body {
+    background: var(--cb-paper);
+    color: var(--cb-ink);
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+  }
+
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.cb-wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--cb-ink);
+  line-height: 1;
+}
+
+.cb-term {
+  background: var(--cb-term-bg);
+  color: var(--cb-term-ink);
+  border-color: var(--cb-term-border);
+}
+
+.cb-term-head {
+  background: var(--cb-term-head);
+  border-color: var(--cb-term-border);
+  color: var(--cb-term-dim);
+}

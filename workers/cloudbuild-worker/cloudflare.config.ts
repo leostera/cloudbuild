@@ -32,7 +32,15 @@ const buildBoxContainer = defineContainer({
   },
 });
 
-const env: Record<string, ReturnType<typeof bindings.text> | ReturnType<typeof bindings.durableObject> | ReturnType<typeof bindings.r2> | ReturnType<typeof bindings.worker>> = {
+const env: Record<
+  string,
+  | ReturnType<typeof bindings.assets>
+  | ReturnType<typeof bindings.text>
+  | ReturnType<typeof bindings.durableObject>
+  | ReturnType<typeof bindings.r2>
+  | ReturnType<typeof bindings.worker>
+> = {
+  ASSETS: bindings.assets(),
   BUILD_BOX: bindings.durableObject({ worker: "cloudbuild", exportName: "BuildBox" }),
   MESH_HUB: bindings.durableObject({ worker: "cloudbuild", exportName: "MeshHub" }),
   JOB_HUB: bindings.durableObject({ worker: "cloudbuild", exportName: "JobHub" }),
@@ -64,6 +72,23 @@ export default defineConfig({
     // Security: never expose an unauthenticated workers.dev or preview URL.
     workersDev: false,
     previewUrls: false,
+    assets: {
+      notFoundHandling: "single-page-application",
+      runWorkerFirst: [
+        "/health",
+        "/healthz",
+        "/ws",
+        "/api/*",
+        "/jobs",
+        "/jobs/*",
+        "/mesh/*",
+        "/mcp",
+        "/mcp/*",
+        "/sync/*",
+        "/cas/*",
+        "/ac/*",
+      ],
+    },
     observability: { enabled: true },
     ...(local.domains ? { domains: local.domains } : {}),
     exports: {
