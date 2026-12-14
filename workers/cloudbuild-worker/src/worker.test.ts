@@ -259,6 +259,57 @@ describe("mesh router", () => {
       expect(decision.reason).toContain("ios-signing");
     }
   });
+
+  test("prefers idle peer over overloaded warm peer and falls back when all peers are overloaded", () => {
+    const now = Date.now();
+    const [mac, linux] = sampleNodes(now);
+    const busyWarm = {
+      ...mac!,
+      node_id: "mac-01",
+      capabilities: { ...mac!.capabilities, cpu_cores: 20, max_concurrency: 12 },
+      telemetry: {
+        ...mac!.telemetry!,
+        load_avg_1m: 32, // 1.6x cores -> overloaded
+        active_jobs: 1,
+        warm_workspaces: ["hot-ws"],
+      },
+    };
+    const idlePeer = {
+      ...linux!,
+      node_id: "mac-02",
+      capabilities: {
+        ...mac!.capabilities,
+        node_id: "mac-02",
+        cpu_cores: 10,
+        max_concurrency: 6,
+      },
+      telemetry: {
+        ...mac!.telemetry!,
+        load_avg_1m: 0.4,
+        active_jobs: 0,
+        warm_workspaces: [],
+      },
+    };
+
+    const parsed = parseConstraintsFromHeaders(new Headers({ "X-Cloudbuild-Os": "macos" }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    // Idle peer beats overloaded warm peer.
+    const d1 = routeBuild(parsed.constraints, "hot-ws", [busyWarm, idlePeer], now);
+    expect(d1.kind).toBe("agent");
+    if (d1.kind === "agent") {
+      expect(d1.node_id).toBe("mac-02");
+    }
+
+    // If ONLY the overloaded peer is available, still falls back cleanly instead of rejecting.
+    const d2 = routeBuild(parsed.constraints, "hot-ws", [busyWarm], now);
+    expect(d2.kind).toBe("agent");
+    if (d2.kind === "agent") {
+      expect(d2.node_id).toBe("mac-01");
+      expect(d2.reason).toContain("overloaded fallback");
+    }
+  });
 });
 
 describe("/mcp + KeystoneDB metadata", () => {

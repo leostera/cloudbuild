@@ -563,11 +563,31 @@ export function nodeSatisfiesConstraints(
   return { ok: true };
 }
 
+/**
+ * Soft overload threshold (`load_avg_1m / cpu_cores`). Nodes above this ratio are deprioritized
+ * behind healthy peers and only selected as a fallback when no healthy eligible node is available.
+ */
+export const OVERLOAD_LOAD_RATIO = 1.25;
+
+export function nodeLoadRatio(node: LiveNodeView): number {
+  const cores = Math.max(1, node.capabilities.cpu_cores);
+  const load = Math.max(0, node.telemetry?.load_avg_1m ?? 0);
+  return load / cores;
+}
+
+export function isNodeOverloaded(node: LiveNodeView): boolean {
+  return nodeLoadRatio(node) > OVERLOAD_LOAD_RATIO;
+}
+
 export function scoreNode(node: LiveNodeView, workspaceId: string): number {
   const cap = node.capabilities;
   const tel = node.telemetry;
 
-  const warmBonus = tel?.warm_workspaces.includes(workspaceId) ? 50 : 0;
+  const loadRatio = nodeLoadRatio(node);
+  // CPU headroom dominates routing: idle nodes earn +45, busy nodes drop linearly to 0 at 100%
+  // load, and overloaded nodes (load > cores) take a steep negative penalty up to -120.
+  const cpuScore =
+    loadRatio <= 1 ? 45 * (1 - loadRatio) : -40 * Math.min(loadRatio - 1, 3);
 
   const maxConc = Math.max(1, cap.max_concurrency);
   const activeJobs = tel?.active_jobs ?? 0;
@@ -577,11 +597,12 @@ export function scoreNode(node: LiveNodeView, workspaceId: string): number {
   const freeRam = tel?.free_memory_mb ?? totalRam * 0.5;
   const memScore = 15 * clamp01(freeRam / totalRam);
 
-  const cores = Math.max(1, cap.cpu_cores);
-  const load = tel?.load_avg_1m ?? 0;
-  const cpuScore = 10 * clamp01(1 - load / cores);
+  // Warm workspace affinity breaks ties among healthy nodes, but never pins new work onto a
+  // saturated host (>80% CPU load).
+  const warmBonus =
+    loadRatio <= 0.8 && tel?.warm_workspaces.includes(workspaceId) ? 15 : 0;
 
-  return Math.round((warmBonus + slotScore + memScore + cpuScore) * 100) / 100;
+  return Math.round((cpuScore + slotScore + memScore + warmBonus) * 100) / 100;
 }
 
 export function canUseContainerFallback(constraints: RouteConstraints): {
@@ -648,19 +669,23 @@ export function routeBuild(
     const lastResort = avoid ? eligible.filter((e) => e.node.node_id === avoid) : [];
 
     if (preferred.length > 0) {
-      preferred.sort((a, b) => {
+      // Soft-exclude overloaded peers (load / cores > 1.25) whenever any healthy peer is free.
+      const healthy = preferred.filter((e) => !isNodeOverloaded(e.node));
+      const pool = healthy.length > 0 ? healthy : preferred;
+      pool.sort((a, b) => {
         if (b.score !== a.score) return b.score - a.score;
         return a.node.node_id.localeCompare(b.node.node_id);
       });
-      const best = preferred[0]!;
+      const best = pool[0]!;
       const warm = best.node.telemetry?.warm_workspaces.includes(workspaceId)
         ? " (warm workspace)"
         : "";
+      const loadNote = isNodeOverloaded(best.node) ? " (overloaded fallback)" : "";
       return {
         kind: "agent",
         node_id: best.node.node_id,
         score: best.score,
-        reason: `selected mesh node ${best.node.node_id} score=${best.score}${warm}`,
+        reason: `selected mesh node ${best.node.node_id} score=${best.score}${warm}${loadNote}`,
       };
     }
 

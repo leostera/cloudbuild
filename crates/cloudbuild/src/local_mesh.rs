@@ -4,7 +4,7 @@
 //! `exec`, `-- <cmd>`, `cargo cloud`) skip cold Cloudflare TLS handshakes and WAN hairpins
 //! whenever a matching peer is directly reachable on LAN / Tailscale!
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -42,6 +42,11 @@ const PEER_PROBE_TIMEOUT_MS: u64 = 450;
 const MAX_EVENT_HISTORY: usize = 250;
 const MAX_TRANSFER_HISTORY: usize = 120;
 const DAEMON_METRICS_WINDOW: usize = 120;
+/// Short reservation window covering the gap between direct LAN dispatch and the next hub
+/// telemetry poll so concurrent bursts (`bazel --jobs=32`) spread immediately across peers.
+const PENDING_DISPATCH_TTL: Duration = Duration::from_secs(2);
+/// Soft overload threshold (`effective_load / cpu_cores`) matching `mesh-router.ts`.
+const OVERLOAD_LOAD_RATIO: f64 = 1.25;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferRecord {
@@ -318,6 +323,8 @@ struct HotState {
     events: VecDeque<MeshEvent>,
     transfers: VecDeque<TransferRecord>,
     metrics: DaemonMetrics,
+    /// Short-lived local dispatch timestamps per node to spread bursts before the next heartbeat.
+    pending_dispatches: HashMap<String, Vec<Instant>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -843,29 +850,51 @@ async fn handle_local_route(
     State(state): State<ControlState>,
     Json(req): Json<LocalRouteRequest>,
 ) -> impl IntoResponse {
-    let guard = state.hot.read().await;
+    let mut guard = state.hot.write().await;
+    let now = Instant::now();
+    // Prune expired burst reservations and build the current in-flight counts per node.
+    let mut inflight: HashMap<String, u32> = HashMap::new();
+    guard.pending_dispatches.retain(|node_id, times| {
+        times.retain(|t| now.saturating_duration_since(*t) < PENDING_DISPATCH_TTL);
+        if !times.is_empty() {
+            inflight.insert(node_id.clone(), times.len() as u32);
+            true
+        } else {
+            false
+        }
+    });
+
     let Some(snap) = &guard.nodes else {
         return Json(LocalRouteResponse::Hub);
     };
-    let decision = select_direct_peer(
+    let decision = select_direct_peer_with_inflight(
         &snap.nodes,
         &snap.direct_peers,
         &req.constraints,
         req.workspace_id.as_deref(),
         state.self_node_id.as_deref(),
+        &inflight,
     );
     match decision {
-        Some(hit) => Json(LocalRouteResponse::Direct {
-            node_id: hit.node_id,
-            ws_url: hit.ws_url,
-            latency_ms: hit.latency_ms,
-        }),
+        Some(hit) => {
+            guard
+                .pending_dispatches
+                .entry(hit.node_id.clone())
+                .or_default()
+                .push(now);
+            Json(LocalRouteResponse::Direct {
+                node_id: hit.node_id,
+                ws_url: hit.ws_url,
+                latency_ms: hit.latency_ms,
+            })
+        }
         None => Json(LocalRouteResponse::Hub),
     }
 }
 
-/// Deterministic capability-safe router matching `workers/cloudbuild-worker/src/mesh-router.ts`,
-/// returning a direct LAN WebSocket URL ONLY when the winning online node is LAN-direct reachable.
+/// Deterministic capability-safe, load-aware router matching
+/// `workers/cloudbuild-worker/src/mesh-router.ts`, returning a direct LAN WebSocket URL ONLY when
+/// the winning online node is LAN-direct reachable.
 pub fn select_direct_peer(
     nodes: &[NodeSummary],
     direct_peers: &BTreeMap<String, DirectPeerProbe>,
@@ -873,7 +902,27 @@ pub fn select_direct_peer(
     workspace_id: Option<&str>,
     self_node_id: Option<&str>,
 ) -> Option<DirectRouteHit> {
-    let mut best: Option<(&NodeSummary, &DirectPeerProbe, i64)> = None;
+    select_direct_peer_with_inflight(
+        nodes,
+        direct_peers,
+        constraints,
+        workspace_id,
+        self_node_id,
+        &HashMap::new(),
+    )
+}
+
+pub fn select_direct_peer_with_inflight(
+    nodes: &[NodeSummary],
+    direct_peers: &BTreeMap<String, DirectPeerProbe>,
+    constraints: &RouteConstraints,
+    workspace_id: Option<&str>,
+    self_node_id: Option<&str>,
+    local_inflight: &HashMap<String, u32>,
+) -> Option<DirectRouteHit> {
+    let mut direct_healthy: Vec<(&NodeSummary, &DirectPeerProbe, i64)> = Vec::new();
+    let mut direct_overloaded: Vec<(&NodeSummary, &DirectPeerProbe, i64)> = Vec::new();
+    let mut has_healthy_non_direct = false;
 
     for node in nodes {
         if !node.online {
@@ -931,45 +980,90 @@ pub fn select_direct_peer(
         if !versions_ok {
             continue;
         }
-        let active_jobs = node.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
+
+        let pending = local_inflight
+            .get(node.node_id.as_str())
+            .copied()
+            .unwrap_or(0);
+        let reported_jobs = node.telemetry.as_ref().map(|t| t.active_jobs).unwrap_or(0);
+        let effective_jobs = reported_jobs.saturating_add(pending);
         let max_c = node.capabilities.max_concurrency.max(1);
-        if active_jobs >= max_c {
+        if effective_jobs >= max_c {
             continue;
         }
 
-        // Only eligible for direct LAN fast path if we have a verified `direct: true` probe.
-        let Some(probe) = direct_peers.get(node.node_id.as_str()) else {
-            continue;
-        };
-        if !probe.direct {
-            continue;
-        }
-
-        // Score: warm workspace affinity > free slots > free RAM > CPU cores > lower LAN latency.
-        let mut score: i64 = 0;
-        if let Some(ws) = workspace_id
-            && let Some(t) = &node.telemetry
-            && t.warm_workspaces.iter().any(|w| w.as_str() == ws)
-        {
-            score += 50_000;
-        }
-        let free_slots = (max_c.saturating_sub(active_jobs)) as i64;
-        score += free_slots * 1_000;
-        let free_ram_gb = node
+        let cores = node.capabilities.cpu_cores.max(1) as f64;
+        let reported_load = node
             .telemetry
             .as_ref()
-            .map(|t| (t.free_memory_mb / 1024) as i64)
-            .unwrap_or(0);
-        score += free_ram_gb * 10;
-        score += (node.capabilities.cpu_cores as i64) * 5;
-        score -= (probe.latency_ms as i64).min(500);
+            .map(|t| t.load_avg_1m.max(0.0) as f64)
+            .unwrap_or(0.0);
+        let effective_load = reported_load + (pending as f64);
+        let load_ratio = effective_load / cores;
+        let overloaded = load_ratio > OVERLOAD_LOAD_RATIO;
 
-        if best.map(|(_, _, s)| score > s).unwrap_or(true) {
-            best = Some((node, probe, score));
+        // Only eligible for direct LAN fast path if we have a verified `direct: true` probe.
+        let Some(probe) = direct_peers.get(node.node_id.as_str()).filter(|p| p.direct) else {
+            if !overloaded {
+                has_healthy_non_direct = true;
+            }
+            continue;
+        };
+
+        // Load-first score matching `mesh-router.ts` (scaled by 100):
+        //   CPU headroom: +4500 idle -> 0 at 100% -> -4000 * min(load_ratio - 1, 3) when overloaded
+        //   Free slots:   +2500 * (free_slots / max_c)
+        //   Free RAM:     +1500 * (free_ram / total_ram)
+        //   Warm cache:   +1500 only when load_ratio <= 0.8 (never pins work onto a saturated box)
+        //   LAN latency:  -(latency_ms * 2).min(500) tie-breaker
+        let cpu_score = if load_ratio <= 1.0 {
+            (4_500.0 * (1.0 - load_ratio)) as i64
+        } else {
+            (-4_000.0 * (load_ratio - 1.0).min(3.0)) as i64
+        };
+        let free_slots = max_c.saturating_sub(effective_jobs) as f64;
+        let slot_score = (2_500.0 * (free_slots / max_c as f64)) as i64;
+        let total_ram = node.capabilities.total_memory_mb.max(1) as f64;
+        let free_ram = node
+            .telemetry
+            .as_ref()
+            .map(|t| t.free_memory_mb as f64)
+            .unwrap_or(total_ram * 0.5);
+        let mem_score = (1_500.0 * (free_ram / total_ram).clamp(0.0, 1.0)) as i64;
+        let is_warm = workspace_id.is_some_and(|ws| {
+            node.telemetry
+                .as_ref()
+                .is_some_and(|t| t.warm_workspaces.iter().any(|w| w.as_str() == ws))
+        });
+        let warm_score = if load_ratio <= 0.8 && is_warm {
+            1_500
+        } else {
+            0
+        };
+        let latency_penalty = ((probe.latency_ms as i64) * 2).min(500);
+        let score = cpu_score + slot_score + mem_score + warm_score - latency_penalty;
+
+        if overloaded {
+            direct_overloaded.push((node, probe, score));
+        } else {
+            direct_healthy.push((node, probe, score));
         }
     }
 
-    let (node, probe, _) = best?;
+    // If every direct LAN peer is overloaded, yield to the Hub when a healthy non-direct peer exists.
+    let mut pool = if !direct_healthy.is_empty() {
+        direct_healthy
+    } else if has_healthy_non_direct {
+        return None;
+    } else {
+        direct_overloaded
+    };
+    pool.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.node_id.as_str().cmp(b.0.node_id.as_str()))
+    });
+
+    let (node, probe, _) = pool.first().copied()?;
     let ws_base = probe
         .base_url
         .strip_prefix("http://")
@@ -1246,5 +1340,79 @@ mod tests {
             ..Default::default()
         };
         assert!(select_direct_peer(&nodes, &probes, &c_ios, None, Some("dev-laptop")).is_none());
+    }
+
+    #[test]
+    fn direct_router_prefers_lower_load_and_spreads_bursts() {
+        let mut busy_mac = mk_node("mac-01", OsKind::Macos, false, &["rust"]);
+        busy_mac.capabilities.cpu_cores = 20;
+        busy_mac.capabilities.max_concurrency = 12;
+        if let Some(t) = busy_mac.telemetry.as_mut() {
+            t.load_avg_1m = 30.0; // overloaded (1.5x cores)
+            t.warm_workspaces = vec![WorkspaceId::parse("rbe-slot-0").unwrap()];
+        }
+
+        let mut idle_mac = mk_node("mac-02", OsKind::Macos, false, &["rust"]);
+        idle_mac.capabilities.cpu_cores = 10;
+        idle_mac.capabilities.max_concurrency = 6;
+        if let Some(t) = idle_mac.telemetry.as_mut() {
+            t.load_avg_1m = 0.5;
+        }
+
+        let mut probes = BTreeMap::new();
+        for (id, ip) in [
+            ("mac-01", "10.0.0.11"),
+            ("mac-02", "10.0.0.13"),
+        ] {
+            probes.insert(
+                id.to_owned(),
+                DirectPeerProbe {
+                    base_url: format!("http://{ip}:9876"),
+                    latency_ms: 15,
+                    direct: true,
+                    storage: true,
+                    relay: true,
+                },
+            );
+        }
+
+        let c_mac = RouteConstraints {
+            os: Some(OsKind::Macos),
+            ..Default::default()
+        };
+
+        // Even with a warm workspace and more slots, overloaded mac-01 loses to idle mac-02!
+        let hit = select_direct_peer(
+            &[busy_mac.clone(), idle_mac.clone()],
+            &probes,
+            &c_mac,
+            Some("rbe-slot-0"),
+            Some("dev-laptop"),
+        )
+        .unwrap();
+        assert_eq!(hit.node_id, "mac-02");
+
+        // When both peers are idle, consecutive burst dispatches spread across both peers via inflight reservations!
+        if let Some(t) = busy_mac.telemetry.as_mut() {
+            t.load_avg_1m = 0.5;
+            t.warm_workspaces.clear();
+        }
+        let mut inflight = HashMap::new();
+        let mut picked = Vec::new();
+        for _ in 0..4 {
+            let h = select_direct_peer_with_inflight(
+                &[busy_mac.clone(), idle_mac.clone()],
+                &probes,
+                &c_mac,
+                None,
+                Some("dev-laptop"),
+                &inflight,
+            )
+            .unwrap();
+            *inflight.entry(h.node_id.clone()).or_insert(0) += 1;
+            picked.push(h.node_id);
+        }
+        assert!(picked.iter().any(|n| n == "mac-01"));
+        assert!(picked.iter().any(|n| n == "mac-02"));
     }
 }
