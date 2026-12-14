@@ -1202,6 +1202,21 @@ fn detect_macos_sdkroot() -> Option<&'static str> {
     static SDKROOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SDKROOT
         .get_or_init(|| {
+            // Prefer the versionless `MacOSX.sdk` symlink over version-pinned paths like
+            // `MacOSX26.2.sdk` / `MacOSX26.5.sdk` so Cargo build scripts (e.g. `platform-macos`)
+            // emit host-portable `-Lnative=.../SDKs/MacOSX.sdk/usr/lib/swift` paths that remain
+            // valid when a downstream Bazel link action runs on a different macOS peer!
+            if let Some(dev_dir) = detect_macos_developer_dir() {
+                for rel in [
+                    "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                    "SDKs/MacOSX.sdk",
+                ] {
+                    let candidate = Path::new(dev_dir).join(rel);
+                    if candidate.is_dir() {
+                        return Some(candidate.to_string_lossy().into_owned());
+                    }
+                }
+            }
             if let Ok(out) = std::process::Command::new("xcrun")
                 .args(["--sdk", "macosx", "--show-sdk-path"])
                 .output()
@@ -1209,6 +1224,12 @@ fn detect_macos_sdkroot() -> Option<&'static str> {
             {
                 let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                 if !p.is_empty() && Path::new(&p).is_dir() {
+                    if let Some(parent) = Path::new(&p).parent() {
+                        let unversioned = parent.join("MacOSX.sdk");
+                        if unversioned.is_dir() {
+                            return Some(unversioned.to_string_lossy().into_owned());
+                        }
+                    }
                     return Some(p);
                 }
             }
