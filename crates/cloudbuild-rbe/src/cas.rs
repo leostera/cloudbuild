@@ -900,7 +900,7 @@ impl CacheTier {
         }
     }
 
-    async fn is_cooling_down(&self) -> bool {
+    pub async fn is_cooling_down(&self) -> bool {
         if self.is_local {
             return false;
         }
@@ -909,6 +909,17 @@ impl CacheTier {
             Some(until) => Instant::now() < until,
             None => false,
         }
+    }
+
+    pub async fn clear_cooldown(&self) {
+        if self.is_local {
+            return;
+        }
+        *self.cooldown_until.write().await = None;
+    }
+
+    pub fn failure_streak(&self) -> u32 {
+        self.consecutive_failures.load(Ordering::Acquire)
     }
 
     async fn mark_failed(&self, err: &anyhow::Error) {

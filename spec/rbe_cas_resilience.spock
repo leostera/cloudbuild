@@ -1,0 +1,313 @@
+// CloudBuild RBE Tiered CAS Resilience (commit 420a38c):
+// Formally models L1 local disk + L3 remote R2 CAS with transient 502s, consecutive-failure
+// circuit breaker cooldown, `known_present` cache invalidation, `contains_cas_local` for
+// `ByteStream.Write`, and `UNAVAILABLE` vs `MISSING` error semantics.
+
+type Blob;
+
+const FAILURE_THRESHOLD: Nat;
+const ERR_ON_REMOTE_FAILURE: Bool;
+const LOCAL_WRITE_CHECK: Bool;
+
+type GetOutcome =
+    | NoRead
+    | Found
+    | NotFound
+    | TransientErr
+
+struct State {
+    // True durable presence in L1 (local DiskCasStore) and L3 (remote R2).
+    l1_has: Map<Blob, Bool>,
+    l3_has: Map<Blob, Bool>,
+    // Client-side memoized presence cache on remote HttpR2Cas (`known_present`).
+    known_present: Map<Blob, Bool>,
+    // Remote tier health & circuit breaker state.
+    remote_healthy: Bool,
+    fail_streak: Nat,
+    in_cooldown: Bool,
+    // Observable outcome of the last `get_cas` call.
+    last_get: GetOutcome,
+    // Safety latches: set true if an adversarial bug occurs.
+    false_missing_occurred: Bool,
+    write_skipped_l1: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            l1_has: {b -> false for b: Blob},
+            l3_has: {b -> false for b: Blob},
+            known_present: {b -> false for b: Blob},
+            remote_healthy: true,
+            fail_streak: 0,
+            in_cooldown: false,
+            last_get: NoRead,
+            false_missing_occurred: false,
+            write_skipped_l1: false,
+        }
+    }
+
+    // Direct PUT to L1 + best-effort replication to L3 when healthy and not cooling down.
+    action put_blob(self, b: Blob) -> State {
+        require !self.l1_has[b];
+        let replicate_ok = self.remote_healthy && !self.in_cooldown;
+        Self {
+            ..self,
+            l1_has: self.l1_has.update(b, true),
+            l3_has: if replicate_ok { self.l3_has.update(b, true) } else { self.l3_has },
+            known_present:
+                if replicate_ok { self.known_present.update(b, true) } else { self.known_present },
+        }
+    }
+
+    // L1 disk LRU evicts a blob (L3 may still hold it, and `known_present` may remain true).
+    action evict_l1(self, b: Blob) -> State {
+        require self.l1_has[b];
+        Self {
+            ..self,
+            l1_has: self.l1_has.update(b, false),
+        }
+    }
+
+    // Remote R2 loses/expires a blob while client `known_present` stays stale.
+    action remote_evict(self, b: Blob) -> State {
+        require self.l3_has[b];
+        Self {
+            ..self,
+            l3_has: self.l3_has.update(b, false),
+        }
+    }
+
+    // Fault injection: remote R2 begins returning transient 502/503 errors.
+    action inject_remote_fault(self) -> State {
+        require self.remote_healthy;
+        Self {
+            ..self,
+            remote_healthy: false,
+        }
+    }
+
+    // Fault recovery: remote R2 returns to healthy.
+    action recover_remote(self) -> State {
+        require !self.remote_healthy;
+        Self {
+            ..self,
+            remote_healthy: true,
+        }
+    }
+
+    // Circuit breaker cooldown timer expires.
+    action expire_cooldown(self) -> State {
+        require self.in_cooldown;
+        Self {
+            ..self,
+            in_cooldown: false,
+        }
+    }
+
+    // Tiered `get_cas(b)`: L1 disk -> L3 remote (with circuit breaker + backfill).
+    action get_cas(self, b: Blob) -> State {
+        if self.l1_has[b] {
+            Self {
+                ..self,
+                last_get: Found,
+            }
+        } else if self.in_cooldown {
+            let outcome = if ERR_ON_REMOTE_FAILURE { TransientErr } else { NotFound };
+            let false_miss = outcome == NotFound && self.l3_has[b];
+            Self {
+                ..self,
+                last_get: outcome,
+                false_missing_occurred: self.false_missing_occurred || false_miss,
+            }
+        } else if !self.remote_healthy {
+            let next_streak = self.fail_streak + 1;
+            let tripped = next_streak >= FAILURE_THRESHOLD;
+            let outcome = if ERR_ON_REMOTE_FAILURE { TransientErr } else { NotFound };
+            let false_miss = outcome == NotFound && self.l3_has[b];
+            Self {
+                ..self,
+                fail_streak: if tripped { 0 } else { next_streak },
+                in_cooldown: tripped,
+                last_get: outcome,
+                false_missing_occurred: self.false_missing_occurred || false_miss,
+            }
+        } else if self.l3_has[b] {
+            // Remote hit: reset breaker and backfill into L1!
+            Self {
+                ..self,
+                l1_has: self.l1_has.update(b, true),
+                known_present: self.known_present.update(b, true),
+                fail_streak: 0,
+                last_get: Found,
+            }
+        } else {
+            // Genuine 404 from healthy remote: reset breaker and invalidate stale `known_present`.
+            Self {
+                ..self,
+                known_present: self.known_present.update(b, false),
+                fail_streak: 0,
+                last_get: NotFound,
+            }
+        }
+    }
+
+    // Bazel `ByteStream.Write(b)`: short-circuits ONLY if `contains_cas_local(b)` is true.
+    action bytestream_write(self, b: Blob) -> State {
+        let should_skip = if LOCAL_WRITE_CHECK {
+            self.l1_has[b]
+        } else {
+            // Legacy bug: checked remote `known_present` and skipped writing to L1!
+            self.l1_has[b] || self.known_present[b]
+        };
+        if should_skip {
+            Self {
+                ..self,
+                write_skipped_l1: self.write_skipped_l1 || !self.l1_has[b],
+            }
+        } else {
+            let replicate_ok = self.remote_healthy && !self.in_cooldown;
+            Self {
+                ..self,
+                l1_has: self.l1_has.update(b, true),
+                l3_has: if replicate_ok { self.l3_has.update(b, true) } else { self.l3_has },
+                known_present:
+                    if replicate_ok {
+                        self.known_present.update(b, true)
+                    } else {
+                        self.known_present
+                    },
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any b: Blob {
+                self.put_blob(b),
+                self.evict_l1(b),
+                self.remote_evict(b),
+                self.get_cas(b),
+                self.bytestream_write(b),
+            },
+            self.inject_remote_fault(),
+            self.recover_remote(),
+            self.expire_cooldown(),
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // 1. A transient remote error or cooldown NEVER causes `get_cas` to report `NotFound`
+    //    for a blob that actually exists in L3 (no false `MISSING` / ActionCache eviction).
+    fn no_false_missing(self) -> Bool {
+        !self.false_missing_occurred
+    }
+
+    // 2. `ByteStream.Write` NEVER skips populating L1 disk due to a stale remote `known_present`.
+    fn write_guarantees_l1_present(self) -> Bool {
+        !self.write_skipped_l1
+    }
+
+    // 3. Failure streak stays strictly below FAILURE_THRESHOLD (resets to 0 upon tripping).
+    fn streak_bounded(self) -> Bool {
+        self.fail_streak < FAILURE_THRESHOLD
+    }
+
+    // 4. Domain totality for unbounded inductive proofs.
+    fn maps_total(self) -> Bool {
+        all b: Blob {
+            b in self.l1_has.keys() && b in self.l3_has.keys() && b in self.known_present.keys()
+        }
+    }
+}
+
+// 1. Exhaustive safety check matching production `TieredCasStore` (`FAILURE_THRESHOLD = 5`).
+model cas_resilience_safe {
+    type Blob = {b1, b2};
+    const FAILURE_THRESHOLD = 5;
+    const ERR_ON_REMOTE_FAILURE = true;
+    const LOCAL_WRITE_CHECK = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_false_missing,
+        State::write_guarantees_l1_present,
+        State::streak_bounded,
+    ];
+    symmetry = [Blob];
+    deadlock = false;
+}
+
+// 2. Adversarial bug model (pre-420a38c bug #1): returning `Ok(None)` during cooldown/502
+//    produces a false `NotFound` for a blob stored in R2!
+model bug_cooldown_returns_false_missing {
+    ..cas_resilience_safe;
+    const ERR_ON_REMOTE_FAILURE = false;
+    expect = invariant(State::no_false_missing);
+}
+
+// 3. Adversarial bug model (pre-420a38c bug #2): short-circuiting `ByteStream.Write` on stale
+//    remote `known_present` skips writing to L1 disk after L1 eviction!
+model bug_known_present_skips_local_write {
+    ..cas_resilience_safe;
+    const LOCAL_WRITE_CHECK = false;
+    expect = invariant(State::write_guarantees_l1_present);
+}
+
+fn valid_threshold() -> Bool {
+    FAILURE_THRESHOLD >= 1
+}
+
+// 4. Unbounded inductive proof for ANY `FAILURE_THRESHOLD >= 1` (via `spock prove`).
+model cas_resilience_unbounded {
+    type Blob = {b1, b2};
+    const ERR_ON_REMOTE_FAILURE = true;
+    const LOCAL_WRITE_CHECK = true;
+    assumptions = [valid_threshold];
+    init = State::init;
+    next = State::next;
+    inductive = [
+        State::maps_total,
+        State::no_false_missing,
+        State::write_guarantees_l1_present,
+        State::streak_bounded,
+    ];
+    invariants = [
+        State::no_false_missing,
+        State::write_guarantees_l1_present,
+        State::streak_bounded,
+    ];
+    deadlock = false;
+}
+
+// 5. Concrete (non-symmetric) model for `spock test` driving REAL Rust `TieredCasStore`.
+model cas_resilience_drive_model {
+    type Blob = {b1, b2};
+    const FAILURE_THRESHOLD = 5;
+    const ERR_ON_REMOTE_FAILURE = true;
+    const LOCAL_WRITE_CHECK = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_false_missing,
+        State::write_guarantees_l1_present,
+        State::streak_bounded,
+    ];
+    deadlock = false;
+}
+
+// 6. Real model-driven Rust DST (`spock test`) driving `crates/cloudbuild-rbe` `TieredCasStore`!
+test rbe_cas_rust_dst {
+    model = cas_resilience_drive_model;
+    mode = drive;
+    runtime = exec;
+    entry = "target/debug/examples/cas_dst_driver";
+    strategy = coverage;
+    seeds = 60;
+    steps = 120;
+    shrink = true;
+    disabled_every = 4;
+    coverage = strict;
+    expect = ok;
+}

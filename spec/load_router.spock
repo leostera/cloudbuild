@@ -1,0 +1,332 @@
+// CloudBuild Load-First Router: CPU-headroom scoring, soft overload avoidance (>1.25x cores),
+// warm-cache saturation gating (<=0.80x cores), and burst in-flight spreading.
+//
+// Models both `workers/cloudbuild-worker/src/mesh-router.ts` (`routeBuild` / `scoreNode`)
+// and `crates/cloudbuild/src/local_mesh.rs` (`select_direct_peer_with_inflight`).
+
+type Node;
+
+const MAX_SLOTS: Nat;
+const SOFT_EXCLUDE_OVERLOADED: Bool;
+const GATE_WARM_WHEN_BUSY: Bool;
+const TRACK_INFLIGHT_LOAD: Bool;
+
+// Load represented in eighths of core capacity (0 = 0.0x, 6 = 0.75x, 8 = 1.0x,
+// 10 = 1.25x overload threshold, 11 = 1.375x mildly overloaded, 16 = 2.0x).
+// Exact match to `mesh-router.ts` when `cpu_cores = 8`: `load_avg_1m = load_e`.
+
+type RouteOutcome =
+    | NoRoute
+    | Routed(Node)
+
+struct State {
+    online: Map<Node, Bool>,
+    // Reported 1m load on an 8-core host (0..=16, so load_ratio = load_e / 8).
+    load_e: Map<Node, Nat>,
+    // Active jobs on node (0..=MAX_SLOTS).
+    active_jobs: Map<Node, Nat>,
+    // Free RAM state: true = 100% free (+15 pts), false = 0% free (+0 pts).
+    high_mem: Map<Node, Bool>,
+    // Whether workspace is warm on this node.
+    warm: Map<Node, Bool>,
+    // Last routing decision made by the router.
+    last_choice: RouteOutcome,
+    // Whether the last choice picked an overloaded peer while a healthy eligible peer existed.
+    picked_overloaded_over_healthy: Bool,
+}
+
+fn effective_load_e(reported_e: Nat, active: Nat) -> Nat {
+    if TRACK_INFLIGHT_LOAD { reported_e + active } else { reported_e }
+}
+
+// Overload threshold: load / cores > 1.25  <=>  load_e > 10 (for 8 cores).
+fn is_overloaded_e(eff_e: Nat) -> Bool {
+    eff_e > 10
+}
+
+// Exact integer scaling (x8) of `scoreNode` in `workers/cloudbuild-worker/src/mesh-router.ts`:
+//   cpuScore  * 8 = 45 * (8 - eff_e)    if eff_e <= 8
+//                 = -40 * (eff_e - 8)   if eff_e > 8 (for eff_e <= 32, matches min(r-1, 3))
+//   slotScore * 8 = 200 * (MAX_SLOTS - active) / MAX_SLOTS  (for MAX_SLOTS=2: 100 * free)
+//   memScore  * 8 = 120 if high_mem else 0
+//   warmBonus * 8 = 120 if (eff_e <= 6 && warm) else 0  (when GATE_WARM_WHEN_BUSY; else 400 legacy)
+fn node_score_x8(eff_e: Nat, active: Nat, high_mem: Bool, warm: Bool) -> Int {
+    let cpu = if eff_e <= 8 { 45 * (8 - eff_e) } else { -40 * (eff_e - 8) };
+    let slot = 100 * (MAX_SLOTS - active);
+    let mem = if high_mem { 120 } else { 0 };
+    let warm_pts = if warm {
+        if GATE_WARM_WHEN_BUSY {
+            // 6 / 8 = 0.75 <= 0.80
+            if eff_e <= 6 { 120 } else { 0 }
+        } else {
+            // Legacy bug: +50 pts (400 x8) regardless of saturation
+            400
+        }
+    } else {
+        0
+    };
+    cpu + slot + mem + warm_pts
+}
+
+impl State {
+    fn eligible(self, n: Node) -> Bool {
+        self.online[n] && self.active_jobs[n] < MAX_SLOTS
+    }
+
+    fn healthy_eligible(self, n: Node) -> Bool {
+        self.eligible(n) && !is_overloaded_e(effective_load_e(self.load_e[n], self.active_jobs[n]))
+    }
+
+    fn has_healthy_eligible(self) -> Bool {
+        exists n: Node {
+            self.healthy_eligible(n)
+        }
+    }
+
+    fn in_candidate_pool(self, n: Node) -> Bool {
+        if SOFT_EXCLUDE_OVERLOADED && self.has_healthy_eligible() {
+            self.healthy_eligible(n)
+        } else {
+            self.eligible(n)
+        }
+    }
+
+    fn score_of(self, n: Node) -> Int {
+        node_score_x8(
+            effective_load_e(self.load_e[n], self.active_jobs[n]),
+            self.active_jobs[n],
+            self.high_mem[n],
+            self.warm[n],
+        )
+    }
+
+    action init() -> State {
+        State {
+            online: {n -> true for n: Node},
+            load_e: {n -> 0 for n: Node},
+            active_jobs: {n -> 0 for n: Node},
+            high_mem: {n -> true for n: Node},
+            warm: {n -> false for n: Node},
+            last_choice: NoRoute,
+            picked_overloaded_over_healthy: false,
+        }
+    }
+
+    // Telemetry updates a node's 1m load average (in eighths of 8 cores).
+    action set_load(self, n: Node, q: Nat) -> State {
+        require self.online[n];
+        require q != self.load_e[n];
+        Self {
+            ..self,
+            load_e: self.load_e.update(n, q),
+        }
+    }
+
+    // Telemetry updates a node's free memory pressure.
+    action toggle_mem(self, n: Node) -> State {
+        require self.online[n];
+        Self {
+            ..self,
+            high_mem: self.high_mem.update(n, !self.high_mem[n]),
+        }
+    }
+
+    // Workspace cache becomes warm or cold on a node.
+    action toggle_warm(self, n: Node) -> State {
+        require self.online[n];
+        Self {
+            ..self,
+            warm: self.warm.update(n, !self.warm[n]),
+        }
+    }
+
+    // Node goes offline (clears active jobs & load).
+    action go_offline(self, n: Node) -> State {
+        require self.online[n];
+        Self {
+            ..self,
+            online: self.online.update(n, false),
+            active_jobs: self.active_jobs.update(n, 0),
+            load_e: self.load_e.update(n, 0),
+        }
+    }
+
+    // Node comes back online.
+    action go_online(self, n: Node) -> State {
+        require !self.online[n];
+        Self {
+            ..self,
+            online: self.online.update(n, true),
+        }
+    }
+
+    // Router dispatches a new build job to a highest-scoring node in the candidate pool.
+    action dispatch(self) -> State {
+        any n: Node {
+            require self.in_candidate_pool(n);
+            require all m: Node {
+                !self.in_candidate_pool(m) || self.score_of(n) >= self.score_of(m)
+            };
+            let chose_overloaded = is_overloaded_e(
+                effective_load_e(self.load_e[n], self.active_jobs[n])
+            );
+            let violated = chose_overloaded && self.has_healthy_eligible();
+            Self {
+                ..self,
+                active_jobs: self.active_jobs.update(n, self.active_jobs[n] + 1),
+                last_choice: Routed(n),
+                picked_overloaded_over_healthy: self.picked_overloaded_over_healthy || violated,
+            }
+        }
+    }
+
+    // Router rejects when no eligible node has a free slot.
+    action reject_full(self) -> State {
+        require !(
+            exists n: Node {
+                self.eligible(n)
+            }
+        );
+        Self {
+            ..self,
+            last_choice: NoRoute,
+        }
+    }
+
+    // Running build finishes and frees its slot.
+    action finish(self, n: Node) -> State {
+        require self.online[n] && self.active_jobs[n] > 0;
+        Self {
+            ..self,
+            active_jobs: self.active_jobs.update(n, (self.active_jobs[n] - 1).to_nat()),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.dispatch(),
+            self.reject_full(),
+            any n: Node {
+                self.finish(n),
+                self.toggle_mem(n),
+                self.toggle_warm(n),
+                self.go_offline(n),
+                self.go_online(n),
+            },
+            any n: Node,
+            q in {0, 6, 8, 11, 16} {
+                self.set_load(n, q)
+            },
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // 1. An overloaded peer (>1.25x cores) is NEVER picked while any healthy eligible peer exists.
+    fn never_pick_overloaded_over_healthy(self) -> Bool {
+        !self.picked_overloaded_over_healthy
+    }
+
+    // 2. Active jobs never exceed MAX_SLOTS on any node, and offline nodes hold 0 jobs.
+    fn slots_bounded(self) -> Bool {
+        all n: Node {
+            self.active_jobs[n] <= MAX_SLOTS && (!self.online[n] ==> self.active_jobs[n] == 0)
+        }
+    }
+
+    // 3. Domain totality for unbounded inductive proofs.
+    fn maps_total(self) -> Bool {
+        all n: Node {
+            n in self.online.keys()
+            && n in self.load_e.keys()
+            && n in self.active_jobs.keys()
+            && n in self.high_mem.keys()
+            && n in self.warm.keys()
+        }
+    }
+}
+
+// 1. Exhaustive safety check (2-node fleet with in-flight load tracking, like local_mesh.rs).
+model load_router_safe {
+    type Node = {mac_01, mac_02};
+    const MAX_SLOTS = 2;
+    const SOFT_EXCLUDE_OVERLOADED = true;
+    const GATE_WARM_WHEN_BUSY = true;
+    const TRACK_INFLIGHT_LOAD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_pick_overloaded_over_healthy,
+        State::slots_bounded,
+    ];
+    symmetry = [Node];
+    deadlock = false;
+}
+
+// 2. Adversarial bug model: uncapped legacy warm bonus + no overload filter pins work on overloaded box.
+model bug_warm_pins_overloaded {
+    ..load_router_safe;
+    const SOFT_EXCLUDE_OVERLOADED = false;
+    const GATE_WARM_WHEN_BUSY = false;
+    expect = invariant(State::never_pick_overloaded_over_healthy);
+}
+
+// 3. Adversarial bug model: EVEN WITH gated warm bonus, removing the soft overload filter lets a
+//    mildly overloaded node (load=1.375x, 100% RAM, 0 jobs, score=+25) beat a healthy node
+//    (load=1.0x, 0% RAM, 1 job, score=+12.5)! Proves soft overload exclusion is necessary.
+model bug_no_overload_filter {
+    ..load_router_safe;
+    const SOFT_EXCLUDE_OVERLOADED = false;
+    expect = invariant(State::never_pick_overloaded_over_healthy);
+}
+
+// 4. Unbounded inductive proof (arbitrary MAX_SLOTS via `spock prove`).
+model load_router_unbounded {
+    type Node = {mac_01, mac_02};
+    const SOFT_EXCLUDE_OVERLOADED = true;
+    const GATE_WARM_WHEN_BUSY = true;
+    const TRACK_INFLIGHT_LOAD = true;
+    init = State::init;
+    next = State::next;
+    inductive = [
+        State::maps_total,
+        State::never_pick_overloaded_over_healthy,
+        State::slots_bounded,
+    ];
+    invariants = [
+        State::never_pick_overloaded_over_healthy,
+        State::slots_bounded,
+    ];
+    deadlock = false;
+}
+
+// 5. Concrete (non-symmetric) model for `spock test` driving `workers/cloudbuild-worker/src/mesh-router.ts`.
+model load_router_drive_model {
+    type Node = {mac_01, mac_02};
+    const MAX_SLOTS = 2;
+    const SOFT_EXCLUDE_OVERLOADED = true;
+    const GATE_WARM_WHEN_BUSY = true;
+    const TRACK_INFLIGHT_LOAD = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_pick_overloaded_over_healthy,
+        State::slots_bounded,
+    ];
+    deadlock = false;
+}
+
+// 6. Real model-driven DST (`spock test`) directly driving `workers/cloudbuild-worker/src/mesh-router.ts`!
+test mesh_router_dst {
+    model = load_router_drive_model;
+    mode = drive;
+    runtime = bun;
+    entry = "spec/drivers/mesh_router_driver.ts";
+    strategy = coverage;
+    seeds = 40;
+    steps = 35;
+    shrink = true;
+    disabled_every = 4;
+    coverage = strict;
+    expect = ok;
+}

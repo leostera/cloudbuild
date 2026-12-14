@@ -12,6 +12,8 @@
     "test:workers": "bun run --cwd workers/cloudbuild-worker test && bun run --cwd packages/vp-cloudbuild test",
     "site:build": "bun run --cwd sites/cloudbuild.leostera.dev build",
     "check:spec": "spock fmt --check spec/*.spock spec/vfs/*.spock && spock check spec/*.spock spec/vfs/*.spock",
+    "check:dst": "cargo build -p cloudbuild-rbe --example cas_dst_driver && spock test spec/",
+    "check:lean": "lean formal/CloudBuild.lean",
     "check": "cargo fmt --all --check && cargo gc clippy --workspace --all-targets -- -D warnings && cargo gc test --workspace && bun run typecheck && bun run test:workers && bun run site:build"
   }
 }

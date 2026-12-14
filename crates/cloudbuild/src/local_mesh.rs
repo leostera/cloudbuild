@@ -920,6 +920,12 @@ pub fn select_direct_peer_with_inflight(
     self_node_id: Option<&str>,
     local_inflight: &HashMap<String, u32>,
 ) -> Option<DirectRouteHit> {
+    // Dynamic capability probes require Hub-coordinated lazy probe fan-out + TTL cache.
+    // Never bypass probes via the direct LAN fast path.
+    if !constraints.probes.is_empty() {
+        return None;
+    }
+
     let mut direct_healthy: Vec<(&NodeSummary, &DirectPeerProbe, i64)> = Vec::new();
     let mut direct_overloaded: Vec<(&NodeSummary, &DirectPeerProbe, i64)> = Vec::new();
     let mut has_healthy_non_direct = false;
@@ -953,14 +959,23 @@ pub fn select_direct_peer_with_inflight(
         if constraints.gpu && node.capabilities.gpus.is_empty() {
             continue;
         }
-        if let Some(min_ram) = constraints.min_memory_mb
-            && node.capabilities.total_memory_mb < min_ram
-        {
-            continue;
+        if let Some(min_ram) = constraints.min_memory_mb {
+            if node.capabilities.total_memory_mb < min_ram {
+                continue;
+            }
+            if let Some(tel) = &node.telemetry
+                && tel.free_memory_mb > 0
+                && tel.free_memory_mb < min_ram
+            {
+                continue;
+            }
         }
-        // Every required tag must exist in node tags OR toolchains.
+        // Every required tag must exist in node tags OR toolchains (case-insensitive, matching `mesh-router.ts`).
         let tags_ok = constraints.require_tags.iter().all(|req| {
-            node.capabilities.tags.contains(req)
+            node.capabilities
+                .tags
+                .iter()
+                .any(|t| t.as_str().eq_ignore_ascii_case(req.as_str()))
                 || node
                     .capabilities
                     .toolchains
@@ -1414,5 +1429,75 @@ mod tests {
         }
         assert!(picked.iter().any(|n| n == "mac-01"));
         assert!(picked.iter().any(|n| n == "mac-02"));
+    }
+
+    #[test]
+    fn direct_router_yields_on_probes_and_honors_self_and_free_ram() {
+        let mut mac_a = mk_node("mac-01", OsKind::Macos, false, &["rust"]);
+        if let Some(t) = mac_a.telemetry.as_mut() {
+            t.free_memory_mb = 4_096;
+        }
+        let mut mac_b = mk_node("mac-02", OsKind::Macos, false, &["rust"]);
+        if let Some(t) = mac_b.telemetry.as_mut() {
+            t.free_memory_mb = 32_768;
+        }
+        let mut probes = BTreeMap::new();
+        for (id, ip) in [
+            ("mac-01", "10.0.0.11"),
+            ("mac-02", "10.0.0.13"),
+        ] {
+            probes.insert(
+                id.to_owned(),
+                DirectPeerProbe {
+                    base_url: format!("http://{ip}:9876"),
+                    latency_ms: 10,
+                    direct: true,
+                    storage: true,
+                    relay: true,
+                },
+            );
+        }
+
+        // 1. Dynamic capability probes MUST yield to Hub (never bypass probe fan-out over LAN).
+        let c_probed = RouteConstraints {
+            os: Some(OsKind::Macos),
+            probes: vec![cloudbuild_protocol::CapabilityProbe::parse_cli_spec("spock").unwrap()],
+            ..Default::default()
+        };
+        assert!(
+            select_direct_peer(
+                &[mac_a.clone(), mac_b.clone()],
+                &probes,
+                &c_probed,
+                None,
+                None
+            )
+            .is_none()
+        );
+
+        // 2. `self_node_id` excludes the requesting host even when it is LAN-direct.
+        let c_mac = RouteConstraints {
+            os: Some(OsKind::Macos),
+            ..Default::default()
+        };
+        let hit = select_direct_peer(
+            &[mac_a.clone(), mac_b.clone()],
+            &probes,
+            &c_mac,
+            None,
+            Some("mac-02"),
+        )
+        .unwrap();
+        assert_eq!(hit.node_id, "mac-01");
+
+        // 3. `min_memory_mb` checks reported `free_memory_mb` (matching `mesh-router.ts`).
+        let c_ram = RouteConstraints {
+            os: Some(OsKind::Macos),
+            min_memory_mb: Some(16_384),
+            ..Default::default()
+        };
+        let hit = select_direct_peer(&[mac_a.clone(), mac_b.clone()], &probes, &c_ram, None, None)
+            .unwrap();
+        assert_eq!(hit.node_id, "mac-02");
     }
 }
