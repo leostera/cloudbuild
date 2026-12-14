@@ -1,0 +1,222 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" width="960" height="500" role="img" aria-labelledby="title desc">
+  <title id="title">cloudbuild Architecture</title>
+  <desc id="desc">How cloudbuild routes builds from your laptop across LAN peers (macOS, Linux GPU, Windows) and Cloudflare Containers with a 3-tier cache.</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+
+    <linearGradient id="laptopGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#172033"/>
+    </linearGradient>
+
+    <linearGradient id="lanGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d2626"/>
+      <stop offset="100%" stop-color="#0a1c20"/>
+    </linearGradient>
+
+    <linearGradient id="cfGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#281a0d"/>
+      <stop offset="100%" stop-color="#1c1410"/>
+    </linearGradient>
+
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2dd4bf"/>
+    </marker>
+
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b"/>
+    </marker>
+
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#94a3b8"/>
+    </marker>
+
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 16px; font-weight: 700; fill: #f8fafc; letter-spacing: -0.2px; }
+      .subtitle { font-size: 12px; fill: #94a3b8; }
+      .section { font-size: 11px; font-weight: 700; letter-spacing: 0.9px; text-transform: uppercase; }
+      .card-title { font-size: 13.5px; font-weight: 650; fill: #f1f5f9; }
+      .card-sub { font-size: 11.5px; fill: #94a3b8; }
+      .pill-text { font-size: 11px; font-weight: 500; fill: #cbd5e1; }
+      .edge-label { font-size: 11px; font-weight: 600; }
+      .cache-title { font-size: 12px; font-weight: 650; fill: #e2e8f0; }
+      .cache-sub { font-size: 11px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="499" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Subtle dot grid -->
+  <g fill="#334155" opacity="0.22">
+    <circle cx="40" cy="40" r="1"/><circle cx="120" cy="40" r="1"/><circle cx="200" cy="40" r="1"/><circle cx="280" cy="40" r="1"/>
+    <circle cx="360" cy="40" r="1"/><circle cx="440" cy="40" r="1"/><circle cx="520" cy="40" r="1"/><circle cx="600" cy="40" r="1"/>
+    <circle cx="680" cy="40" r="1"/><circle cx="760" cy="40" r="1"/><circle cx="840" cy="40" r="1"/><circle cx="920" cy="40" r="1"/>
+    <circle cx="40" cy="460" r="1"/><circle cx="120" cy="460" r="1"/><circle cx="200" cy="460" r="1"/><circle cx="280" cy="460" r="1"/>
+    <circle cx="360" cy="460" r="1"/><circle cx="440" cy="460" r="1"/><circle cx="520" cy="460" r="1"/><circle cx="600" cy="460" r="1"/>
+    <circle cx="680" cy="460" r="1"/><circle cx="760" cy="460" r="1"/><circle cx="840" cy="460" r="1"/><circle cx="920" cy="460" r="1"/>
+  </g>
+
+  <!-- Header -->
+  <text x="32" y="38" class="sans title">cloudbuild mesh</text>
+  <text x="166" y="38" class="sans subtitle">Load-first routing across your LAN machines with elastic Cloudflare overflow</text>
+
+  <!-- ===================================================================== -->
+  <!-- LEFT COLUMN: YOUR LAPTOP                                              -->
+  <!-- ===================================================================== -->
+  <rect x="32" y="64" width="236" height="316" rx="12" fill="url(#laptopGrad)" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.25"/>
+  <text x="48" y="88" class="sans section" fill="#38bdf8">Your Laptop</text>
+  <text x="48" y="106" class="sans card-sub">Local daemon · never self-routes</text>
+
+  <!-- Tool entrypoints -->
+  <g transform="translate(48, 122)">
+    <rect width="204" height="36" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+    <text x="12" y="16" class="mono" font-size="11.5" font-weight="600" fill="#e2e8f0">cloudbuild exec / cargo</text>
+    <text x="12" y="30" class="sans" font-size="10.5" fill="#94a3b8">BLAKE3 delta sync · live stream</text>
+  </g>
+
+  <g transform="translate(48, 166)">
+    <rect width="204" height="36" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+    <text x="12" y="16" class="mono" font-size="11.5" font-weight="600" fill="#e2e8f0">Bazel RBE (:9092)</text>
+    <text x="12" y="30" class="sans" font-size="10.5" fill="#94a3b8">REAPI v2.2 gRPC · warm slots</text>
+  </g>
+
+  <g transform="translate(48, 210)">
+    <rect width="204" height="36" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+    <text x="12" y="16" class="mono" font-size="11.5" font-weight="600" fill="#e2e8f0">docker.sock proxy</text>
+    <text x="12" y="30" class="sans" font-size="10.5" fill="#94a3b8">Builds Linux images from macOS</text>
+  </g>
+
+  <g transform="translate(48, 254)">
+    <rect width="204" height="36" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+    <text x="12" y="16" class="mono" font-size="11.5" font-weight="600" fill="#e2e8f0">Lazy VFS (NFSv3 / FUSE)</text>
+    <text x="12" y="30" class="sans" font-size="10.5" fill="#94a3b8">On-demand node_modules / .venv</text>
+  </g>
+
+  <g transform="translate(48, 302)">
+    <rect width="204" height="62" rx="7" fill="#0b1324" stroke="#38bdf8" stroke-opacity="0.3" stroke-width="1"/>
+    <text x="12" y="20" class="sans" font-size="11" font-weight="650" fill="#7dd3fc">Smart Local Router</text>
+    <text x="12" y="36" class="sans" font-size="10.5" fill="#cbd5e1">• Prefers idle CPU headroom</text>
+    <text x="12" y="51" class="sans" font-size="10.5" fill="#cbd5e1">• Spreads bursts immediately</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- MIDDLE-RIGHT TOP: DIRECT LAN / TAILSCALE MESH                         -->
+  <!-- ===================================================================== -->
+  <rect x="372" y="64" width="556" height="162" rx="12" fill="url(#lanGrad)" stroke="#2dd4bf" stroke-opacity="0.45" stroke-width="1.25"/>
+  <text x="388" y="88" class="sans section" fill="#2dd4bf">Direct LAN / Tailscale Mesh</text>
+  <text x="615" y="88" class="mono" font-size="11" fill="#5eead4">:9876 · WebSocket + LZ4 bulk</text>
+
+  <!-- 4 Peer cards (2x2) -->
+  <g transform="translate(388, 102)">
+    <rect width="256" height="50" rx="8" fill="#0f172a" stroke="#1e3a3a" stroke-width="1"/>
+    <circle cx="16" cy="19" r="4" fill="#34d399"/>
+    <text x="27" y="23" class="mono" font-size="12" font-weight="650" fill="#f1f5f9">mac-01</text>
+    <text x="242" y="22" text-anchor="end" class="mono" font-size="10.5" fill="#5eead4">macos/arm64</text>
+    <text x="14" y="40" class="sans" font-size="10.5" fill="#94a3b8">Xcode · iOS signing · L2 cache</text>
+  </g>
+
+  <g transform="translate(656, 102)">
+    <rect width="256" height="50" rx="8" fill="#0f172a" stroke="#1e3a3a" stroke-width="1"/>
+    <circle cx="16" cy="19" r="4" fill="#34d399"/>
+    <text x="27" y="23" class="mono" font-size="12" font-weight="650" fill="#f1f5f9">mac-02</text>
+    <text x="242" y="22" text-anchor="end" class="mono" font-size="10.5" fill="#5eead4">macos/arm64</text>
+    <text x="14" y="40" class="sans" font-size="10.5" fill="#94a3b8">Overflow macOS builds · L2 cache</text>
+  </g>
+
+  <g transform="translate(388, 162)">
+    <rect width="256" height="50" rx="8" fill="#0f172a" stroke="#1e3a3a" stroke-width="1"/>
+    <circle cx="16" cy="19" r="4" fill="#34d399"/>
+    <text x="27" y="23" class="mono" font-size="12" font-weight="650" fill="#f1f5f9">linux-gpu-01</text>
+    <text x="242" y="22" text-anchor="end" class="mono" font-size="10.5" fill="#5eead4">linux/x86_64</text>
+    <text x="14" y="40" class="sans" font-size="10.5" fill="#94a3b8">CUDA GPU · Docker host · L2 cache</text>
+  </g>
+
+  <g transform="translate(656, 162)">
+    <rect width="256" height="50" rx="8" fill="#0f172a" stroke="#1e3a3a" stroke-width="1"/>
+    <circle cx="16" cy="19" r="4" fill="#34d399"/>
+    <text x="27" y="23" class="mono" font-size="12" font-weight="650" fill="#f1f5f9">win-01</text>
+    <text x="242" y="22" text-anchor="end" class="mono" font-size="10.5" fill="#5eead4">win/x86_64</text>
+    <text x="14" y="40" class="sans" font-size="10.5" fill="#94a3b8">MSVC · Windows builds via hub</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- MIDDLE-RIGHT BOTTOM: CLOUDFLARE EDGE & ELASTIC CONTAINERS             -->
+  <!-- ===================================================================== -->
+  <rect x="372" y="244" width="556" height="136" rx="12" fill="url(#cfGrad)" stroke="#f59e0b" stroke-opacity="0.5" stroke-width="1.25"/>
+  <text x="388" y="268" class="sans section" fill="#fbbf24">Cloudflare Edge</text>
+  <text x="530" y="268" class="sans" font-size="11.5" fill="#fcd34d" opacity="0.9">Control plane · WAN relay · elastic overflow</text>
+
+  <!-- Hub card -->
+  <g transform="translate(388, 282)">
+    <rect width="256" height="82" rx="8" fill="#0f172a" stroke="#452b11" stroke-width="1"/>
+    <text x="14" y="22" class="sans card-title">MeshHub · JobHub · CacheLedger</text>
+    <text x="14" y="41" class="sans card-sub">• Dynamic capability probes (<tspan class="mono" fill="#fde68a">--probe</tspan>)</text>
+    <text x="14" y="57" class="sans card-sub">• <tspan class="mono" fill="#fde68a">/mcp</tspan> &amp; <tspan class="mono" fill="#fde68a">/jobs</tspan> API for AI agents</text>
+    <text x="14" y="73" class="sans card-sub">• Presigned R2 URLs for WAN sync</text>
+  </g>
+
+  <!-- Elastic containers card -->
+  <g transform="translate(656, 282)">
+    <rect width="256" height="82" rx="8" fill="#0f172a" stroke="#452b11" stroke-width="1"/>
+    <text x="14" y="22" class="sans card-title">Elastic Cloudflare Containers</text>
+    <text x="14" y="41" class="sans card-sub">• Auto-overflow at <tspan fill="#fbbf24" font-weight="650">&gt; 85%</tspan> cluster load</text>
+    <text x="14" y="57" class="sans card-sub">• Instant burst when peers are offline</text>
+    <text x="14" y="73" class="sans card-sub">• Explicit isolation via <tspan class="mono" fill="#fde68a">--cloud</tspan></text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ARROWS BETWEEN LAPTOP AND LAN / CLOUDFLARE                            -->
+  <!-- ===================================================================== -->
+  <!-- Direct LAN arrow -->
+  <path d="M 268 148 L 364 148" fill="none" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrowTeal)"/>
+  <rect x="277" y="122" width="84" height="20" rx="5" fill="#0f172a" stroke="#2dd4bf" stroke-opacity="0.45"/>
+  <text x="319" y="136" text-anchor="middle" class="sans edge-label" fill="#5eead4">Direct LAN</text>
+
+  <!-- Cloud / overflow arrow -->
+  <path d="M 268 312 L 364 312" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5 3" marker-end="url(#arrowAmber)"/>
+  <rect x="275" y="280" width="88" height="26" rx="5" fill="#0f172a" stroke="#f59e0b" stroke-opacity="0.5"/>
+  <text x="319" y="292" text-anchor="middle" class="sans" font-size="9.5" font-weight="650" fill="#fbbf24">WAN / Probes</text>
+  <text x="319" y="303" text-anchor="middle" class="sans" font-size="9.5" fill="#fde68a">&gt; 85% overflow</text>
+
+  <!-- ===================================================================== -->
+  <!-- BOTTOM STRIP: 3-TIER CACHE WATERFALL                                  -->
+  <!-- ===================================================================== -->
+  <rect x="32" y="398" width="896" height="74" rx="12" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+  <text x="48" y="421" class="sans section" fill="#94a3b8">3-Tier Content-Addressed Cache Waterfall</text>
+  <text x="358" y="421" class="sans" font-size="11" fill="#64748b">Shared across Rust, Bazel RBE, and lazy VFS mounts · auto-heals corrupt blobs</text>
+
+  <!-- L1 -->
+  <g transform="translate(48, 431)">
+    <rect width="250" height="30" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.5"/>
+    <text x="12" y="19" class="mono" font-size="11.5" font-weight="700" fill="#38bdf8">L1</text>
+    <text x="36" y="19" class="sans cache-title">Local Disk</text>
+    <text x="108" y="19" class="sans cache-sub">· sub-ms · 120s hot LRU</text>
+  </g>
+
+  <path d="M 304 446 L 344 446" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrowSlate)"/>
+
+  <!-- L2 -->
+  <g transform="translate(352, 431)">
+    <rect width="260" height="30" rx="6" fill="#0f2929" stroke="#2dd4bf" stroke-opacity="0.5"/>
+    <text x="12" y="19" class="mono" font-size="11.5" font-weight="700" fill="#2dd4bf">L2</text>
+    <text x="36" y="19" class="sans cache-title">LAN Storage Peers</text>
+    <text x="155" y="19" class="sans cache-sub">· gigabit backfill</text>
+  </g>
+
+  <path d="M 618 446 L 658 446" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrowSlate)"/>
+
+  <!-- L3 -->
+  <g transform="translate(666, 431)">
+    <rect width="246" height="30" rx="6" fill="#2a1d0f" stroke="#f59e0b" stroke-opacity="0.5"/>
+    <text x="12" y="19" class="mono" font-size="11.5" font-weight="700" fill="#fbbf24">L3</text>
+    <text x="36" y="19" class="sans cache-title">Cloudflare R2</text>
+    <text x="128" y="19" class="sans cache-sub">· durable · global</text>
+  </g>
+</svg>
