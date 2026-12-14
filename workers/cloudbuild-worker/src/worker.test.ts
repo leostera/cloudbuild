@@ -310,6 +310,52 @@ describe("mesh router", () => {
       expect(d2.reason).toContain("overloaded fallback");
     }
   });
+
+  test("defers cloud-compatible jobs to Cloudflare Containers when cluster load exceeds 85%", () => {
+    const now = Date.now();
+    const [, linux] = sampleNodes(now);
+    const hotLinux = {
+      ...linux!,
+      node_id: "linux_01",
+      capabilities: { ...linux!.capabilities, cpu_cores: 64, max_concurrency: 16 },
+      telemetry: {
+        ...linux!.telemetry!,
+        load_avg_1m: 58, // 90.6% cluster load (> 85% cloud overflow threshold, < 125% overload)
+        active_jobs: 4,
+      },
+    };
+
+    // Generic Linux job defers to Cloudflare Container instead of overcommitting the hot cluster.
+    const linuxReq = parseConstraintsFromHeaders(new Headers({ "X-Cloudbuild-Os": "linux" }));
+    expect(linuxReq.ok).toBe(true);
+    if (!linuxReq.ok) return;
+    const dCloud = routeBuild(linuxReq.constraints, "ws-1", [hotLinux], now);
+    expect(dCloud.kind).toBe("container");
+    if (dCloud.kind === "container") {
+      expect(dCloud.reason).toContain("overflow threshold");
+    }
+
+    // GPU job cannot run on Cloudflare Containers -> stays on linux_01.
+    const gpuReq = parseConstraintsFromHeaders(
+      new Headers({ "X-Cloudbuild-Os": "linux", "X-Cloudbuild-Gpu": "1" }),
+    );
+    expect(gpuReq.ok).toBe(true);
+    if (!gpuReq.ok) return;
+    const dGpu = routeBuild(gpuReq.constraints, "ws-1", [hotLinux], now);
+    expect(dGpu.kind).toBe("agent");
+    if (dGpu.kind === "agent") {
+      expect(dGpu.node_id).toBe("linux_01");
+    }
+
+    // `--no-container` stays on linux_01 even when cluster load > 85%.
+    const noCloudReq = parseConstraintsFromHeaders(
+      new Headers({ "X-Cloudbuild-Os": "linux", "X-Cloudbuild-Fallback": "none" }),
+    );
+    expect(noCloudReq.ok).toBe(true);
+    if (!noCloudReq.ok) return;
+    const dLocal = routeBuild(noCloudReq.constraints, "ws-1", [hotLinux], now);
+    expect(dLocal.kind).toBe("agent");
+  });
 });
 
 describe("/mcp + KeystoneDB metadata", () => {

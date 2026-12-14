@@ -569,6 +569,13 @@ export function nodeSatisfiesConstraints(
  */
 export const OVERLOAD_LOAD_RATIO = 1.25;
 
+/**
+ * Cluster-wide cloud overflow threshold (`sum(load_avg_1m) / sum(cpu_cores)` across eligible
+ * mesh peers). Once aggregate cluster load crosses this mark, any job that can run on
+ * Cloudflare Containers defers to the cloud so local machines stay responsive for host-only work.
+ */
+export const CLUSTER_CLOUD_OVERFLOW_RATIO = 0.85;
+
 export function nodeLoadRatio(node: LiveNodeView): number {
   const cores = Math.max(1, node.capabilities.cpu_cores);
   const load = Math.max(0, node.telemetry?.load_avg_1m ?? 0);
@@ -577,6 +584,16 @@ export function nodeLoadRatio(node: LiveNodeView): number {
 
 export function isNodeOverloaded(node: LiveNodeView): boolean {
   return nodeLoadRatio(node) > OVERLOAD_LOAD_RATIO;
+}
+
+export function clusterLoadRatio(nodes: readonly LiveNodeView[]): number {
+  let totalLoad = 0;
+  let totalCores = 0;
+  for (const node of nodes) {
+    totalCores += Math.max(1, node.capabilities.cpu_cores);
+    totalLoad += Math.max(0, node.telemetry?.load_avg_1m ?? 0);
+  }
+  return totalCores > 0 ? totalLoad / totalCores : 0;
 }
 
 export function scoreNode(node: LiveNodeView, workspaceId: string): number {
@@ -671,6 +688,25 @@ export function routeBuild(
     if (preferred.length > 0) {
       // Soft-exclude overloaded peers (load / cores > 1.25) whenever any healthy peer is free.
       const healthy = preferred.filter((e) => !isNodeOverloaded(e.node));
+      const clusterRatio = clusterLoadRatio(preferred.map((e) => e.node));
+
+      // Elastic cloud overflow: once the cluster crosses 85% aggregate CPU load (or every
+      // eligible peer is overloaded), defer any cloud-compatible job to Cloudflare Containers
+      // so we never overcommit and starve host-only (macOS/Windows/GPU) workloads.
+      if (healthy.length === 0 || clusterRatio > CLUSTER_CLOUD_OVERFLOW_RATIO) {
+        const overflow = canUseContainerFallback(constraints);
+        if (overflow.allowed) {
+          const pct = Math.round(clusterRatio * 100);
+          return {
+            kind: "container",
+            reason:
+              healthy.length === 0
+                ? `bursting to Cloudflare Container (all eligible mesh peers overloaded, cluster load ${pct}%)`
+                : `bursting to Cloudflare Container (cluster load ${pct}% > ${Math.round(CLUSTER_CLOUD_OVERFLOW_RATIO * 100)}% overflow threshold)`,
+          };
+        }
+      }
+
       const pool = healthy.length > 0 ? healthy : preferred;
       pool.sort((a, b) => {
         if (b.score !== a.score) return b.score - a.score;

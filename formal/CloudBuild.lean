@@ -769,4 +769,88 @@ theorem lru_eviction_never_evicts_pinned_or_hot (hotGraceSecs : Nat)
   simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hpred
   exact hpred
 
+--------------------------------------------------------------------------------
+-- Part 6: Elastic Cloud Overflow (`CLUSTER_CLOUD_OVERFLOW_RATIO = 0.85`)
+--------------------------------------------------------------------------------
+
+inductive OverflowDecision where
+  | cloud
+  | localPeer (p : Peer)
+  | reject
+  deriving Repr, DecidableEq
+
+/-- Aggregate cluster load across a list of peers (`sum(load) / sum(coresScale) > 0.85`
+    written exactly without floating point: `20 * sum(load) > 17 * sum(coresScale)`). -/
+def totalLoad (peers : List Peer) : Nat :=
+  peers.foldl (fun acc p => acc + p.load) 0
+
+def totalCoresScale (peers : List Peer) : Nat :=
+  peers.foldl (fun acc p => acc + p.coresScale) 0
+
+def isClusterHot (peers : List Peer) : Bool :=
+  decide (20 * totalLoad peers > 17 * totalCoresScale peers)
+
+/-- Exact elastic cloud overflow decision mirroring `routeBuild` (`mesh-router.ts`) and
+    `select_direct_peer_with_inflight` (`local_mesh.rs`). -/
+def routeWithCloudOverflow (score : Peer → Int) (canUseCloud : Bool) (peers : List Peer) :
+    OverflowDecision :=
+  let eligible := peers.filter isEligible
+  if eligible.isEmpty then
+    if canUseCloud then .cloud else .reject
+  else
+    let healthy := eligible.filter (fun p => !isOverloaded p)
+    if (healthy.isEmpty || isClusterHot eligible) && canUseCloud then
+      .cloud
+    else
+      match pickBest score (if healthy.isEmpty then eligible else healthy) with
+      | some best => .localPeer best
+      | none => .reject
+
+/-- Theorem 20a (Elastic Cloud Overflow Safety):
+    Whenever aggregate load across eligible peers exceeds 85% (or every eligible peer is
+    overloaded) AND the job is cloud-compatible (`canUseCloud = true`), routing ALWAYS defers
+    to `.cloud` instead of overcommitting local machines! -/
+theorem cloud_overflow_defers_when_cluster_hot
+    (score : Peer → Int) (peers : List Peer)
+    (hHotOrOver :
+      ((peers.filter isEligible).filter (fun p => !isOverloaded p)).isEmpty = true ∨
+      isClusterHot (peers.filter isEligible) = true) :
+    routeWithCloudOverflow score true peers = .cloud := by
+  unfold routeWithCloudOverflow
+  dsimp only
+  cases hElig : (peers.filter isEligible).isEmpty
+  · simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_true]
+    rcases hHotOrOver with hEmpty | hHot
+    · rw [hEmpty]; rfl
+    · rw [hHot, Bool.or_true]; rfl
+  · rfl
+
+/-- Theorem 20b (Host-Only Reservation):
+    When a job CANNOT run on cloud containers (`canUseCloud = false`, e.g. macOS/Windows/GPU),
+    even if the cluster is above 85% load, it NEVER leaks to `.cloud` and still routes to an
+    eligible local peer whenever one exists! -/
+theorem cloud_overflow_never_leaks_host_only_jobs
+    (score : Peer → Int) (peers : List Peer)
+    (hElig : ∃ e ∈ peers, isEligible e = true) :
+    ∃ best, routeWithCloudOverflow score false peers = .localPeer best ∧ isEligible best = true := by
+  rcases hElig with ⟨e, hmem, helig⟩
+  have hInElig : e ∈ peers.filter isEligible := List.mem_filter.mpr ⟨hmem, helig⟩
+  have hEligNe : peers.filter isEligible ≠ [] := by
+    intro hNil; simp [hNil] at hInElig
+  have hEligNotEmpty : (peers.filter isEligible).isEmpty = false := by
+    cases h : peers.filter isEligible with
+    | nil => exact absurd h hEligNe
+    | cons _ _ => rfl
+  unfold routeWithCloudOverflow
+  simp only [hEligNotEmpty, Bool.false_eq_true, ↓reduceIte, Bool.and_false]
+  change ∃ best,
+    (match pickBest score (candidatePool peers) with
+      | some best => OverflowDecision.localPeer best
+      | none => OverflowDecision.reject) = .localPeer best ∧ isEligible best = true
+  have ⟨best, hRoute, hBestElig⟩ :=
+    route_always_succeeds_when_eligible_nonempty score peers ⟨e, hmem, helig⟩
+  unfold routeSelect at hRoute
+  rw [hRoute]
+  exact ⟨best, rfl, hBestElig⟩
+
 end CloudBuild

@@ -47,6 +47,56 @@ const DAEMON_METRICS_WINDOW: usize = 120;
 const PENDING_DISPATCH_TTL: Duration = Duration::from_secs(2);
 /// Soft overload threshold (`effective_load / cpu_cores`) matching `mesh-router.ts`.
 const OVERLOAD_LOAD_RATIO: f64 = 1.25;
+/// Aggregate cluster load ratio above which cloud-compatible jobs defer to Cloudflare Containers.
+const CLUSTER_CLOUD_OVERFLOW_RATIO: f64 = 0.85;
+
+const CONTAINER_BUILTIN_TAGS: &[&str] = &[
+    "linux",
+    "x86_64",
+    "cargo",
+    "rustc",
+    "rust",
+    "bun",
+    "node",
+    "vite",
+    "container",
+];
+
+fn can_use_container_fallback(constraints: &RouteConstraints) -> bool {
+    if constraints.fallback == cloudbuild_protocol::FallbackPolicy::None {
+        return false;
+    }
+    if constraints.node.is_some() || constraints.gpu || !constraints.probes.is_empty() {
+        return false;
+    }
+    if let Some(os) = constraints.os
+        && os != cloudbuild_protocol::OsKind::Linux
+    {
+        return false;
+    }
+    if let Some(arch) = constraints.arch
+        && arch != cloudbuild_protocol::ArchKind::X86_64
+    {
+        return false;
+    }
+    for tag in &constraints.require_tags {
+        if !CONTAINER_BUILTIN_TAGS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(tag.as_str()))
+        {
+            return false;
+        }
+    }
+    for cap in constraints.min_versions.keys() {
+        if !CONTAINER_BUILTIN_TAGS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(cap.as_str()))
+        {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferRecord {
@@ -929,6 +979,8 @@ pub fn select_direct_peer_with_inflight(
     let mut direct_healthy: Vec<(&NodeSummary, &DirectPeerProbe, i64)> = Vec::new();
     let mut direct_overloaded: Vec<(&NodeSummary, &DirectPeerProbe, i64)> = Vec::new();
     let mut has_healthy_non_direct = false;
+    let mut eligible_load_sum: f64 = 0.0;
+    let mut eligible_cores_sum: f64 = 0.0;
 
     for node in nodes {
         if !node.online {
@@ -1016,6 +1068,8 @@ pub fn select_direct_peer_with_inflight(
         let effective_load = reported_load + (pending as f64);
         let load_ratio = effective_load / cores;
         let overloaded = load_ratio > OVERLOAD_LOAD_RATIO;
+        eligible_load_sum += effective_load;
+        eligible_cores_sum += cores;
 
         // Only eligible for direct LAN fast path if we have a verified `direct: true` probe.
         let Some(probe) = direct_peers.get(node.node_id.as_str()).filter(|p| p.direct) else {
@@ -1063,6 +1117,16 @@ pub fn select_direct_peer_with_inflight(
         } else {
             direct_healthy.push((node, probe, score));
         }
+    }
+
+    // Elastic cloud overflow: if aggregate cluster load crosses 85% (or every eligible peer is
+    // overloaded) and this job can run on Cloudflare Containers, yield to the Hub so it bursts
+    // to cloud instead of overcommitting local machines.
+    let cluster_hot = eligible_cores_sum > 0.0
+        && (eligible_load_sum / eligible_cores_sum) > CLUSTER_CLOUD_OVERFLOW_RATIO;
+    let all_overloaded = direct_healthy.is_empty() && !has_healthy_non_direct;
+    if (cluster_hot || all_overloaded) && can_use_container_fallback(constraints) {
+        return None;
     }
 
     // If every direct LAN peer is overloaded, yield to the Hub when a healthy non-direct peer exists.
@@ -1499,5 +1563,40 @@ mod tests {
         let hit = select_direct_peer(&[mac_a.clone(), mac_b.clone()], &probes, &c_ram, None, None)
             .unwrap();
         assert_eq!(hit.node_id, "mac-02");
+
+        // 4. Elastic cloud overflow: when Linux cluster load exceeds 85%, a generic Linux job
+        //    yields to Hub (`None`) so Cloudflare Containers absorb the overflow, while a GPU job
+        //    (not cloud-compatible) still takes the direct LAN peer!
+        let mut hot_linux = mk_node("linux_01", OsKind::Linux, true, &["cuda", "docker"]);
+        hot_linux.capabilities.cpu_cores = 64;
+        if let Some(t) = hot_linux.telemetry.as_mut() {
+            t.load_avg_1m = 58.0; // 90.6% > 85% overflow threshold
+        }
+        let mut linux_probes = BTreeMap::new();
+        linux_probes.insert(
+            "linux_01".to_owned(),
+            DirectPeerProbe {
+                base_url: "http://10.0.0.12:9876".to_owned(),
+                latency_ms: 8,
+                direct: true,
+                storage: true,
+                relay: true,
+            },
+        );
+        let c_linux = RouteConstraints {
+            os: Some(OsKind::Linux),
+            ..Default::default()
+        };
+        assert!(
+            select_direct_peer(&[hot_linux.clone()], &linux_probes, &c_linux, None, None).is_none()
+        );
+
+        let c_gpu = RouteConstraints {
+            os: Some(OsKind::Linux),
+            gpu: true,
+            ..Default::default()
+        };
+        let gpu_hit = select_direct_peer(&[hot_linux], &linux_probes, &c_gpu, None, None).unwrap();
+        assert_eq!(gpu_hit.node_id, "linux_01");
     }
 }
