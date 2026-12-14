@@ -2,10 +2,13 @@ import type { WorkerEnv } from "./build-box.ts";
 import {
   getBuildSession,
   getBuildStats,
+  getClusterConfig,
   getMeshNode,
   listBuilds,
   listMeshNodes,
   listWorkspaces,
+  setClusterConfig,
+  type ClusterConfigPatch,
 } from "./metadata.ts";
 import {
   decodeBase64Strict,
@@ -359,7 +362,49 @@ function buildToolList(includeXmcpFile: boolean) {
         properties: {},
       },
     },
+    {
+      name: "cluster_status",
+      description:
+        "Return unified CloudBuild control-plane health: online mesh fleet, aggregate cluster CPU load vs overflow threshold, running/recent job counts, live KeystoneDB limits, and VFS/R2 cache summary.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "config_get",
+      description:
+        "Read live KeystoneDB-backed cluster routing & safety limits (clusterOverflowRatio, nodeOverloadRatio, warmMaxLoadRatio, allowCloudOverflow, maxCloudContainers, maxJobTimeoutSecs, defaultCloudImage).",
+      inputSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "config_set",
+      description:
+        "Update live KeystoneDB-backed cluster routing & safety limits immediately (set maxCloudContainers to null for unlimited).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          clusterOverflowRatio: { type: "number", minimum: 0.5, maximum: 1.5 },
+          nodeOverloadRatio: { type: "number", minimum: 0.8, maximum: 4.0 },
+          warmMaxLoadRatio: { type: "number", minimum: 0.0, maximum: 1.0 },
+          allowCloudOverflow: { type: "boolean" },
+          maxCloudContainers: { anyOf: [{ type: "integer", minimum: 1, maximum: 256 }, { type: "null" }] },
+          maxJobTimeoutSecs: { type: "integer", minimum: 30, maximum: 14400 },
+          defaultCloudImage: { type: "string", enum: ["rust-stable", "bun-vite"] },
+        },
+        additionalProperties: false,
+      },
+    },
   ];
+}
+
+export function getMcpToolDescriptors(): ReadonlyArray<{ name: string; description: string }> {
+  return buildToolList(false).map((t) => ({ name: t.name, description: t.description }));
 }
 
 function rpcResult(id: string | number | null, result: unknown): Response {
@@ -1040,6 +1085,98 @@ export async function handleMcpRequest(request: Request, env: WorkerEnv): Promis
         case "build_stats": {
           const stats = await getBuildStats(env.KEYSTONE);
           return rpcResult(id, toolJson(stats));
+        }
+
+        case "cluster_status": {
+          const [config, stats, nodesRes, jobsRes, cacheRes] = await Promise.all([
+            getClusterConfig(env.KEYSTONE),
+            getBuildStats(env.KEYSTONE),
+            env.MESH_HUB
+              ? env.MESH_HUB.getByName("global")
+                  .fetch("http://mesh/mesh/nodes")
+                  .then((r) => (r.ok ? r.json() : { nodes: [] }))
+                  .catch(() => ({ nodes: [] }))
+              : Promise.resolve({ nodes: [] }),
+            env.JOB_HUB
+              ? env.JOB_HUB.getByName("global")
+                  .fetch("http://jobs/internal/jobs?limit=50")
+                  .then((r) => (r.ok ? r.json() : { jobs: [] }))
+                  .catch(() => ({ jobs: [] }))
+              : Promise.resolve({ jobs: [] }),
+            env.CACHE_LEDGER
+              ? env.CACHE_LEDGER.getByName("ledger")
+                  .stats()
+                  .catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          const nodes = ((nodesRes as { nodes?: unknown[] }).nodes ?? []) as Array<{
+            online?: boolean;
+            capabilities?: { cpu_cores?: number };
+            telemetry?: { load_avg_1m?: number; active_jobs?: number } | null;
+          }>;
+          const onlineNodes = nodes.filter((n) => n.online);
+          const totalCores = onlineNodes.reduce(
+            (sum, n) => sum + Math.max(0, n.capabilities?.cpu_cores ?? 0),
+            0,
+          );
+          const totalLoad = onlineNodes.reduce(
+            (sum, n) => sum + Math.max(0, n.telemetry?.load_avg_1m ?? 0),
+            0,
+          );
+          const jobs = ((jobsRes as { jobs?: Array<{ status?: string }> }).jobs ?? []);
+          const runningJobs = jobs.filter((j) => j.status === "working").length;
+          return rpcResult(
+            id,
+            toolJson({
+              ok: true,
+              fleet: {
+                total_nodes: nodes.length,
+                online_nodes: onlineNodes.length,
+                total_cores: totalCores,
+                cluster_load_ratio:
+                  totalCores > 0 ? Math.round((totalLoad / totalCores) * 1000) / 1000 : 0,
+              },
+              jobs: {
+                running: runningJobs,
+                recent_total: jobs.length,
+              },
+              config,
+              builds: stats,
+              cache: cacheRes,
+            }),
+          );
+        }
+
+        case "config_get": {
+          const config = await getClusterConfig(env.KEYSTONE);
+          return rpcResult(id, toolJson({ config }));
+        }
+
+        case "config_set": {
+          const patch: ClusterConfigPatch = {};
+          if (typeof args.clusterOverflowRatio === "number") {
+            patch.clusterOverflowRatio = args.clusterOverflowRatio;
+          }
+          if (typeof args.nodeOverloadRatio === "number") {
+            patch.nodeOverloadRatio = args.nodeOverloadRatio;
+          }
+          if (typeof args.warmMaxLoadRatio === "number") {
+            patch.warmMaxLoadRatio = args.warmMaxLoadRatio;
+          }
+          if (typeof args.allowCloudOverflow === "boolean") {
+            patch.allowCloudOverflow = args.allowCloudOverflow;
+          }
+          if (args.maxCloudContainers === null || typeof args.maxCloudContainers === "number") {
+            patch.maxCloudContainers = args.maxCloudContainers;
+          }
+          if (typeof args.maxJobTimeoutSecs === "number") {
+            patch.maxJobTimeoutSecs = args.maxJobTimeoutSecs;
+          }
+          if (args.defaultCloudImage === "rust-stable" || args.defaultCloudImage === "bun-vite") {
+            patch.defaultCloudImage = args.defaultCloudImage;
+          }
+          const config = await setClusterConfig(env.KEYSTONE, patch);
+          return rpcResult(id, toolJson({ ok: true, config }));
         }
 
         default:

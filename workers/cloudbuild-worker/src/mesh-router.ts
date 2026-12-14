@@ -576,14 +576,26 @@ export const OVERLOAD_LOAD_RATIO = 1.25;
  */
 export const CLUSTER_CLOUD_OVERFLOW_RATIO = 0.85;
 
+export interface RoutingPolicy {
+  readonly overloadLoadRatio?: number;
+  readonly clusterOverflowRatio?: number;
+  readonly warmMaxLoadRatio?: number;
+  readonly allowCloudOverflow?: boolean;
+  readonly maxCloudContainers?: number | null;
+  readonly activeCloudContainers?: number;
+}
+
 export function nodeLoadRatio(node: LiveNodeView): number {
   const cores = Math.max(1, node.capabilities.cpu_cores);
   const load = Math.max(0, node.telemetry?.load_avg_1m ?? 0);
   return load / cores;
 }
 
-export function isNodeOverloaded(node: LiveNodeView): boolean {
-  return nodeLoadRatio(node) > OVERLOAD_LOAD_RATIO;
+export function isNodeOverloaded(
+  node: LiveNodeView,
+  overloadRatio = OVERLOAD_LOAD_RATIO,
+): boolean {
+  return nodeLoadRatio(node) > overloadRatio;
 }
 
 export function clusterLoadRatio(nodes: readonly LiveNodeView[]): number {
@@ -596,7 +608,11 @@ export function clusterLoadRatio(nodes: readonly LiveNodeView[]): number {
   return totalCores > 0 ? totalLoad / totalCores : 0;
 }
 
-export function scoreNode(node: LiveNodeView, workspaceId: string): number {
+export function scoreNode(
+  node: LiveNodeView,
+  workspaceId: string,
+  warmMaxLoadRatio = 0.8,
+): number {
   const cap = node.capabilities;
   const tel = node.telemetry;
 
@@ -615,9 +631,9 @@ export function scoreNode(node: LiveNodeView, workspaceId: string): number {
   const memScore = 15 * clamp01(freeRam / totalRam);
 
   // Warm workspace affinity breaks ties among healthy nodes, but never pins new work onto a
-  // saturated host (>80% CPU load).
+  // saturated host (>80% CPU load by default).
   const warmBonus =
-    loadRatio <= 0.8 && tel?.warm_workspaces.includes(workspaceId) ? 15 : 0;
+    loadRatio <= warmMaxLoadRatio && tel?.warm_workspaces.includes(workspaceId) ? 15 : 0;
 
   return Math.round((cpuScore + slotScore + memScore + warmBonus) * 100) / 100;
 }
@@ -667,14 +683,24 @@ export function routeBuild(
   workspaceId: string,
   nodes: readonly LiveNodeView[],
   nowMs = Date.now(),
+  policy?: RoutingPolicy,
 ): RouteDecision {
+  const overloadRatio = policy?.overloadLoadRatio ?? OVERLOAD_LOAD_RATIO;
+  const overflowRatio = policy?.clusterOverflowRatio ?? CLUSTER_CLOUD_OVERFLOW_RATIO;
+  const warmMaxLoadRatio = policy?.warmMaxLoadRatio ?? 0.8;
+  const allowCloudOverflow = policy?.allowCloudOverflow ?? true;
+  const maxCloudContainers = policy?.maxCloudContainers ?? null;
+  const activeCloudContainers = policy?.activeCloudContainers ?? 0;
+  const cloudQuotaOk =
+    maxCloudContainers === null || activeCloudContainers < maxCloudContainers;
+
   const eligible: Array<{ node: LiveNodeView; score: number }> = [];
   const rejections: string[] = [];
 
   for (const node of nodes) {
     const check = nodeSatisfiesConstraints(node, constraints, nowMs);
     if (check.ok) {
-      eligible.push({ node, score: scoreNode(node, workspaceId) });
+      eligible.push({ node, score: scoreNode(node, workspaceId, warmMaxLoadRatio) });
     } else {
       rejections.push(`${node.node_id}: ${check.reason}`);
     }
@@ -686,14 +712,18 @@ export function routeBuild(
     const lastResort = avoid ? eligible.filter((e) => e.node.node_id === avoid) : [];
 
     if (preferred.length > 0) {
-      // Soft-exclude overloaded peers (load / cores > 1.25) whenever any healthy peer is free.
-      const healthy = preferred.filter((e) => !isNodeOverloaded(e.node));
+      // Soft-exclude overloaded peers (load / cores > overloadRatio) whenever any healthy peer is free.
+      const healthy = preferred.filter((e) => !isNodeOverloaded(e.node, overloadRatio));
       const clusterRatio = clusterLoadRatio(preferred.map((e) => e.node));
 
-      // Elastic cloud overflow: once the cluster crosses 85% aggregate CPU load (or every
+      // Elastic cloud overflow: once the cluster crosses overflowRatio aggregate CPU load (or every
       // eligible peer is overloaded), defer any cloud-compatible job to Cloudflare Containers
       // so we never overcommit and starve host-only (macOS/Windows/GPU) workloads.
-      if (healthy.length === 0 || clusterRatio > CLUSTER_CLOUD_OVERFLOW_RATIO) {
+      if (
+        allowCloudOverflow &&
+        cloudQuotaOk &&
+        (healthy.length === 0 || clusterRatio > overflowRatio)
+      ) {
         const overflow = canUseContainerFallback(constraints);
         if (overflow.allowed) {
           const pct = Math.round(clusterRatio * 100);
@@ -702,7 +732,7 @@ export function routeBuild(
             reason:
               healthy.length === 0
                 ? `bursting to Cloudflare Container (all eligible mesh peers overloaded, cluster load ${pct}%)`
-                : `bursting to Cloudflare Container (cluster load ${pct}% > ${Math.round(CLUSTER_CLOUD_OVERFLOW_RATIO * 100)}% overflow threshold)`,
+                : `bursting to Cloudflare Container (cluster load ${pct}% > ${Math.round(overflowRatio * 100)}% overflow threshold)`,
           };
         }
       }
@@ -716,7 +746,7 @@ export function routeBuild(
       const warm = best.node.telemetry?.warm_workspaces.includes(workspaceId)
         ? " (warm workspace)"
         : "";
-      const loadNote = isNodeOverloaded(best.node) ? " (overloaded fallback)" : "";
+      const loadNote = isNodeOverloaded(best.node, overloadRatio) ? " (overloaded fallback)" : "";
       return {
         kind: "agent",
         node_id: best.node.node_id,
@@ -728,7 +758,7 @@ export function routeBuild(
     // Only the requesting local node matched: prefer Cloudflare Container if allowed,
     // otherwise fall back to the local node as an absolute last resort.
     const fallback = canUseContainerFallback(constraints);
-    if (fallback.allowed) {
+    if (fallback.allowed && cloudQuotaOk) {
       return {
         kind: "container",
         reason: `bursting to Cloudflare Container (avoiding local node ${avoid})`,
@@ -747,6 +777,13 @@ export function routeBuild(
 
   const fallback = canUseContainerFallback(constraints);
   if (fallback.allowed) {
+    if (!cloudQuotaOk) {
+      return {
+        kind: "reject",
+        status: 503,
+        reason: `cloud container limit reached (${activeCloudContainers}/${maxCloudContainers}) and no eligible mesh node`,
+      };
+    }
     const detail =
       nodes.length === 0
         ? "no mesh agents connected"

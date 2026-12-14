@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import { blake3Hex } from "./blake3.ts";
 import type { WorkerEnv } from "./build-box.ts";
 import { encodeProbesHeader } from "./mesh-router.ts";
+import { DEFAULT_CLUSTER_CONFIG, getClusterConfig } from "./metadata.ts";
 import {
   bytesToBase64Url,
   canonicalHashHex,
@@ -838,7 +839,11 @@ export class JobHub extends DurableObject<WorkerEnv> {
     deleteAfterJob: boolean,
   ): Promise<void> {
     let ws: WebSocket | null = null;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
+      const clusterConfig = await getClusterConfig(this.env.KEYSTONE).catch(
+        () => DEFAULT_CLUSTER_CONFIG,
+      );
       const headers = new Headers();
       headers.set("Upgrade", "websocket");
       headers.set("X-Cloudbuild-Workspace", workspaceId);
@@ -860,7 +865,7 @@ export class JobHub extends DurableObject<WorkerEnv> {
       if (input.node) headers.set("X-Cloudbuild-Node", input.node);
       if (input.min_memory_mb) headers.set("X-Cloudbuild-Min-Ram-Mb", String(input.min_memory_mb));
       if (input.fallback) headers.set("X-Cloudbuild-Fallback", input.fallback);
-      if (input.image) headers.set("X-Cloudbuild-Image", input.image);
+      headers.set("X-Cloudbuild-Image", input.image ?? clusterConfig.defaultCloudImage);
 
       const wsReq = new Request("https://mesh/ws", { method: "GET", headers });
       const targetResp = this.env.MESH_HUB
@@ -1021,6 +1026,22 @@ export class JobHub extends DurableObject<WorkerEnv> {
         return;
       }
 
+      // Enforce live ClusterConfig maxJobTimeoutSecs watchdog.
+      const timeoutMs = Math.max(30, clusterConfig.maxJobTimeoutSecs) * 1000;
+      let timedOut = false;
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        activeRun.cancelled = true;
+        if (activeRun.buildId) {
+          rpc.call("exec.cancel", { build_id: activeRun.buildId }).catch(() => {});
+        }
+        try {
+          ws?.close(1000, "job timeout exceeded");
+        } catch {
+          // ignore
+        }
+      }, timeoutMs);
+
       // Execute the user's command!
       this.updateJobStatus(
         jobId,
@@ -1045,10 +1066,25 @@ export class JobHub extends DurableObject<WorkerEnv> {
         artifacts?: Array<{ path: string; len: number }>;
       };
 
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+
       if (activeRun.cancelled) {
         await this.finishJob(jobId, {
-          status: "cancelled",
-          statusMessage: "Cancelled by client",
+          status: timedOut ? "failed" : "cancelled",
+          statusMessage: timedOut
+            ? `Job exceeded maxJobTimeoutSecs (${clusterConfig.maxJobTimeoutSecs}s)`
+            : "Cancelled by client",
+          ...(timedOut
+            ? {
+                error: {
+                  code: -32008,
+                  message: `Job exceeded maxJobTimeoutSecs (${clusterConfig.maxJobTimeoutSecs}s)`,
+                },
+              }
+            : {}),
           exitCode: execRes.exit_code,
           durationMs: execRes.duration_ms,
           inputUpload,
@@ -1132,6 +1168,10 @@ export class JobHub extends DurableObject<WorkerEnv> {
         });
       }
     } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
       this.activeRuns.delete(jobId);
       if (ws) {
         try {

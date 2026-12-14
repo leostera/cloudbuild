@@ -1,6 +1,7 @@
 import { authorizeRequest } from "./auth.ts";
 import { BuildBox, type WorkerEnv } from "./build-box.ts";
 import { CacheLedger } from "./cache-ledger.ts";
+import { handleControlApiRequest } from "./control-api.ts";
 import { renderDashboardResponse } from "./dashboard.ts";
 import { JobHub } from "./job-hub.ts";
 import { EXT_FILES, EXT_TASKS, handleMcpRequest } from "./mcp.ts";
@@ -55,8 +56,13 @@ export default {
       return handleSyncPackTransfer(request, env, token);
     }
 
-    const isDashboard = url.pathname === "/" && request.method === "GET";
-    const isVfsApi = url.pathname.startsWith("/api/");
+    const isDashboard =
+      request.method === "GET" &&
+      (url.pathname === "/" ||
+        url.pathname === "/ui" ||
+        url.pathname.startsWith("/ui/"));
+    const isControlApi = url.pathname.startsWith("/api/control/");
+    const isVfsApi = !isControlApi && url.pathname.startsWith("/api/");
     const isWs = url.pathname === "/ws";
     const isSyncPresign = url.pathname === "/sync/presign";
     const isMcp = url.pathname === "/mcp";
@@ -74,6 +80,7 @@ export default {
 
     if (
       !isDashboard &&
+      !isControlApi &&
       !isVfsApi &&
       !isWs &&
       !isSyncPresign &&
@@ -94,6 +101,10 @@ export default {
 
     if (isDashboard) {
       return renderDashboardResponse(request, env);
+    }
+
+    if (isControlApi) {
+      return handleControlApiRequest(request, env, url);
     }
 
     if (isVfsApi) {

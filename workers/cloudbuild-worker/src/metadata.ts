@@ -240,6 +240,122 @@ export async function getMeshNode(
   return res.value as unknown as MeshNodeRecord;
 }
 
+export interface ClusterConfig {
+  readonly clusterOverflowRatio: number;
+  readonly nodeOverloadRatio: number;
+  readonly warmMaxLoadRatio: number;
+  readonly allowCloudOverflow: boolean;
+  readonly maxCloudContainers: number | null;
+  readonly maxJobTimeoutSecs: number;
+  readonly defaultCloudImage: "rust-stable" | "bun-vite";
+  readonly updatedAt: string | null;
+}
+
+export interface ClusterConfigPatch {
+  clusterOverflowRatio?: number;
+  nodeOverloadRatio?: number;
+  warmMaxLoadRatio?: number;
+  allowCloudOverflow?: boolean;
+  maxCloudContainers?: number | null;
+  maxJobTimeoutSecs?: number;
+  defaultCloudImage?: "rust-stable" | "bun-vite";
+}
+
+export const DEFAULT_CLUSTER_CONFIG: ClusterConfig = {
+  clusterOverflowRatio: 0.85,
+  nodeOverloadRatio: 1.25,
+  warmMaxLoadRatio: 0.8,
+  allowCloudOverflow: true,
+  maxCloudContainers: null,
+  maxJobTimeoutSecs: 1800,
+  defaultCloudImage: "rust-stable",
+  updatedAt: null,
+};
+
+function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.round(Math.min(max, Math.max(min, value)) * 100) / 100;
+}
+
+export function normalizeClusterConfig(
+  patch: Partial<ClusterConfigPatch> | null | undefined,
+  base: ClusterConfig = DEFAULT_CLUSTER_CONFIG,
+  updatedAt?: string | null,
+): ClusterConfig {
+  const p = patch ?? {};
+  const maxCloudRaw = p.maxCloudContainers;
+  let maxCloudContainers = base.maxCloudContainers;
+  if (maxCloudRaw === null) {
+    maxCloudContainers = null;
+  } else if (typeof maxCloudRaw === "number" && Number.isFinite(maxCloudRaw)) {
+    maxCloudContainers = Math.min(256, Math.max(1, Math.floor(maxCloudRaw)));
+  }
+
+  const maxTimeoutRaw = p.maxJobTimeoutSecs;
+  const maxJobTimeoutSecs =
+    typeof maxTimeoutRaw === "number" && Number.isFinite(maxTimeoutRaw)
+      ? Math.min(14_400, Math.max(30, Math.floor(maxTimeoutRaw)))
+      : base.maxJobTimeoutSecs;
+
+  const defaultCloudImage =
+    p.defaultCloudImage === "bun-vite" || p.defaultCloudImage === "rust-stable"
+      ? p.defaultCloudImage
+      : base.defaultCloudImage;
+
+  return {
+    clusterOverflowRatio: clampFinite(
+      p.clusterOverflowRatio,
+      0.5,
+      1.5,
+      base.clusterOverflowRatio,
+    ),
+    nodeOverloadRatio: clampFinite(p.nodeOverloadRatio, 0.8, 4.0, base.nodeOverloadRatio),
+    warmMaxLoadRatio: clampFinite(p.warmMaxLoadRatio, 0.0, 1.0, base.warmMaxLoadRatio),
+    allowCloudOverflow:
+      typeof p.allowCloudOverflow === "boolean"
+        ? p.allowCloudOverflow
+        : base.allowCloudOverflow,
+    maxCloudContainers,
+    maxJobTimeoutSecs,
+    defaultCloudImage,
+    updatedAt: updatedAt !== undefined ? updatedAt : base.updatedAt,
+  };
+}
+
+export async function getClusterConfig(
+  keystone: KeystoneServiceRpc | undefined,
+): Promise<ClusterConfig> {
+  const db = openTable(keystone);
+  if (!db) return DEFAULT_CLUSTER_CONFIG;
+  try {
+    const res = await db.get(["config", "cluster"]);
+    if (!res.found || !res.value || typeof res.value !== "object") {
+      return DEFAULT_CLUSTER_CONFIG;
+    }
+    const raw = res.value as Record<string, unknown>;
+    return normalizeClusterConfig(
+      raw as Partial<ClusterConfigPatch>,
+      DEFAULT_CLUSTER_CONFIG,
+      typeof raw.updatedAt === "string" ? raw.updatedAt : null,
+    );
+  } catch {
+    return DEFAULT_CLUSTER_CONFIG;
+  }
+}
+
+export async function setClusterConfig(
+  keystone: KeystoneServiceRpc | undefined,
+  patch: ClusterConfigPatch,
+): Promise<ClusterConfig> {
+  const current = await getClusterConfig(keystone);
+  const next = normalizeClusterConfig(patch, current, new Date().toISOString());
+  const db = openTable(keystone);
+  if (db) {
+    await db.put(["config", "cluster"], next as unknown as JsonValue);
+  }
+  return next;
+}
+
 function clampLimit(n: number): number {
   if (!Number.isFinite(n) || n < 1) return 1;
   return Math.min(Math.floor(n), 100);

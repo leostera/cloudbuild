@@ -4,6 +4,7 @@ import { blake3 } from "@noble/hashes/blake3.js";
 import { authorizeRequest, constantTimeEqual } from "./auth.ts";
 import { blake3Hex } from "./blake3.ts";
 import type { WorkerEnv } from "./build-box.ts";
+import { handleControlApiRequest } from "./control-api.ts";
 import { renderDashboardResponse } from "./dashboard.ts";
 import { EXT_FILES, EXT_TASKS, handleMcpRequest } from "./mcp.ts";
 import { handleVfsApiRequest } from "./vfs-api.ts";
@@ -19,9 +20,13 @@ import {
   type LiveNodeView,
 } from "./mesh-router.ts";
 import {
+  DEFAULT_CLUSTER_CONFIG,
+  getClusterConfig,
+  normalizeClusterConfig,
   recordBuildSession,
   recordMeshNode,
   recordWorkspaceSnapshot,
+  setClusterConfig,
   type JsonValue,
   type KeystoneServiceRpc,
   type TupleKey,
@@ -426,6 +431,9 @@ describe("/mcp + KeystoneDB metadata", () => {
       "list_builds",
       "get_build",
       "build_stats",
+      "cluster_status",
+      "config_get",
+      "config_set",
     ]);
     // Without declaring `io.modelcontextprotocol/files`, `archive` (x-mcp-file) is hidden per SEP-3635.
     const runToolPlain = listTools.result.tools.find((t) => t.name === "cloudbuild_run")!;
@@ -1173,5 +1181,222 @@ describe("VFS CacheLedger API & unified dashboard", () => {
       expect(noMatch.status).toBe(503);
       expect(noMatch.reason).toContain("0.16.4 < 0.17.0");
     }
+  });
+});
+
+describe("Control plane live limits, API & MCP tools", () => {
+  test("normalizeClusterConfig clamps bounds and supports null maxCloudContainers", () => {
+    const cfg = normalizeClusterConfig({
+      clusterOverflowRatio: 0.2,
+      nodeOverloadRatio: 9.0,
+      warmMaxLoadRatio: 1.8,
+      allowCloudOverflow: false,
+      maxCloudContainers: 4,
+      maxJobTimeoutSecs: 10,
+      defaultCloudImage: "bun-vite",
+    });
+    expect(cfg.clusterOverflowRatio).toBe(0.5);
+    expect(cfg.nodeOverloadRatio).toBe(4.0);
+    expect(cfg.warmMaxLoadRatio).toBe(1.0);
+    expect(cfg.allowCloudOverflow).toBe(false);
+    expect(cfg.maxCloudContainers).toBe(4);
+    expect(cfg.maxJobTimeoutSecs).toBe(30);
+    expect(cfg.defaultCloudImage).toBe("bun-vite");
+
+    const reset = normalizeClusterConfig({ maxCloudContainers: null }, cfg);
+    expect(reset.maxCloudContainers).toBeNull();
+    expect(DEFAULT_CLUSTER_CONFIG.clusterOverflowRatio).toBe(0.85);
+  });
+
+  test("routeBuild enforces live RoutingPolicy thresholds and maxCloudContainers cap", () => {
+    const nowMs = Date.now();
+    const warmLinux: LiveNodeView = {
+      node_id: "linux-01",
+      online: true,
+      capabilities: {
+        node_id: "linux-01",
+        hostname: "linux-01",
+        os: "linux",
+        arch: "x86_64",
+        cpu_cores: 16,
+        total_memory_mb: 32768,
+        gpus: [],
+        toolchains: ["rust"],
+        tags: ["rust"],
+        max_concurrency: 8,
+        protocol_version: 1,
+      },
+      telemetry: {
+        active_jobs: 1,
+        load_avg_1m: 11.2, // 70% load
+        free_memory_mb: 20000,
+        disk_free_gb: 200,
+        uptime_secs: 3600,
+        warm_workspaces: [],
+      },
+      last_heartbeat_ms: nowMs,
+      connected_at: null,
+      last_seen_at: new Date(nowMs).toISOString(),
+      total_jobs: 0,
+    };
+
+    const req = parseConstraintsFromObject({ os: "linux", fallback: "container" });
+    expect(req.ok).toBe(true);
+    if (!req.ok) return;
+
+    // Default 85% overflow stays on mesh at 70% load.
+    const dDefault = routeBuild(req.constraints, "ws-1", [warmLinux], nowMs);
+    expect(dDefault.kind).toBe("agent");
+
+    // Lowering overflow to 65% spills to Cloudflare Container immediately.
+    const dOverflow = routeBuild(req.constraints, "ws-1", [warmLinux], nowMs, {
+      clusterOverflowRatio: 0.65,
+      allowCloudOverflow: true,
+    });
+    expect(dOverflow.kind).toBe("container");
+
+    // Pausing cloud overflow keeps the build on the mesh peer even above 65%.
+    const dPaused = routeBuild(req.constraints, "ws-1", [warmLinux], nowMs, {
+      clusterOverflowRatio: 0.65,
+      allowCloudOverflow: false,
+    });
+    expect(dPaused.kind).toBe("agent");
+
+    // Reaching maxCloudContainers blocks cloud fallback cleanly with 503 when no peers exist.
+    const dCapped = routeBuild(req.constraints, "ws-1", [], nowMs, {
+      maxCloudContainers: 2,
+      activeCloudContainers: 2,
+    });
+    expect(dCapped.kind).toBe("reject");
+    if (dCapped.kind === "reject") {
+      expect(dCapped.status).toBe(503);
+      expect(dCapped.reason).toContain("cloud container limit reached");
+    }
+  });
+
+  test("control API & /mcp config_get/config_set/cluster_status round-trip via KeystoneDB", async () => {
+    const keystone = createMockKeystone();
+    const env = {
+      CLOUDBUILD_TOKEN: "test-token",
+      KEYSTONE: keystone,
+    } as unknown as WorkerEnv;
+
+    // Initial config via control API
+    const getRes = await handleControlApiRequest(
+      new Request("https://cb.example/api/control/config"),
+      env,
+      new URL("https://cb.example/api/control/config"),
+    );
+    expect(getRes.status).toBe(200);
+    const initial = (await getRes.json()) as { config: { clusterOverflowRatio: number } };
+    expect(initial.config.clusterOverflowRatio).toBe(0.85);
+
+    // Update via PUT /api/control/config
+    const putRes = await handleControlApiRequest(
+      new Request("https://cb.example/api/control/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          clusterOverflowRatio: 0.72,
+          maxCloudContainers: 6,
+          allowCloudOverflow: false,
+        }),
+      }),
+      env,
+      new URL("https://cb.example/api/control/config"),
+    );
+    expect(putRes.status).toBe(200);
+    const updated = (await putRes.json()) as {
+      ok: boolean;
+      config: { clusterOverflowRatio: number; maxCloudContainers: number; allowCloudOverflow: boolean };
+    };
+    expect(updated.ok).toBe(true);
+    expect(updated.config.clusterOverflowRatio).toBe(0.72);
+    expect(updated.config.maxCloudContainers).toBe(6);
+    expect(updated.config.allowCloudOverflow).toBe(false);
+
+    // Read back via /mcp config_get and mutate via /mcp config_set
+    const mcpGet = await handleMcpRequest(
+      new Request("https://cb.example/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "config_get", arguments: {} },
+        }),
+      }),
+      env,
+    );
+    const mcpGetJson = (await mcpGet.json()) as {
+      result: { structuredContent: { config: { maxCloudContainers: number } } };
+    };
+    expect(mcpGetJson.result.structuredContent.config.maxCloudContainers).toBe(6);
+
+    const mcpSet = await handleMcpRequest(
+      new Request("https://cb.example/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "config_set",
+            arguments: { allowCloudOverflow: true, maxCloudContainers: null },
+          },
+        }),
+      }),
+      env,
+    );
+    const mcpSetJson = (await mcpSet.json()) as {
+      result: { structuredContent: { config: { allowCloudOverflow: boolean; maxCloudContainers: null } } };
+    };
+    expect(mcpSetJson.result.structuredContent.config.allowCloudOverflow).toBe(true);
+    expect(mcpSetJson.result.structuredContent.config.maxCloudContainers).toBeNull();
+
+    // cluster_status returns unified fleet, jobs, config & builds
+    const mcpStatus = await handleMcpRequest(
+      new Request("https://cb.example/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "cluster_status", arguments: {} },
+        }),
+      }),
+      env,
+    );
+    const statusJson = (await mcpStatus.json()) as {
+      result: { structuredContent: { ok: boolean; config: { clusterOverflowRatio: number } } };
+    };
+    expect(statusJson.result.structuredContent.ok).toBe(true);
+    expect(statusJson.result.structuredContent.config.clusterOverflowRatio).toBe(0.72);
+
+    // Overview endpoint & dashboard HTML render cleanly
+    const ovRes = await handleControlApiRequest(
+      new Request("https://cb.example/api/control/overview"),
+      env,
+      new URL("https://cb.example/api/control/overview"),
+    );
+    expect(ovRes.status).toBe(200);
+    const ov = (await ovRes.json()) as { mcpTools: Array<{ name: string }> };
+    expect(ov.mcpTools.some((t) => t.name === "cluster_status")).toBe(true);
+    expect(ov.mcpTools.some((t) => t.name === "config_set")).toBe(true);
+
+    const dash = await renderDashboardResponse(new Request("https://cb.example/"), env);
+    expect(dash.status).toBe(200);
+    const html = await dash.text();
+    expect(html).toContain("CloudBuild Control Plane");
+    expect(html).toContain("/api/control/overview");
+
+    // Verify metadata helpers directly
+    const directCfg = await getClusterConfig(keystone);
+    expect(directCfg.clusterOverflowRatio).toBe(0.72);
+    const saved = await setClusterConfig(keystone, { defaultCloudImage: "bun-vite" });
+    expect(saved.defaultCloudImage).toBe("bun-vite");
   });
 });

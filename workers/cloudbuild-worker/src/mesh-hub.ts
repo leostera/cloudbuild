@@ -20,8 +20,16 @@ import {
   type NodeTelemetry,
   type OsKind,
   type ProbeOutcome,
+  type RoutingPolicy,
 } from "./mesh-router.ts";
-import { listMeshNodes, recordBuildSession, recordMeshNode } from "./metadata.ts";
+import {
+  DEFAULT_CLUSTER_CONFIG,
+  getClusterConfig,
+  listMeshNodes,
+  recordBuildSession,
+  recordMeshNode,
+  type ClusterConfig,
+} from "./metadata.ts";
 
 const HEARTBEAT_INTERVAL_MS = 5_000;
 const KEYSTONE_SYNC_MIN_MS = 30_000;
@@ -530,7 +538,8 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       probeReports = probed.reports;
     }
 
-    const decision = routeBuild(parsed.constraints, workspaceId, this.liveNodes());
+    const policy = await this.loadRoutingPolicy();
+    const decision = routeBuild(parsed.constraints, workspaceId, this.liveNodes(), Date.now(), policy);
 
     if (decision.kind === "reject") {
       const probeDetail = formatProbeRejectionSummary(probeReports);
@@ -768,14 +777,37 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       probeReports = probed.reports;
     }
     const live = this.liveNodes();
-    const decision = routeBuild(parsed.constraints, workspaceId, live);
+    const policy = await this.loadRoutingPolicy();
+    const decision = routeBuild(parsed.constraints, workspaceId, live, Date.now(), policy);
     return Response.json({
       workspace_id: workspaceId,
       constraints: parsed.constraints,
       online_nodes: live.filter((n) => n.online).length,
+      policy,
       probe_reports: probeReports.length > 0 ? probeReports : undefined,
       decision,
     });
+  }
+
+  private async loadRoutingPolicy(): Promise<RoutingPolicy> {
+    const cfg: ClusterConfig = await getClusterConfig(this.env.KEYSTONE).catch(
+      () => DEFAULT_CLUSTER_CONFIG,
+    );
+    const now = Date.now();
+    let activeCloudContainers = 0;
+    for (const c of this.containers.values()) {
+      if (now - c.lastActivityMs < 5 * 60_000) {
+        activeCloudContainers += Math.max(0, c.activeSessions);
+      }
+    }
+    return {
+      overloadLoadRatio: cfg.nodeOverloadRatio,
+      clusterOverflowRatio: cfg.clusterOverflowRatio,
+      warmMaxLoadRatio: cfg.warmMaxLoadRatio,
+      allowCloudOverflow: cfg.allowCloudOverflow,
+      maxCloudContainers: cfg.maxCloudContainers,
+      activeCloudContainers,
+    };
   }
 
   private async handleProbeRequest(request: Request): Promise<Response> {
