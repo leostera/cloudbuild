@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{info, warn};
 
 use crate::config::{Config, HostConfig};
-use crate::server::{self, ServerState};
+use crate::server::{self, JobResourceLimits, ServerState};
 
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
@@ -32,6 +32,11 @@ pub struct AgentOptions {
     pub state_dir: PathBuf,
     pub docker_image: Option<String>,
     pub max_concurrency: u32,
+    pub max_cores: Option<u32>,
+    pub max_memory_gb: Option<u64>,
+    pub min_free_ram_gb: Option<u64>,
+    pub max_load_ratio: Option<f32>,
+    pub low_priority: bool,
     pub storage: Option<StorageCapability>,
     pub relay: Option<RelayCapability>,
     /// Optional shared active-jobs counter (also incremented by direct LAN `/direct/ws` sessions).
@@ -203,6 +208,22 @@ pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
         tags.insert(t);
     }
 
+    let committed_cores = opts
+        .max_cores
+        .filter(|&c| c > 0)
+        .map(|c| c.min(cpu_cores.max(1)));
+    let committed_memory_mb = opts
+        .max_memory_gb
+        .filter(|&g| g > 0)
+        .map(|g| g.saturating_mul(1024).min(total_memory_mb.max(1)));
+    let min_free_ram_mb = opts
+        .min_free_ram_gb
+        .filter(|&g| g > 0)
+        .map(|g| g.saturating_mul(1024));
+    let max_load_ratio = opts
+        .max_load_ratio
+        .filter(|r| r.is_finite() && *r > 0.0);
+
     NodeCapabilities {
         node_id: opts.node_id.clone(),
         hostname,
@@ -216,6 +237,11 @@ pub fn detect_capabilities(opts: &AgentOptions) -> NodeCapabilities {
         properties: BTreeMap::new(),
         max_concurrency: opts.max_concurrency.max(1),
         protocol_version: PROTOCOL_VERSION,
+        committed_cores,
+        committed_memory_mb,
+        min_free_ram_mb,
+        max_load_ratio,
+        low_priority: opts.low_priority,
         storage: opts.storage.clone(),
         relay: opts.relay.clone(),
     }
@@ -282,7 +308,19 @@ pub async fn run_agent_forever(opts: AgentOptions) -> Result<()> {
 }
 
 pub async fn run_agent(opts: AgentOptions, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
-    let state = ServerState::open_for_agent(&opts.state_dir, opts.docker_image.clone())?;
+    let limits = JobResourceLimits {
+        max_cores: opts.max_cores.filter(|&c| c > 0),
+        max_memory_mb: opts
+            .max_memory_gb
+            .filter(|&g| g > 0)
+            .map(|g| g.saturating_mul(1024)),
+        low_priority: opts.low_priority,
+    };
+    let state = ServerState::open_for_agent_with_limits(
+        &opts.state_dir,
+        opts.docker_image.clone(),
+        limits,
+    )?;
     let capabilities = detect_capabilities(&opts);
     let active_jobs = opts
         .shared_active_jobs

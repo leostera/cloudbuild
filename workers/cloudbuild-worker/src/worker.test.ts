@@ -1399,4 +1399,107 @@ describe("Control plane live limits, API & MCP tools", () => {
     const saved = await setClusterConfig(keystone, { defaultCloudImage: "bun-vite" });
     expect(saved.defaultCloudImage).toBe("bun-vite");
   });
+
+  test("routeBuild enforces per-node capacity commitments (max_load_ratio, min_free_ram_mb, committed_memory_mb)", () => {
+    const now = 1_700_000_000_000;
+    const laptop: LiveNodeView = {
+      node_id: "dev-laptop",
+      online: true,
+      connected_at: "2026-01-01T00:00:00Z",
+      last_seen_at: "2026-01-01T00:00:00Z",
+      total_jobs: 0,
+      capabilities: {
+        node_id: "dev-laptop",
+        hostname: "dev-laptop",
+        os: "macos",
+        arch: "aarch64",
+        cpu_cores: 12,
+        total_memory_mb: 49_152,
+        gpus: [],
+        toolchains: ["cargo"],
+        tags: ["macos", "aarch64"],
+        max_concurrency: 4,
+        protocol_version: 2,
+        committed_cores: 4,
+        committed_memory_mb: 16_384,
+        min_free_ram_mb: 16_384,
+        max_load_ratio: 0.5,
+        low_priority: true,
+      },
+      telemetry: {
+        load_avg_1m: 7.2, // 60% > laptop's 50% ceiling
+        free_memory_mb: 24_000,
+        disk_free_gb: 200,
+        active_jobs: 0,
+        warm_workspaces: [],
+        uptime_secs: 100,
+      },
+      last_heartbeat_ms: now,
+    };
+
+    const studio: LiveNodeView = {
+      node_id: "mac-01",
+      online: true,
+      connected_at: "2026-01-01T00:00:00Z",
+      last_seen_at: "2026-01-01T00:00:00Z",
+      total_jobs: 0,
+      capabilities: {
+        node_id: "mac-01",
+        hostname: "mac-01",
+        os: "macos",
+        arch: "aarch64",
+        cpu_cores: 20,
+        total_memory_mb: 131_072,
+        gpus: [],
+        toolchains: ["cargo"],
+        tags: ["macos", "aarch64"],
+        max_concurrency: 12,
+        protocol_version: 2,
+      },
+      telemetry: {
+        load_avg_1m: 16.0, // 80%, still under cluster 1.25 ceiling
+        free_memory_mb: 80_000,
+        disk_free_gb: 500,
+        active_jobs: 0,
+        warm_workspaces: [],
+        uptime_secs: 100,
+      },
+      last_heartbeat_ms: now,
+    };
+
+    // 1. Per-node max_load_ratio (0.50) routes around laptop onto studio
+    const d1 = routeBuild(
+      { os: "macos", gpu: false, require_tags: [], fallback: "none" },
+      "ws-1",
+      [laptop, studio],
+      now,
+    );
+    expect(d1).toMatchObject({ kind: "agent", node_id: "mac-01" });
+
+    // 2. min_free_ram_mb reserve blocks laptop when free RAM drops below floor
+    const lowRamLaptop: LiveNodeView = {
+      ...laptop,
+      telemetry: { ...laptop.telemetry!, load_avg_1m: 1.0, free_memory_mb: 10_000 },
+    };
+    const d2 = routeBuild(
+      { os: "macos", gpu: false, require_tags: [], fallback: "none" },
+      "ws-1",
+      [lowRamLaptop],
+      now,
+    );
+    expect(d2.kind).toBe("reject");
+
+    // 3. committed_memory_mb caps eligible RAM against job min_memory_mb
+    const idleLaptop: LiveNodeView = {
+      ...laptop,
+      telemetry: { ...laptop.telemetry!, load_avg_1m: 1.0, free_memory_mb: 32_000 },
+    };
+    const d3 = routeBuild(
+      { os: "macos", gpu: false, require_tags: [], min_memory_mb: 24_576, fallback: "none" },
+      "ws-1",
+      [idleLaptop],
+      now,
+    );
+    expect(d3.kind).toBe("reject");
+  });
 });

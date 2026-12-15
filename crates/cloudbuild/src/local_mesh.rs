@@ -1014,8 +1014,21 @@ pub fn select_direct_peer_with_inflight(
         if constraints.gpu && node.capabilities.gpus.is_empty() {
             continue;
         }
+        if let Some(floor_mb) = node.capabilities.min_free_ram_mb.filter(|&m| m > 0)
+            && let Some(tel) = &node.telemetry
+            && tel.free_memory_mb > 0
+            && tel.free_memory_mb < floor_mb
+        {
+            continue;
+        }
         if let Some(min_ram) = constraints.min_memory_mb {
-            if node.capabilities.total_memory_mb < min_ram {
+            let committed_ram = node
+                .capabilities
+                .committed_memory_mb
+                .filter(|&m| m > 0)
+                .map(|m| m.min(node.capabilities.total_memory_mb))
+                .unwrap_or(node.capabilities.total_memory_mb);
+            if committed_ram < min_ram {
                 continue;
             }
             if let Some(tel) = &node.telemetry
@@ -1070,7 +1083,13 @@ pub fn select_direct_peer_with_inflight(
             .unwrap_or(0.0);
         let effective_load = reported_load + (pending as f64);
         let load_ratio = effective_load / cores;
-        let overloaded = load_ratio > OVERLOAD_LOAD_RATIO;
+        let node_overload_ceiling = node
+            .capabilities
+            .max_load_ratio
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map(|r| (r as f64).min(OVERLOAD_LOAD_RATIO))
+            .unwrap_or(OVERLOAD_LOAD_RATIO);
+        let overloaded = load_ratio > node_overload_ceiling;
         eligible_load_sum += effective_load;
         eligible_cores_sum += cores;
 
@@ -1365,6 +1384,11 @@ mod tests {
                 properties: Default::default(),
                 max_concurrency: 4,
                 protocol_version: PROTOCOL_VERSION,
+                committed_cores: None,
+                committed_memory_mb: None,
+                min_free_ram_mb: None,
+                max_load_ratio: None,
+                low_priority: false,
                 storage: None,
                 relay: None,
             },
@@ -1601,5 +1625,69 @@ mod tests {
         };
         let gpu_hit = select_direct_peer(&[hot_linux], &linux_probes, &c_gpu, None, None).unwrap();
         assert_eq!(gpu_hit.node_id, "linux_01");
+    }
+
+    #[test]
+    fn direct_router_enforces_per_node_capacity_commitments() {
+        let mut laptop = mk_node("mac-01", OsKind::Macos, false, &[]);
+        laptop.capabilities.cpu_cores = 12;
+        laptop.capabilities.max_load_ratio = Some(0.50); // laptop pauses at 50% load
+        laptop.capabilities.min_free_ram_mb = Some(16_384); // keep 16 GiB free
+        laptop.capabilities.committed_memory_mb = Some(24_576);
+        if let Some(t) = laptop.telemetry.as_mut() {
+            t.load_avg_1m = 7.2; // 60% > 50% laptop ceiling (even though < 125% cluster default)
+            t.free_memory_mb = 20_000;
+        }
+
+        let mut studio = mk_node("mac-02", OsKind::Macos, false, &[]);
+        studio.capabilities.cpu_cores = 20;
+        if let Some(t) = studio.telemetry.as_mut() {
+            t.load_avg_1m = 16.0; // 80%, still under 125% default ceiling
+            t.free_memory_mb = 64_000;
+        }
+
+        let mut probes = BTreeMap::new();
+        for (id, lat) in [("mac-01", 4), ("mac-02", 12)] {
+            probes.insert(
+                id.to_owned(),
+                DirectPeerProbe {
+                    base_url: format!("http://10.0.0.{lat}:9876"),
+                    latency_ms: lat,
+                    direct: true,
+                    storage: true,
+                    relay: true,
+                },
+            );
+        }
+
+        let c_macos = RouteConstraints {
+            os: Some(OsKind::Macos),
+            ..Default::default()
+        };
+        // Laptop crossed its own 0.50 max_load_ratio -> routes to studio!
+        let picked = select_direct_peer(&[laptop.clone(), studio.clone()], &probes, &c_macos, None, None)
+            .unwrap();
+        assert_eq!(picked.node_id, "mac-02");
+
+        // Drop laptop free RAM below its 16 GiB reserve -> laptop is completely excluded!
+        let mut low_ram_laptop = laptop.clone();
+        if let Some(t) = low_ram_laptop.telemetry.as_mut() {
+            t.load_avg_1m = 1.0;
+            t.free_memory_mb = 12_000;
+        }
+        assert!(select_direct_peer(&[low_ram_laptop], &probes, &c_macos, None, None).is_none());
+
+        // Job requesting 32 GiB RAM skips laptop with committed_memory_mb = 24 GiB!
+        let mut idle_laptop = laptop;
+        if let Some(t) = idle_laptop.telemetry.as_mut() {
+            t.load_avg_1m = 1.0;
+            t.free_memory_mb = 40_000;
+        }
+        let c_big_ram = RouteConstraints {
+            os: Some(OsKind::Macos),
+            min_memory_mb: Some(32_768),
+            ..Default::default()
+        };
+        assert!(select_direct_peer(&[idle_laptop], &probes, &c_big_ram, None, None).is_none());
     }
 }

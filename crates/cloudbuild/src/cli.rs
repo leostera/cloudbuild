@@ -370,6 +370,16 @@ enum Commands {
         docker: Option<String>,
         #[arg(long, default_value_t = 4)]
         max_concurrency: u32,
+        #[arg(long = "max-cores")]
+        max_cores: Option<u32>,
+        #[arg(long = "max-memory-gb")]
+        max_memory_gb: Option<u64>,
+        #[arg(long = "min-free-ram-gb")]
+        min_free_ram_gb: Option<u64>,
+        #[arg(long = "max-load-ratio")]
+        max_load_ratio: Option<f32>,
+        #[arg(long = "low-priority")]
+        low_priority: bool,
         #[arg(long = "rbe-listen", default_value = DEFAULT_RBE_LISTEN)]
         rbe_listen: SocketAddr,
         #[arg(long = "no-rbe")]
@@ -536,6 +546,7 @@ enum TagsAction {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum DaemonAction {
     /// Run the daemon in the foreground (mesh agent + local RBE gateway).
     Run {
@@ -584,6 +595,26 @@ enum DaemonAction {
         /// Maximum concurrent build jobs accepted by this machine.
         #[arg(long, default_value_t = 4)]
         max_concurrency: u32,
+
+        /// Maximum CPU cores committed to CloudBuild jobs (enforced via CARGO_BUILD_JOBS / Docker --cpus).
+        #[arg(long = "max-cores")]
+        max_cores: Option<u32>,
+
+        /// Maximum RAM (GiB) committed to CloudBuild jobs.
+        #[arg(long = "max-memory-gb")]
+        max_memory_gb: Option<u64>,
+
+        /// Minimum free host RAM (GiB) to keep untouched; pauses new jobs when free RAM drops below this.
+        #[arg(long = "min-free-ram-gb")]
+        min_free_ram_gb: Option<u64>,
+
+        /// Per-node load ceiling (`load_avg_1m / cpu_cores`, e.g. `0.60`) stricter than the cluster default.
+        #[arg(long = "max-load-ratio")]
+        max_load_ratio: Option<f32>,
+
+        /// Run remote jobs at background/low OS priority (`taskpolicy -b` on macOS, `nice -n 10` on Linux).
+        #[arg(long = "low-priority")]
+        low_priority: bool,
 
         /// Local gRPC address for the REAPI v2.2 RBE gateway (default `127.0.0.1:8980`).
         #[arg(long = "rbe-listen", default_value = DEFAULT_RBE_LISTEN)]
@@ -784,6 +815,11 @@ async fn run() -> Result<i32> {
             state_dir,
             docker,
             max_concurrency,
+            max_cores,
+            max_memory_gb,
+            min_free_ram_gb,
+            max_load_ratio,
+            low_priority,
             rbe_listen,
             no_rbe,
             no_agent,
@@ -805,6 +841,11 @@ async fn run() -> Result<i32> {
                     state_dir,
                     docker,
                     max_concurrency,
+                    max_cores,
+                    max_memory_gb,
+                    min_free_ram_gb,
+                    max_load_ratio,
+                    low_priority,
                     rbe_listen,
                     no_rbe,
                     no_agent,
@@ -1549,10 +1590,19 @@ async fn handle_daemon_action(
                 .or(saved.state_dir)
                 .unwrap_or_else(default_agent_state_dir);
             let docker_image = docker.or(saved.docker);
+            let job_limits = crate::server::JobResourceLimits {
+                max_cores: saved.max_cores.filter(|&c| c > 0),
+                max_memory_mb: saved
+                    .max_memory_gb
+                    .filter(|&g| g > 0)
+                    .map(|g| g.saturating_mul(1024)),
+                low_priority: saved.low_priority,
+            };
             let compute_state = if saved.enabled {
-                Some(ServerState::open_for_agent(
+                Some(ServerState::open_for_agent_with_limits(
                     &resolved_state_dir,
                     docker_image.clone(),
+                    job_limits,
                 )?)
             } else {
                 None
@@ -1679,6 +1729,11 @@ async fn handle_daemon_action(
                 state_dir: resolved_state_dir,
                 docker_image,
                 max_concurrency: max_conc,
+                max_cores: saved.max_cores,
+                max_memory_gb: saved.max_memory_gb,
+                min_free_ram_gb: saved.min_free_ram_gb,
+                max_load_ratio: saved.max_load_ratio,
+                low_priority: saved.low_priority,
                 storage: advertised_storage,
                 relay: advertised_relay,
                 shared_active_jobs: Some(shared_active_jobs),
@@ -1693,6 +1748,11 @@ async fn handle_daemon_action(
             state_dir,
             docker,
             max_concurrency,
+            max_cores,
+            max_memory_gb,
+            min_free_ram_gb,
+            max_load_ratio,
+            low_priority,
             rbe_listen,
             no_rbe,
             no_agent,
@@ -1738,6 +1798,28 @@ async fn handle_daemon_action(
                 agent_cfg.docker = docker.clone();
             }
             agent_cfg.max_concurrency = Some(max_concurrency.max(1));
+            if let Some(c) = max_cores {
+                anyhow::ensure!(c >= 1, "--max-cores must be >= 1");
+                agent_cfg.max_cores = Some(c);
+            }
+            if let Some(g) = max_memory_gb {
+                anyhow::ensure!(g >= 1, "--max-memory-gb must be >= 1");
+                agent_cfg.max_memory_gb = Some(g);
+            }
+            if let Some(g) = min_free_ram_gb {
+                anyhow::ensure!(g >= 1, "--min-free-ram-gb must be >= 1");
+                agent_cfg.min_free_ram_gb = Some(g);
+            }
+            if let Some(r) = max_load_ratio {
+                anyhow::ensure!(
+                    r.is_finite() && r > 0.0 && r <= 4.0,
+                    "--max-load-ratio must be in (0.0, 4.0]"
+                );
+                agent_cfg.max_load_ratio = Some(r);
+            }
+            if low_priority {
+                agent_cfg.low_priority = true;
+            }
             cfg.agent = Some(agent_cfg.clone());
             cfg.rbe = Some(RbeConfig {
                 enabled: !no_rbe,
@@ -2046,6 +2128,26 @@ async fn handle_daemon_action(
                     term.off_badge("disabled (--no-agent)")
                 },
             );
+            let mut cap_parts = vec![format!(
+                "{} slots",
+                agent_cfg.max_concurrency.unwrap_or(4)
+            )];
+            if let Some(c) = agent_cfg.max_cores {
+                cap_parts.push(format!("max {c} cores"));
+            }
+            if let Some(m) = agent_cfg.max_memory_gb {
+                cap_parts.push(format!("max {m} GiB RAM"));
+            }
+            if let Some(f) = agent_cfg.min_free_ram_gb {
+                cap_parts.push(format!("keep {f} GiB free"));
+            }
+            if let Some(r) = agent_cfg.max_load_ratio {
+                cap_parts.push(format!("pause > {:.0}% load", r * 100.0));
+            }
+            if agent_cfg.low_priority {
+                cap_parts.push("low-priority".to_owned());
+            }
+            term.kv("Capacity", &cap_parts.join(" · "));
             term.kv(
                 "Declared tags",
                 &if declared.is_empty() {
@@ -2452,6 +2554,35 @@ fn config_list_entries(cfg: &Config) -> Vec<(&'static str, String)> {
             agent.max_concurrency.unwrap_or(4).to_string(),
         ),
         (
+            "daemon.max_cores",
+            agent
+                .max_cores
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "daemon.max_memory_gb",
+            agent
+                .max_memory_gb
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "daemon.min_free_ram_gb",
+            agent
+                .min_free_ram_gb
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        (
+            "daemon.max_load_ratio",
+            agent
+                .max_load_ratio
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+        ("daemon.low_priority", agent.low_priority.to_string()),
+        (
             "daemon.docker",
             agent.docker.unwrap_or_else(|| "-".to_owned()),
         ),
@@ -2560,6 +2691,24 @@ fn config_get_key(cfg: &Config, key: &str) -> Result<Option<String>> {
                 .unwrap_or(4)
                 .to_string(),
         ),
+        "daemon.max_cores" | "agent.max_cores" => {
+            agent.and_then(|a| a.max_cores).map(|v| v.to_string())
+        }
+        "daemon.max_memory_gb" | "agent.max_memory_gb" => {
+            agent.and_then(|a| a.max_memory_gb).map(|v| v.to_string())
+        }
+        "daemon.min_free_ram_gb" | "agent.min_free_ram_gb" => {
+            agent.and_then(|a| a.min_free_ram_gb).map(|v| v.to_string())
+        }
+        "daemon.max_load_ratio" | "agent.max_load_ratio" => agent
+            .and_then(|a| a.max_load_ratio)
+            .map(|v| format!("{v:.2}")),
+        "daemon.low_priority" | "agent.low_priority" => Some(
+            agent
+                .map(|a| a.low_priority)
+                .unwrap_or(false)
+                .to_string(),
+        ),
         "daemon.docker" | "agent.docker" => agent.and_then(|a| a.docker.clone()),
         "daemon.state_dir" | "agent.state_dir" => agent
             .and_then(|a| a.state_dir.as_ref())
@@ -2660,6 +2809,48 @@ fn config_set_key(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
             cfg.agent
                 .get_or_insert_with(AgentConfig::default)
                 .max_concurrency = Some(n);
+        }
+        "daemon.max_cores" | "agent.max_cores" => {
+            let n: u32 = value
+                .parse()
+                .with_context(|| format!("expected positive integer, got `{value}`"))?;
+            anyhow::ensure!(n >= 1, "max_cores must be >= 1");
+            cfg.agent.get_or_insert_with(AgentConfig::default).max_cores = Some(n);
+        }
+        "daemon.max_memory_gb" | "agent.max_memory_gb" => {
+            let n: u64 = value
+                .parse()
+                .with_context(|| format!("expected positive integer GiB, got `{value}`"))?;
+            anyhow::ensure!(n >= 1, "max_memory_gb must be >= 1");
+            cfg.agent
+                .get_or_insert_with(AgentConfig::default)
+                .max_memory_gb = Some(n);
+        }
+        "daemon.min_free_ram_gb" | "agent.min_free_ram_gb" => {
+            let n: u64 = value
+                .parse()
+                .with_context(|| format!("expected positive integer GiB, got `{value}`"))?;
+            anyhow::ensure!(n >= 1, "min_free_ram_gb must be >= 1");
+            cfg.agent
+                .get_or_insert_with(AgentConfig::default)
+                .min_free_ram_gb = Some(n);
+        }
+        "daemon.max_load_ratio" | "agent.max_load_ratio" => {
+            let r: f32 = value
+                .parse()
+                .with_context(|| format!("expected number in (0.0, 4.0], got `{value}`"))?;
+            anyhow::ensure!(
+                r.is_finite() && r > 0.0 && r <= 4.0,
+                "max_load_ratio must be in (0.0, 4.0]"
+            );
+            cfg.agent
+                .get_or_insert_with(AgentConfig::default)
+                .max_load_ratio = Some(r);
+        }
+        "daemon.low_priority" | "agent.low_priority" => {
+            cfg.agent
+                .get_or_insert_with(AgentConfig::default)
+                .low_priority = parse_bool_value(value)?;
         }
         "daemon.docker" | "agent.docker" => {
             cfg.agent.get_or_insert_with(AgentConfig::default).docker = Some(value.to_owned());
@@ -2822,6 +3013,31 @@ fn config_unset_key(cfg: &mut Config, key: &str) -> Result<()> {
         "daemon.max_concurrency" | "agent.max_concurrency" => {
             if let Some(a) = &mut cfg.agent {
                 a.max_concurrency = None;
+            }
+        }
+        "daemon.max_cores" | "agent.max_cores" => {
+            if let Some(a) = &mut cfg.agent {
+                a.max_cores = None;
+            }
+        }
+        "daemon.max_memory_gb" | "agent.max_memory_gb" => {
+            if let Some(a) = &mut cfg.agent {
+                a.max_memory_gb = None;
+            }
+        }
+        "daemon.min_free_ram_gb" | "agent.min_free_ram_gb" => {
+            if let Some(a) = &mut cfg.agent {
+                a.min_free_ram_gb = None;
+            }
+        }
+        "daemon.max_load_ratio" | "agent.max_load_ratio" => {
+            if let Some(a) = &mut cfg.agent {
+                a.max_load_ratio = None;
+            }
+        }
+        "daemon.low_priority" | "agent.low_priority" => {
+            if let Some(a) = &mut cfg.agent {
+                a.low_priority = false;
             }
         }
         "daemon.docker" | "agent.docker" => {
@@ -4075,6 +4291,20 @@ mod tests {
             config_get_key(&cfg, "daemon.tags").unwrap().as_deref(),
             Some("ios-signing,xcode")
         );
+        config_set_key(&mut cfg, "daemon.max_cores", "6").unwrap();
+        config_set_key(&mut cfg, "daemon.max_memory_gb", "24").unwrap();
+        config_set_key(&mut cfg, "daemon.min_free_ram_gb", "12").unwrap();
+        config_set_key(&mut cfg, "daemon.max_load_ratio", "0.60").unwrap();
+        config_set_key(&mut cfg, "daemon.low_priority", "true").unwrap();
+        assert_eq!(config_get_key(&cfg, "daemon.max_cores").unwrap().as_deref(), Some("6"));
+        assert_eq!(config_get_key(&cfg, "daemon.max_memory_gb").unwrap().as_deref(), Some("24"));
+        assert_eq!(config_get_key(&cfg, "daemon.min_free_ram_gb").unwrap().as_deref(), Some("12"));
+        assert_eq!(config_get_key(&cfg, "daemon.max_load_ratio").unwrap().as_deref(), Some("0.60"));
+        assert_eq!(config_get_key(&cfg, "daemon.low_priority").unwrap().as_deref(), Some("true"));
+        config_unset_key(&mut cfg, "daemon.max_cores").unwrap();
+        config_unset_key(&mut cfg, "daemon.low_priority").unwrap();
+        assert_eq!(config_get_key(&cfg, "daemon.max_cores").unwrap(), None);
+        assert_eq!(config_get_key(&cfg, "daemon.low_priority").unwrap().as_deref(), Some("false"));
         config_unset_key(&mut cfg, "rbe.enabled").unwrap();
         assert_eq!(
             config_get_key(&cfg, "rbe.enabled").unwrap().as_deref(),

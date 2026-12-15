@@ -46,6 +46,13 @@ pub struct ServeOptions {
     pub cloudflare_mode: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct JobResourceLimits {
+    pub max_cores: Option<u32>,
+    pub max_memory_mb: Option<u64>,
+    pub low_priority: bool,
+}
+
 pub struct ServerState {
     cas: CasStore,
     sha256_cas_dir: PathBuf,
@@ -54,12 +61,21 @@ pub struct ServerState {
     token: Option<String>,
     allow_unauthenticated: bool,
     docker_image: Option<String>,
+    resource_limits: JobResourceLimits,
     workspace_locks: Mutex<HashMap<WorkspaceId, Arc<Mutex<()>>>>,
     host_info: HostInfoResult,
 }
 
 impl ServerState {
     pub fn open_for_agent(state_dir: &Path, docker_image: Option<String>) -> Result<Arc<Self>> {
+        Self::open_for_agent_with_limits(state_dir, docker_image, JobResourceLimits::default())
+    }
+
+    pub fn open_for_agent_with_limits(
+        state_dir: &Path,
+        docker_image: Option<String>,
+        limits: JobResourceLimits,
+    ) -> Result<Arc<Self>> {
         let opts = ServeOptions {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             state_dir: state_dir.to_path_buf(),
@@ -68,10 +84,14 @@ impl ServerState {
             docker_image,
             cloudflare_mode: false,
         };
-        Self::new(opts)
+        Self::new_with_limits(opts, limits)
     }
 
     fn new(opts: ServeOptions) -> Result<Arc<Self>> {
+        Self::new_with_limits(opts, JobResourceLimits::default())
+    }
+
+    fn new_with_limits(opts: ServeOptions, resource_limits: JobResourceLimits) -> Result<Arc<Self>> {
         fs::create_dir_all(&opts.state_dir)
             .with_context(|| format!("creating state dir {}", opts.state_dir.display()))?;
         let cas = CasStore::open(&opts.state_dir)?;
@@ -91,6 +111,7 @@ impl ServerState {
             token: opts.token,
             allow_unauthenticated: opts.allow_unauthenticated,
             docker_image: opts.docker_image,
+            resource_limits,
             workspace_locks: Mutex::new(HashMap::new()),
             host_info,
         }))
@@ -1099,6 +1120,12 @@ fn build_exec_command(
     if let Some(image) = &state.docker_image {
         let mut cmd = Command::new("docker");
         cmd.arg("run").arg("--rm");
+        if let Some(cores) = state.resource_limits.max_cores.filter(|&c| c > 0) {
+            cmd.arg("--cpus").arg(cores.to_string());
+        }
+        if let Some(mem_mb) = state.resource_limits.max_memory_mb.filter(|&m| m > 0) {
+            cmd.arg("--memory").arg(format!("{mem_mb}m"));
+        }
         cmd.arg("-v")
             .arg(format!("{}:/workspace/src", src_dir.display()));
         cmd.arg("-v")
@@ -1110,6 +1137,22 @@ fn build_exec_command(
         cmd.arg("-w").arg(rel_workdir);
         cmd.arg("-e").arg("CARGO_TARGET_DIR=/workspace/target");
         cmd.arg("-e").arg(format!("CARGO_TERM_COLOR={color_val}"));
+        if let Some(cores) = state.resource_limits.max_cores.filter(|&c| c > 0) {
+            let cs = cores.to_string();
+            for key in [
+                "CARGO_BUILD_JOBS",
+                "RAYON_NUM_THREADS",
+                "CMAKE_BUILD_PARALLEL_LEVEL",
+                "NUM_JOBS",
+            ] {
+                if !params.env.contains_key(key) {
+                    cmd.arg("-e").arg(format!("{key}={cs}"));
+                }
+            }
+            if !params.env.contains_key("MAKEFLAGS") {
+                cmd.arg("-e").arg(format!("MAKEFLAGS=-j{cs}"));
+            }
+        }
         for (k, v) in &params.env {
             cmd.arg("-e").arg(format!("{k}={v}"));
         }
@@ -1131,13 +1174,63 @@ fn build_exec_command(
         PathBuf::from(&params.program)
     };
 
-    let mut cmd = Command::new(&resolved_program);
+    let mut cmd = if state.resource_limits.low_priority {
+        #[cfg(target_os = "macos")]
+        {
+            if Path::new("/usr/sbin/taskpolicy").is_file() {
+                let mut c = Command::new("/usr/sbin/taskpolicy");
+                c.arg("-b").arg(&resolved_program).args(&params.args);
+                c
+            } else {
+                let mut c = Command::new("nice");
+                c.arg("-n")
+                    .arg("10")
+                    .arg(&resolved_program)
+                    .args(&params.args);
+                c
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut c = Command::new("nice");
+            c.arg("-n")
+                .arg("10")
+                .arg(&resolved_program)
+                .args(&params.args);
+            c
+        }
+        #[cfg(not(unix))]
+        {
+            let mut c = Command::new(&resolved_program);
+            c.args(&params.args);
+            c
+        }
+    } else {
+        let mut c = Command::new(&resolved_program);
+        c.args(&params.args);
+        c
+    };
     cmd.current_dir(cwd)
-        .args(&params.args)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_TERM_COLOR", color_val)
         .env("CLOUDBUILD", "local")
         .env("CARGO_CLOUD", "local");
+    if let Some(cores) = state.resource_limits.max_cores.filter(|&c| c > 0) {
+        let cs = cores.to_string();
+        for key in [
+            "CARGO_BUILD_JOBS",
+            "RAYON_NUM_THREADS",
+            "CMAKE_BUILD_PARALLEL_LEVEL",
+            "NUM_JOBS",
+        ] {
+            if !params.env.contains_key(key) {
+                cmd.env(key, &cs);
+            }
+        }
+        if !params.env.contains_key("MAKEFLAGS") {
+            cmd.env("MAKEFLAGS", format!("-j{cs}"));
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         if params

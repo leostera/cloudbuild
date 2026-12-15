@@ -295,6 +295,21 @@ pub struct AgentConfig {
     pub docker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<u32>,
+    /// Optional CPU core cap committed to CloudBuild jobs (`CARGO_BUILD_JOBS`, Docker `--cpus`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cores: Option<u32>,
+    /// Optional RAM cap (GiB) committed to CloudBuild jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_gb: Option<u64>,
+    /// Optional minimum free host RAM (GiB) to preserve; stops taking new jobs when free RAM drops below this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_ram_gb: Option<u64>,
+    /// Optional per-node load ceiling (`load_avg_1m / cpu_cores`, e.g. `0.60`) stricter than the cluster default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_load_ratio: Option<f32>,
+    /// Run remote jobs at background/low OS CPU priority (`taskpolicy -b` on macOS, `nice -n 10` on Linux).
+    #[serde(default)]
+    pub low_priority: bool,
 }
 
 impl Default for AgentConfig {
@@ -307,6 +322,11 @@ impl Default for AgentConfig {
             state_dir: None,
             docker: None,
             max_concurrency: None,
+            max_cores: None,
+            max_memory_gb: None,
+            min_free_ram_gb: None,
+            max_load_ratio: None,
+            low_priority: false,
         }
     }
 }

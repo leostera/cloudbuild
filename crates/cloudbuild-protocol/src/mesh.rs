@@ -252,7 +252,7 @@ pub struct RelayCapability {
     pub caching: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeCapabilities {
     pub node_id: NodeId,
     pub hostname: String,
@@ -271,10 +271,30 @@ pub struct NodeCapabilities {
     pub properties: BTreeMap<String, String>,
     pub max_concurrency: u32,
     pub protocol_version: u32,
+    /// Optional per-node CPU core budget committed to CloudBuild jobs (enforced via
+    /// `CARGO_BUILD_JOBS`/`RAYON_NUM_THREADS`/Docker `--cpus`). `None` = all host cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_cores: Option<u32>,
+    /// Optional per-node RAM budget (MiB) committed to CloudBuild jobs. `None` = full host RAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_memory_mb: Option<u64>,
+    /// Optional host free-RAM floor (MiB): router pauses new jobs when `free_memory_mb` falls below this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_ram_mb: Option<u64>,
+    /// Optional per-node load ceiling (`load_avg_1m / cpu_cores`) overriding the cluster overload ratio when stricter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_load_ratio: Option<f32>,
+    /// When `true`, spawned build jobs run at background/low OS priority (`taskpolicy -b` / `nice -n 10`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub low_priority: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayCapability>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

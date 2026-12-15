@@ -33,6 +33,11 @@ export interface NodeCapabilities {
   readonly properties?: Record<string, string> | undefined;
   readonly max_concurrency: number;
   readonly protocol_version: number;
+  readonly committed_cores?: number | undefined;
+  readonly committed_memory_mb?: number | undefined;
+  readonly min_free_ram_mb?: number | undefined;
+  readonly max_load_ratio?: number | undefined;
+  readonly low_priority?: boolean | undefined;
   readonly storage?: StorageCapability | undefined;
   readonly relay?: RelayCapability | undefined;
 }
@@ -539,11 +544,28 @@ export function nodeSatisfiesConstraints(
     }
   }
 
+  if (
+    cap.min_free_ram_mb !== undefined &&
+    cap.min_free_ram_mb > 0 &&
+    tel &&
+    tel.free_memory_mb > 0 &&
+    tel.free_memory_mb < cap.min_free_ram_mb
+  ) {
+    return {
+      ok: false,
+      reason: `free RAM ${tel.free_memory_mb} MiB below node reserve ${cap.min_free_ram_mb} MiB`,
+    };
+  }
+
   if (constraints.min_memory_mb !== undefined) {
-    if (cap.total_memory_mb < constraints.min_memory_mb) {
+    const effectiveTotalRam =
+      cap.committed_memory_mb !== undefined && cap.committed_memory_mb > 0
+        ? Math.min(cap.total_memory_mb, cap.committed_memory_mb)
+        : cap.total_memory_mb;
+    if (effectiveTotalRam < constraints.min_memory_mb) {
       return {
         ok: false,
-        reason: `total RAM ${cap.total_memory_mb} MiB < ${constraints.min_memory_mb} MiB`,
+        reason: `committed RAM ${effectiveTotalRam} MiB < ${constraints.min_memory_mb} MiB`,
       };
     }
     if (tel && tel.free_memory_mb < constraints.min_memory_mb * 0.5) {
@@ -591,11 +613,22 @@ export function nodeLoadRatio(node: LiveNodeView): number {
   return load / cores;
 }
 
+export function effectiveNodeOverloadRatio(
+  node: LiveNodeView,
+  clusterOverloadRatio = OVERLOAD_LOAD_RATIO,
+): number {
+  const nodeLimit = node.capabilities.max_load_ratio;
+  if (typeof nodeLimit === "number" && Number.isFinite(nodeLimit) && nodeLimit > 0) {
+    return Math.min(clusterOverloadRatio, nodeLimit);
+  }
+  return clusterOverloadRatio;
+}
+
 export function isNodeOverloaded(
   node: LiveNodeView,
   overloadRatio = OVERLOAD_LOAD_RATIO,
 ): boolean {
-  return nodeLoadRatio(node) > overloadRatio;
+  return nodeLoadRatio(node) > effectiveNodeOverloadRatio(node, overloadRatio);
 }
 
 export function clusterLoadRatio(nodes: readonly LiveNodeView[]): number {
