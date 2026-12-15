@@ -381,12 +381,33 @@ pub fn find_real_tool(tool: ShimmedTool, shim_dir: &Path) -> Result<PathBuf> {
     )
 }
 
+fn strip_shim_dir_from_path(
+    path_var: &std::ffi::OsStr,
+    shim_dir: &Path,
+) -> std::ffi::OsString {
+    let skip_canon = fs::canonicalize(shim_dir).unwrap_or_else(|_| shim_dir.to_path_buf());
+    let filtered: Vec<PathBuf> = std::env::split_paths(path_var)
+        .filter(|dir| {
+            let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            dir_canon != skip_canon
+        })
+        .collect();
+    std::env::join_paths(filtered).unwrap_or_else(|_| path_var.to_os_string())
+}
+
 /// Execute the real local tool binary with identical stdio and exit code.
+///
+/// Strips `shim_dir` from the child `PATH` so downstream wrappers (e.g. `cargo-gc` shims)
+/// never re-discover our shim and recurse.
 pub fn run_local_tool(tool: ShimmedTool, args: &[String]) -> Result<i32> {
     let shim_dir = default_shim_dir()?;
     let real = find_real_tool(tool, &shim_dir)?;
-    let status = Command::new(&real)
-        .args(args)
+    let mut cmd = Command::new(&real);
+    cmd.args(args);
+    if let Some(path_var) = std::env::var_os("PATH") {
+        cmd.env("PATH", strip_shim_dir_from_path(&path_var, &shim_dir));
+    }
+    let status = cmd
         .status()
         .with_context(|| format!("spawning local {}", real.display()))?;
     Ok(status.code().unwrap_or(1))
