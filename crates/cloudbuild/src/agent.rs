@@ -656,19 +656,6 @@ pub fn install_macos_menubar() -> Result<PathBuf> {
         bail!("swiftc failed compiling CloudBuild Menu Bar: {}", stderr.trim());
     }
 
-    let _ = StdCommand::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&staging_bin)
-        .output();
-
-    fs::rename(&staging_bin, &bin_path).with_context(|| {
-        format!(
-            "installing {} -> {}",
-            staging_bin.display(),
-            bin_path.display()
-        )
-    })?;
-
     let info_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -699,6 +686,25 @@ pub fn install_macos_menubar() -> Result<PathBuf> {
 "#;
     fs::write(&info_plist_path, info_plist)
         .with_context(|| format!("writing {}", info_plist_path.display()))?;
+
+    fs::rename(&staging_bin, &bin_path).with_context(|| {
+        format!(
+            "installing {} -> {}",
+            staging_bin.display(),
+            bin_path.display()
+        )
+    })?;
+
+    let sign_out = StdCommand::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&app_dir)
+        .output();
+    if let Ok(o) = sign_out
+        && !o.status.success()
+    {
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        bail!("codesign failed for CloudBuild.app: {}", stderr.trim());
+    }
 
     let agent_plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
