@@ -158,6 +158,36 @@ pub fn classify_cargo_args_pure(args: &[String]) -> RouteDecision {
     }
 }
 
+/// If the Cargo command was wrapped via `cargo gc <subcmd> ...` (e.g. from `cargo-gc`),
+/// strip the leading `gc` wrapper token so remote peers without `cargo-gc` installed
+/// (Linux / Cloudflare Containers) can execute the underlying Cargo command directly.
+pub fn unwrap_cargo_gc_args(args: &[String]) -> Vec<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if i == 0 && arg.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-C" | "--color" | "--config" | "-Z" | "--explain") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if arg == "gc" && args.get(i + 1).is_some() {
+            let mut out = Vec::with_capacity(args.len().saturating_sub(1));
+            out.extend_from_slice(&args[..i]);
+            out.extend_from_slice(&args[i + 1..]);
+            return out;
+        }
+        break;
+    }
+    args.to_vec()
+}
+
 /// Pure Bun command router:
 /// - `bun run build` / `bun run typecheck` / `bun run check` / `bun run test` -> Remote
 /// - `bun test` / `bun build` -> Remote
@@ -263,7 +293,8 @@ pub fn classify_vite_args_pure(args: &[String]) -> RouteDecision {
     }
 }
 
-/// Extract the Cargo subcommand name, skipping leading `+toolchain` and global flags.
+/// Extract the Cargo subcommand name, skipping leading `+toolchain`, global flags,
+/// and an optional `gc` wrapper (`cargo gc test ...`).
 pub fn extract_cargo_subcommand(args: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < args.len() {
@@ -280,6 +311,10 @@ pub fn extract_cargo_subcommand(args: &[String]) -> Option<&str> {
             continue;
         }
         if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if arg == "gc" {
             i += 1;
             continue;
         }
@@ -397,13 +432,16 @@ fn strip_shim_dir_from_path(
 
 /// Execute the real local tool binary with identical stdio and exit code.
 ///
-/// Strips `shim_dir` from the child `PATH` so downstream wrappers (e.g. `cargo-gc` shims)
-/// never re-discover our shim and recurse.
+/// Strips `shim_dir` from the child `PATH` and sets `CLOUDBUILD=local` so downstream
+/// wrappers (e.g. `cargo-gc` shims) or additional symlinks (e.g. `~/.pi/agent/bin/cargo`)
+/// never re-enter remote routing or recurse infinitely.
 pub fn run_local_tool(tool: ShimmedTool, args: &[String]) -> Result<i32> {
     let shim_dir = default_shim_dir()?;
     let real = find_real_tool(tool, &shim_dir)?;
     let mut cmd = Command::new(&real);
-    cmd.args(args);
+    cmd.args(args)
+        .env("CLOUDBUILD", "local")
+        .env("CARGO_CLOUD", "local");
     if let Some(path_var) = std::env::var_os("PATH") {
         cmd.env("PATH", strip_shim_dir_from_path(&path_var, &shim_dir));
     }
@@ -442,6 +480,22 @@ mod tests {
                 preserve_dirs: vec![],
                 artifact_dirs: vec![],
             }
+        );
+        assert_eq!(
+            classify_cargo_args_pure(&s(&["gc", "test", "-p", "foo"])),
+            RouteDecision::Remote {
+                fetch_artifacts: false,
+                preserve_dirs: vec![],
+                artifact_dirs: vec![],
+            }
+        );
+        assert_eq!(
+            unwrap_cargo_gc_args(&s(&["+nightly", "gc", "test", "-p", "foo"])),
+            s(&["+nightly", "test", "-p", "foo"])
+        );
+        assert_eq!(
+            classify_cargo_args_pure(&s(&["gc", "--help"])),
+            RouteDecision::LocalPassthrough
         );
         assert_eq!(
             classify_cargo_args_pure(&s(&["metadata", "--format-version=1"])),

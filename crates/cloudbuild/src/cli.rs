@@ -3779,14 +3779,20 @@ async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {
     let Ok((_name, host)) = cfg.resolve_host(host_override, proj.as_ref()) else {
         return run_local_tool(tool, args);
     };
-    let constraints = resolve_shim_constraints(tool, args, binding.as_ref(), proj.as_ref())?;
+    let remote_args = if tool == ShimmedTool::Cargo {
+        crate::shim::unwrap_cargo_gc_args(args)
+    } else {
+        args.to_vec()
+    };
+    let constraints =
+        resolve_shim_constraints(tool, &remote_args, binding.as_ref(), proj.as_ref())?;
 
     let summary = run_remote_exec(
         &host,
         &cwd,
         RemoteExecRequest {
             program: tool.program_name().to_owned(),
-            args: args.to_vec(),
+            args: remote_args,
             fetch_artifacts,
             preserve_dirs,
             artifact_dirs,
