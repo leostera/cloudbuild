@@ -416,15 +416,29 @@ pub fn find_real_tool(tool: ShimmedTool, shim_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-fn strip_shim_dir_from_path(
+fn strip_shim_dirs_from_path(
     path_var: &std::ffi::OsStr,
+    tool: ShimmedTool,
     shim_dir: &Path,
+    self_canon: Option<&Path>,
 ) -> std::ffi::OsString {
     let skip_canon = fs::canonicalize(shim_dir).unwrap_or_else(|_| shim_dir.to_path_buf());
     let filtered: Vec<PathBuf> = std::env::split_paths(path_var)
         .filter(|dir| {
             let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-            dir_canon != skip_canon
+            if dir_canon == skip_canon {
+                return false;
+            }
+            if let Some(me) = self_canon {
+                let candidate = dir.join(tool.binary_name());
+                if candidate.is_file()
+                    && let Ok(cand_canon) = fs::canonicalize(&candidate)
+                    && cand_canon == me
+                {
+                    return false;
+                }
+            }
+            true
         })
         .collect();
     std::env::join_paths(filtered).unwrap_or_else(|_| path_var.to_os_string())
@@ -432,18 +446,25 @@ fn strip_shim_dir_from_path(
 
 /// Execute the real local tool binary with identical stdio and exit code.
 ///
-/// Strips `shim_dir` from the child `PATH` and sets `CLOUDBUILD=local` so downstream
-/// wrappers (e.g. `cargo-gc` shims) or additional symlinks (e.g. `~/.pi/agent/bin/cargo`)
-/// never re-enter remote routing or recurse infinitely.
+/// Strips `shim_dir` AND any other PATH directory containing a symlink to `cloudbuild`
+/// (e.g. `~/.pi/agent/bin/cargo`) from the child `PATH`, and sets `CLOUDBUILD=local` so
+/// downstream wrappers (such as `cargo-gc`'s `cargo-shim`) never bounce back into our
+/// shim and ping-pong infinitely.
 pub fn run_local_tool(tool: ShimmedTool, args: &[String]) -> Result<i32> {
     let shim_dir = default_shim_dir()?;
     let real = find_real_tool(tool, &shim_dir)?;
+    let self_canon = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok());
     let mut cmd = Command::new(&real);
     cmd.args(args)
         .env("CLOUDBUILD", "local")
         .env("CARGO_CLOUD", "local");
     if let Some(path_var) = std::env::var_os("PATH") {
-        cmd.env("PATH", strip_shim_dir_from_path(&path_var, &shim_dir));
+        cmd.env(
+            "PATH",
+            strip_shim_dirs_from_path(&path_var, tool, &shim_dir, self_canon.as_deref()),
+        );
     }
     let status = cmd
         .status()
