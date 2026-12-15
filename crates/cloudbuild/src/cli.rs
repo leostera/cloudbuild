@@ -3371,6 +3371,106 @@ fn merge_tag_lists(
     all.into_iter().collect()
 }
 
+fn find_cargo_manifest_ancestor(start: &std::path::Path) -> bool {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if dir.join("Cargo.toml").is_file() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn has_explicit_cargo_target(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--target" || a.starts_with("--target="))
+}
+
+fn resolve_shim_constraints(
+    tool: ShimmedTool,
+    args: &[String],
+    binding: Option<&PathBinding>,
+    proj: Option<&crate::config::ProjectCloudConfig>,
+) -> Result<RouteConstraints> {
+    let bound_cloud = binding.map(|b| b.cloud).unwrap_or(false);
+    let proj_cloud = proj.and_then(|p| p.cloud).unwrap_or(false);
+    let cloud_only =
+        bound_cloud || (binding.and_then(|b| b.node.as_ref()).is_none() && proj_cloud);
+
+    let node_str = if cloud_only {
+        None
+    } else {
+        binding
+            .and_then(|b| b.node.as_deref())
+            .or_else(|| proj.and_then(|p| p.node.as_deref()))
+    };
+    let node = node_str.map(NodeId::parse).transpose()?;
+
+    let mut require_tags = Vec::new();
+    if let Some(b) = binding {
+        for t in &b.tags {
+            if !t.trim().is_empty() {
+                let tag = CapabilityTag::parse(t)?;
+                if !require_tags.contains(&tag) {
+                    require_tags.push(tag);
+                }
+            }
+        }
+    }
+    if let Some(p) = proj {
+        for t in &p.tags {
+            if !t.trim().is_empty() {
+                let tag = CapabilityTag::parse(t)?;
+                if !require_tags.contains(&tag) {
+                    require_tags.push(tag);
+                }
+            }
+        }
+    }
+    if cloud_only {
+        let container_tag = CapabilityTag::parse("container")?;
+        if !require_tags.contains(&container_tag) {
+            require_tags.push(container_tag);
+        }
+    }
+
+    let os_str = binding
+        .and_then(|b| b.os.as_deref())
+        .or_else(|| proj.and_then(|p| p.os.as_deref()));
+    let arch_str = binding
+        .and_then(|b| b.arch.as_deref())
+        .or_else(|| proj.and_then(|p| p.arch.as_deref()));
+    let mut os = os_str.map(str::parse::<OsKind>).transpose()?;
+    let mut arch = arch_str.map(str::parse::<ArchKind>).transpose()?;
+
+    // For native Cargo invocations (no explicit cloud/node/os/arch/--target), match host
+    // OS & architecture so offloaded builds produce native binaries & run native tests
+    // on another matching peer in the mesh rather than returning a foreign-OS binary.
+    if tool == ShimmedTool::Cargo
+        && !cloud_only
+        && node.is_none()
+        && os.is_none()
+        && arch.is_none()
+        && !has_explicit_cargo_target(args)
+    {
+        os = Some(OsKind::current());
+        arch = Some(ArchKind::current());
+    }
+
+    Ok(RouteConstraints {
+        node,
+        require_tags,
+        min_versions: std::collections::BTreeMap::new(),
+        probes: Vec::new(),
+        os,
+        arch,
+        gpu: false,
+        min_memory_mb: None,
+        fallback: FallbackPolicy::Container,
+    })
+}
+
 async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {
     let RouteDecision::Remote {
         fetch_artifacts,
@@ -3382,15 +3482,25 @@ async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {
     };
 
     let cwd = std::env::current_dir()?;
+    if tool == ShimmedTool::Cargo && !find_cargo_manifest_ancestor(&cwd) {
+        return run_local_tool(tool, args);
+    }
+
     let proj = load_project_cloud_config(&cwd);
     if proj.as_ref().and_then(|p| p.enabled) == Some(false) {
         return run_local_tool(tool, args);
     }
 
     let cfg = Config::load()?;
-    let Ok((_name, host)) = cfg.resolve_host(None, proj.as_ref()) else {
+    let binding = cfg.resolve_binding(&cwd).cloned();
+    let host_override = binding
+        .as_ref()
+        .and_then(|b| b.host.as_ref().map(|h| h.as_str()))
+        .filter(|h| !h.eq_ignore_ascii_case("cloud") || cfg.hosts.keys().any(|k| k.as_str() == *h));
+    let Ok((_name, host)) = cfg.resolve_host(host_override, proj.as_ref()) else {
         return run_local_tool(tool, args);
     };
+    let constraints = resolve_shim_constraints(tool, args, binding.as_ref(), proj.as_ref())?;
 
     let summary = run_remote_exec(
         &host,
@@ -3401,7 +3511,7 @@ async fn run_shim_mode(tool: ShimmedTool, args: &[String]) -> Result<i32> {
             fetch_artifacts,
             preserve_dirs,
             artifact_dirs,
-            constraints: RouteConstraints::default(),
+            constraints,
             capture_output: false,
         },
     )
