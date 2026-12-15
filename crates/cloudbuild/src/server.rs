@@ -1009,12 +1009,13 @@ async fn run_exec(
         let cdir = cwd.clone();
         let tdir = target_dir.clone();
         let artifact_dirs = params.artifact_dirs.clone();
+        let cargo_args = params.args.clone();
         let is_cargo = params.program == "cargo";
         tokio::task::spawn_blocking(move || {
             if !artifact_dirs.is_empty() {
                 collect_workspace_artifact_dirs(&sdir, &cdir, &artifact_dirs, build_started_wall)
             } else if is_cargo {
-                collect_cargo_artifacts(&tdir, build_started_wall)
+                collect_cargo_artifacts(&tdir, build_started_wall, &cargo_args)
             } else {
                 Vec::new()
             }
@@ -1447,31 +1448,70 @@ fn collect_tree_rec(root: &Path, dir: &Path, out: &mut Vec<ArtifactMeta>) {
 }
 
 /// Discover top-level executable/library artifacts inside `<target_dir>/<profile>/`.
-fn collect_cargo_artifacts(target_dir: &Path, _since: SystemTime) -> Vec<ArtifactMeta> {
-    let mut artifacts = Vec::new();
-    let Ok(entries) = fs::read_dir(target_dir) else {
-        return artifacts;
-    };
+fn cargo_active_profile(args: &[String]) -> String {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--release" || a == "-r" {
+            return "release".to_owned();
+        }
+        if let Some(p) = a.strip_prefix("--profile=") {
+            return if p == "dev" { "debug" } else { p }.to_owned();
+        }
+        if a == "--profile"
+            && let Some(p) = args.get(i + 1)
+        {
+            return if p == "dev" { "debug" } else { p.as_str() }.to_owned();
+        }
+        i += 1;
+    }
+    "debug".to_owned()
+}
 
-    for entry in entries.flatten() {
-        let profile_dir = entry.path();
-        if !profile_dir.is_dir() {
-            continue;
+fn cargo_explicit_bins(args: &[String]) -> Vec<String> {
+    let mut bins = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(b) = a.strip_prefix("--bin=") {
+            bins.push(b.to_owned());
+        } else if a == "--bin"
+            && let Some(b) = args.get(i + 1)
+        {
+            bins.push(b.clone());
+            i += 1;
         }
-        let Some(profile_name) = profile_dir.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if matches!(profile_name, "tmp" | "doc" | "package") {
-            continue;
-        }
-        collect_profile_dir(target_dir, &profile_dir, &mut artifacts);
+        i += 1;
+    }
+    bins
+}
+
+fn collect_cargo_artifacts(
+    target_dir: &Path,
+    since: SystemTime,
+    cargo_args: &[String],
+) -> Vec<ArtifactMeta> {
+    let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
+    let active_profile = cargo_active_profile(cargo_args);
+    let explicit_bins = cargo_explicit_bins(cargo_args);
+    let mut artifacts = Vec::new();
+
+    let profile_dir = target_dir.join(&active_profile);
+    if profile_dir.is_dir() {
+        collect_profile_dir(target_dir, &profile_dir, cutoff, &explicit_bins, &mut artifacts);
     }
 
     artifacts.sort_by(|a, b| a.path.cmp(&b.path));
     artifacts
 }
 
-fn collect_profile_dir(target_dir: &Path, profile_dir: &Path, out: &mut Vec<ArtifactMeta>) {
+fn collect_profile_dir(
+    target_dir: &Path,
+    profile_dir: &Path,
+    cutoff: SystemTime,
+    explicit_bins: &[String],
+    out: &mut Vec<ArtifactMeta>,
+) {
     let Ok(entries) = fs::read_dir(profile_dir) else {
         return;
     };
@@ -1489,9 +1529,22 @@ fn collect_profile_dir(target_dir: &Path, profile_dir: &Path, out: &mut Vec<Arti
         if name.starts_with('.')
             || name.ends_with(".d")
             || name.ends_with(".rmeta")
+            || name.ends_with(".rlib")
             || name == "CACHEDIR.TAG"
         {
             continue;
+        }
+        if !explicit_bins.is_empty() {
+            let stem = name.strip_suffix(".exe").unwrap_or(name);
+            if !explicit_bins.iter().any(|b| b == stem) {
+                continue;
+            }
+        } else {
+            let (_, exec) = artifact_mode(&meta, name);
+            let fresh = meta.modified().map(|m| m >= cutoff).unwrap_or(false);
+            if !exec && !fresh {
+                continue;
+            }
         }
 
         let Ok(rel_under_target) = path.strip_prefix(target_dir) else {
