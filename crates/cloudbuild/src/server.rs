@@ -124,7 +124,7 @@ impl ServerState {
         &self.workspaces_dir
     }
 
-    fn workspace_dir(&self, id: &WorkspaceId) -> PathBuf {
+    pub fn workspace_dir(&self, id: &WorkspaceId) -> PathBuf {
         self.workspaces_dir.join(id.as_str())
     }
 
@@ -1447,8 +1447,7 @@ fn collect_tree_rec(root: &Path, dir: &Path, out: &mut Vec<ArtifactMeta>) {
 }
 
 /// Discover top-level executable/library artifacts inside `<target_dir>/<profile>/`.
-fn collect_cargo_artifacts(target_dir: &Path, since: SystemTime) -> Vec<ArtifactMeta> {
-    let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
+fn collect_cargo_artifacts(target_dir: &Path, _since: SystemTime) -> Vec<ArtifactMeta> {
     let mut artifacts = Vec::new();
     let Ok(entries) = fs::read_dir(target_dir) else {
         return artifacts;
@@ -1465,19 +1464,14 @@ fn collect_cargo_artifacts(target_dir: &Path, since: SystemTime) -> Vec<Artifact
         if matches!(profile_name, "tmp" | "doc" | "package") {
             continue;
         }
-        collect_profile_dir(target_dir, &profile_dir, cutoff, &mut artifacts);
+        collect_profile_dir(target_dir, &profile_dir, &mut artifacts);
     }
 
     artifacts.sort_by(|a, b| a.path.cmp(&b.path));
     artifacts
 }
 
-fn collect_profile_dir(
-    target_dir: &Path,
-    profile_dir: &Path,
-    cutoff: SystemTime,
-    out: &mut Vec<ArtifactMeta>,
-) {
+fn collect_profile_dir(target_dir: &Path, profile_dir: &Path, out: &mut Vec<ArtifactMeta>) {
     let Ok(entries) = fs::read_dir(profile_dir) else {
         return;
     };
@@ -1496,11 +1490,6 @@ fn collect_profile_dir(
             || name.ends_with(".d")
             || name.ends_with(".rmeta")
             || name == "CACHEDIR.TAG"
-        {
-            continue;
-        }
-        if let Ok(mtime) = meta.modified()
-            && mtime < cutoff
         {
             continue;
         }

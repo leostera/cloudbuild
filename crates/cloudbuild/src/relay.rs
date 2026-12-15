@@ -510,12 +510,24 @@ async fn handle_direct_artifacts_get(
         }
     }
 
+    let ws_dir = compute.workspace_dir(&ws_id);
     let ws_src = compute.workspace_src_dir(&ws_id);
     let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         use std::io::Write;
         let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
         for rel in &validated_paths {
-            let full = rel.join_under(&ws_src);
+            // Cargo artifacts live under `<ws>/target/...`, whereas generic tool outputs
+            // (e.g. `dist/...`) live under `<ws>/src/...`.
+            let full = if rel.as_str().starts_with("target/") {
+                let under_ws = rel.join_under(&ws_dir);
+                if under_ws.is_file() {
+                    under_ws
+                } else {
+                    rel.join_under(&ws_src)
+                }
+            } else {
+                rel.join_under(&ws_src)
+            };
             if !full.is_file() {
                 continue;
             }

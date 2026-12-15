@@ -1102,52 +1102,72 @@ pub async fn run_remote_exec(
         }
 
         if !downloaded_fast && let Some(peer) = &direct_peer {
-            let art_paths: Vec<RelPath> = exec_result
-                .artifacts
-                .iter()
-                .filter(|a| !a.is_dir && a.symlink_target.is_none())
-                .map(|a| a.path.clone())
-                .collect();
-            let label = format!(
-                "{} ({} artifacts, lz4)",
-                scanned.workspace_id.as_str(),
-                art_paths.len()
-            );
-            emit_local_transfer_bg(TransferRecord {
-                id: xfer_id.clone(),
-                ts_epoch_ms: 0,
-                from: peer.node_id.clone(),
-                to: "local".to_owned(),
-                kind: "artifact-lz4".to_owned(),
-                label: label.clone(),
-                bytes: 0,
-                total_bytes: Some(total_art_bytes),
-                duration_ms: 0,
-                status: "active".to_owned(),
-            });
-            if let Ok((written_paths, raw_bytes, wire_bytes)) =
-                try_direct_bulk_download(peer, &scanned.workspace_id, &art_paths, &ws_root).await
-            {
-                fetched_artifacts = written_paths;
-                emit_local_transfer(TransferRecord {
+            let mut mode_map = std::collections::HashMap::new();
+            let mut art_paths: Vec<RelPath> = Vec::new();
+            for a in &exec_result.artifacts {
+                if a.is_dir || a.symlink_target.is_some() {
+                    continue;
+                }
+                let local_dest = a.path.join_under(&ws_root);
+                if local_file_matches_artifact(&local_dest, &a.hash, a.len) {
+                    fetched_artifacts.push(a.path.clone());
+                    continue;
+                }
+                mode_map.insert(a.path.as_str().to_owned(), a.mode);
+                art_paths.push(a.path.clone());
+            }
+
+            if art_paths.is_empty() {
+                downloaded_fast = true;
+            } else {
+                let label = format!(
+                    "{} ({} artifacts, lz4)",
+                    scanned.workspace_id.as_str(),
+                    art_paths.len()
+                );
+                emit_local_transfer_bg(TransferRecord {
                     id: xfer_id.clone(),
                     ts_epoch_ms: 0,
                     from: peer.node_id.clone(),
                     to: "local".to_owned(),
                     kind: "artifact-lz4".to_owned(),
-                    label: format!(
-                        "{} ({} artifacts, {} wire)",
-                        scanned.workspace_id.as_str(),
-                        fetched_artifacts.len(),
-                        fmt_bytes_short(wire_bytes)
-                    ),
-                    bytes: raw_bytes,
+                    label: label.clone(),
+                    bytes: 0,
                     total_bytes: Some(total_art_bytes),
-                    duration_ms: xfer_started.elapsed().as_millis() as u64,
-                    status: "done".to_owned(),
-                })
-                .await;
-                downloaded_fast = true;
+                    duration_ms: 0,
+                    status: "active".to_owned(),
+                });
+                if let Ok((written_paths, raw_bytes, wire_bytes)) = try_direct_bulk_download(
+                    peer,
+                    &scanned.workspace_id,
+                    &art_paths,
+                    &mode_map,
+                    &ws_root,
+                )
+                .await
+                    && written_paths.len() == art_paths.len()
+                {
+                    fetched_artifacts.extend(written_paths);
+                    emit_local_transfer(TransferRecord {
+                        id: xfer_id.clone(),
+                        ts_epoch_ms: 0,
+                        from: peer.node_id.clone(),
+                        to: "local".to_owned(),
+                        kind: "artifact-lz4".to_owned(),
+                        label: format!(
+                            "{} ({} artifacts, {} wire)",
+                            scanned.workspace_id.as_str(),
+                            fetched_artifacts.len(),
+                            fmt_bytes_short(wire_bytes)
+                        ),
+                        bytes: raw_bytes,
+                        total_bytes: Some(total_art_bytes),
+                        duration_ms: xfer_started.elapsed().as_millis() as u64,
+                        status: "done".to_owned(),
+                    })
+                    .await;
+                    downloaded_fast = true;
+                }
             }
         }
 
@@ -1572,10 +1592,25 @@ async fn try_direct_bulk_upload(
     Ok(wire_len)
 }
 
+fn local_file_matches_artifact(
+    path: &Path,
+    expected_hash: &ContentHash,
+    expected_len: u64,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_len {
+        return false;
+    }
+    matches!(cloudbuild_sync::hash_file(path), Ok((h, l)) if h == *expected_hash && l == expected_len)
+}
+
 async fn try_direct_bulk_download(
     peer: &DirectHttpPeer,
     workspace_id: &WorkspaceId,
     paths: &[RelPath],
+    modes: &std::collections::HashMap<String, u32>,
     ws_root: &Path,
 ) -> Result<(Vec<RelPath>, u64, u64)> {
     #[derive(Serialize)]
@@ -1598,6 +1633,7 @@ async fn try_direct_bulk_download(
     .await?;
     let wire_bytes = compressed.len() as u64;
     let root = ws_root.to_path_buf();
+    let mode_map = modes.clone();
 
     let (written, raw_bytes) =
         tokio::task::spawn_blocking(move || -> Result<(Vec<RelPath>, u64)> {
@@ -1624,7 +1660,22 @@ async fn try_direct_bulk_download(
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&dest, &fbuf)?;
+                // Write atomically via a fresh sibling temp file + rename so macOS AMFI / kernel
+                // vnode code-signature caches never reject an in-place overwritten Mach-O binary.
+                let tmp = dest.with_file_name(format!(
+                    ".{}.cb-tmp-{}",
+                    dest.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("artifact"),
+                    std::process::id()
+                ));
+                std::fs::write(&tmp, &fbuf)?;
+                #[cfg(unix)]
+                if let Some(&mode) = mode_map.get(rel.as_str()) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+                }
+                std::fs::rename(&tmp, &dest)?;
                 total_raw = total_raw.saturating_add(flen);
                 written.push(rel);
             }
