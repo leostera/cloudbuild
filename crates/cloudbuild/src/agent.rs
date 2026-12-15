@@ -615,16 +615,19 @@ const MENUBAR_SWIFT_SOURCE: &str = include_str!("../../../apps/menubar/CloudBuil
 #[cfg(target_os = "macos")]
 pub fn install_macos_menubar() -> Result<PathBuf> {
     let home = home_dir()?;
-    let app_dir = home.join("Applications").join("CloudBuild.app");
-    let macos_dir = app_dir.join("Contents").join("MacOS");
-    let bin_path = macos_dir.join("CloudBuildMenuBar");
-    let staging_bin = macos_dir.join(format!("CloudBuildMenuBar.new.{}", std::process::id()));
-    let info_plist_path = app_dir.join("Contents").join("Info.plist");
+    let apps_dir = home.join("Applications");
+    let app_dir = apps_dir.join("CloudBuild.app");
+    let staging_app = apps_dir.join(format!("CloudBuild.app.new.{}", std::process::id()));
+    let staging_macos_dir = staging_app.join("Contents").join("MacOS");
+    let staging_bin = staging_macos_dir.join("CloudBuildMenuBar");
+    let staging_info_plist = staging_app.join("Contents").join("Info.plist");
+    let bin_path = app_dir.join("Contents").join("MacOS").join("CloudBuildMenuBar");
     let launch_agents_dir = home.join("Library").join("LaunchAgents");
     let agent_plist_path = launch_agents_dir.join("dev.cloudbuild.menubar.plist");
 
-    fs::create_dir_all(&macos_dir)
-        .with_context(|| format!("creating {}", macos_dir.display()))?;
+    let _ = fs::remove_dir_all(&staging_app);
+    fs::create_dir_all(&staging_macos_dir)
+        .with_context(|| format!("creating {}", staging_macos_dir.display()))?;
     fs::create_dir_all(&launch_agents_dir)
         .with_context(|| format!("creating {}", launch_agents_dir.display()))?;
 
@@ -651,7 +654,7 @@ pub fn install_macos_menubar() -> Result<PathBuf> {
 
     let compile_out = compile_out.context("running `swiftc` to compile CloudBuild Menu Bar")?;
     if !compile_out.status.success() {
-        let _ = fs::remove_file(&staging_bin);
+        let _ = fs::remove_dir_all(&staging_app);
         let stderr = String::from_utf8_lossy(&compile_out.stderr);
         bail!("swiftc failed compiling CloudBuild Menu Bar: {}", stderr.trim());
     }
@@ -684,27 +687,40 @@ pub fn install_macos_menubar() -> Result<PathBuf> {
 </dict>
 </plist>
 "#;
-    fs::write(&info_plist_path, info_plist)
-        .with_context(|| format!("writing {}", info_plist_path.display()))?;
+    fs::write(&staging_info_plist, info_plist)
+        .with_context(|| format!("writing {}", staging_info_plist.display()))?;
 
-    fs::rename(&staging_bin, &bin_path).with_context(|| {
-        format!(
-            "installing {} -> {}",
-            staging_bin.display(),
-            bin_path.display()
-        )
-    })?;
-
+    // Sign the fresh staging .app bundle BEFORE swapping it into ~/Applications so
+    // macOS AMFI never serves a stale vnode CDHash for an overwritten Mach-O binary.
     let sign_out = StdCommand::new("codesign")
         .args(["--force", "--deep", "--sign", "-"])
-        .arg(&app_dir)
+        .arg(&staging_app)
         .output();
     if let Ok(o) = sign_out
         && !o.status.success()
     {
+        let _ = fs::remove_dir_all(&staging_app);
         let stderr = String::from_utf8_lossy(&o.stderr);
         bail!("codesign failed for CloudBuild.app: {}", stderr.trim());
     }
+
+    if let Ok(uid) = current_uid() {
+        let _ = StdCommand::new("launchctl")
+            .args(["bootout", &format!("gui/{uid}/dev.cloudbuild.menubar")])
+            .output();
+    }
+
+    if app_dir.exists() {
+        fs::remove_dir_all(&app_dir)
+            .with_context(|| format!("removing previous {}", app_dir.display()))?;
+    }
+    fs::rename(&staging_app, &app_dir).with_context(|| {
+        format!(
+            "installing {} -> {}",
+            staging_app.display(),
+            app_dir.display()
+        )
+    })?;
 
     let agent_plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -733,19 +749,11 @@ pub fn install_macos_menubar() -> Result<PathBuf> {
 
     if let Ok(uid) = current_uid() {
         let domain = format!("gui/{uid}");
-        let label = format!("{domain}/dev.cloudbuild.menubar");
-        let loaded = StdCommand::new("launchctl")
-            .args(["print", &label])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !loaded {
-            let _ = StdCommand::new("launchctl")
-                .args(["bootstrap", &domain, &agent_plist_path.display().to_string()])
-                .output();
-        }
         let _ = StdCommand::new("launchctl")
-            .args(["kickstart", "-k", &label])
+            .args(["bootstrap", &domain, &agent_plist_path.display().to_string()])
+            .output();
+        let _ = StdCommand::new("launchctl")
+            .args(["kickstart", "-k", &format!("{domain}/dev.cloudbuild.menubar")])
             .output();
     }
 
