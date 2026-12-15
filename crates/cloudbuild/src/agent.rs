@@ -793,6 +793,130 @@ pub fn uninstall_macos_menubar() -> Result<bool> {
     Ok(false)
 }
 
+#[cfg(target_os = "linux")]
+fn linux_tray_unit_path() -> Result<PathBuf> {
+    let home = home_dir()?;
+    Ok(home
+        .join(".config")
+        .join("systemd")
+        .join("user")
+        .join("cloudbuild-tray.service"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn install_linux_tray() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("locating current cloudbuild binary")?;
+    let unit_path = linux_tray_unit_path()?;
+    if let Some(parent) = unit_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+
+    let unit = format!(
+        "[Unit]\n\
+         Description=CloudBuild Desktop Tray\n\
+         After=graphical-session.target cloudbuild-agent.service\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={} daemon tray\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exe.display(),
+    );
+    fs::write(&unit_path, unit)
+        .with_context(|| format!("writing {}", unit_path.display()))?;
+
+    let mut reload = StdCommand::new("systemctl");
+    reload.args(["--user", "daemon-reload"]);
+    apply_linux_user_bus_env(&mut reload);
+    let _ = reload.output();
+
+    let mut enable = StdCommand::new("systemctl");
+    enable.args(["--user", "enable", "cloudbuild-tray.service"]);
+    apply_linux_user_bus_env(&mut enable);
+    let _ = enable.output();
+
+    // Only start immediately if a session D-Bus socket exists (desktop session active).
+    if has_linux_session_bus() {
+        let mut restart = StdCommand::new("systemctl");
+        restart.args(["--user", "restart", "cloudbuild-tray.service"]);
+        apply_linux_user_bus_env(&mut restart);
+        let out = restart.output().context("starting cloudbuild-tray.service")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("systemctl --user restart cloudbuild-tray.service failed: {}", stderr.trim());
+        }
+    }
+
+    Ok(unit_path)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_linux_tray() -> Result<PathBuf> {
+    bail!("Linux systemd tray is only supported on Linux")
+}
+
+#[cfg(target_os = "linux")]
+pub fn uninstall_linux_tray() -> Result<bool> {
+    let unit = linux_tray_unit_path()?;
+    let mut cmd = StdCommand::new("systemctl");
+    cmd.args(["--user", "disable", "--now", "cloudbuild-tray.service"]);
+    apply_linux_user_bus_env(&mut cmd);
+    let _ = cmd.output();
+    let existed = unit.exists();
+    if existed {
+        let _ = fs::remove_file(&unit);
+    }
+    Ok(existed)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn uninstall_linux_tray() -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_runtime_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    current_uid()
+        .ok()
+        .map(|uid| PathBuf::from(format!("/run/user/{uid}")))
+        .filter(|p| p.is_dir())
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_session_bus() -> bool {
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        && !addr.is_empty()
+    {
+        return true;
+    }
+    linux_runtime_dir()
+        .map(|d| d.join("bus").exists())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_user_bus_env(cmd: &mut StdCommand) {
+    if let Some(dir) = linux_runtime_dir() {
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            cmd.env("XDG_RUNTIME_DIR", &dir);
+        }
+        let bus = dir.join("bus");
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && bus.exists() {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", bus.display()));
+        }
+    }
+}
+
 pub fn uninstall_agent_service() -> Result<Option<PathBuf>> {
     if cfg!(target_os = "macos") {
         let _ = uninstall_macos_menubar();
@@ -812,6 +936,7 @@ pub fn uninstall_agent_service() -> Result<Option<PathBuf>> {
         }
         Ok(if existed { Some(plist) } else { None })
     } else if cfg!(target_os = "linux") {
+        let _ = uninstall_linux_tray();
         let unit = systemd_unit_path()?;
         let _ = StdCommand::new("systemctl")
             .args(["--user", "disable", "--now", "cloudbuild-agent.service"])

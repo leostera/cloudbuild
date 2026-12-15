@@ -376,7 +376,7 @@ enum Commands {
         no_rbe: bool,
         #[arg(long = "no-agent")]
         no_agent: bool,
-        #[arg(long = "no-menubar")]
+        #[arg(long = "no-menubar", alias = "no-tray")]
         no_menubar: bool,
         #[arg(long = "configure-bazelrc")]
         configure_bazelrc: bool,
@@ -597,8 +597,8 @@ enum DaemonAction {
         #[arg(long = "no-agent")]
         no_agent: bool,
 
-        /// Skip installing the macOS Menu Bar companion app (`~/Applications/CloudBuild.app`).
-        #[arg(long = "no-menubar")]
+        /// Skip installing the desktop Menu Bar / system tray companion (`CloudBuild.app` on macOS, `cloudbuild-tray.service` on Linux).
+        #[arg(long = "no-menubar", alias = "no-tray")]
         no_menubar: bool,
 
         /// Automatically add `build:cloud --remote_executor=...` to ~/.bazelrc without prompting.
@@ -637,6 +637,9 @@ enum DaemonAction {
     Uninstall,
     /// Show status of the installed OS background service.
     Status,
+    /// Run the desktop system tray companion in the foreground (Linux SNI / AppIndicator).
+    #[command(hide = true)]
+    Tray,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1791,9 +1794,14 @@ async fn handle_daemon_action(
                 max_concurrency: max_concurrency.max(1),
             })?;
 
-            let menubar_result: Option<Result<PathBuf>> = if cfg!(target_os = "macos") && !no_menubar
-            {
-                Some(crate::agent::install_macos_menubar())
+            let menubar_result: Option<Result<PathBuf>> = if !no_menubar {
+                if cfg!(target_os = "macos") {
+                    Some(crate::agent::install_macos_menubar())
+                } else if cfg!(target_os = "linux") {
+                    Some(crate::agent::install_linux_tray())
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1881,10 +1889,15 @@ async fn handle_daemon_action(
             } else {
                 term.kv("RBE gateway", &term.off_badge("disabled (--no-rbe)"));
             }
+            let tray_label = if cfg!(target_os = "linux") {
+                "Desktop tray"
+            } else {
+                "Menu bar"
+            };
             match menubar_result {
                 Some(Ok(app_path)) => {
                     term.kv(
-                        "Menu bar",
+                        tray_label,
                         &format!(
                             "{}  {}",
                             term.ok_badge("installed"),
@@ -1894,12 +1907,12 @@ async fn handle_daemon_action(
                 }
                 Some(Err(err)) => {
                     term.kv(
-                        "Menu bar",
+                        tray_label,
                         &term.dim(&format!("skipped ({err})")),
                     );
                 }
-                None if cfg!(target_os = "macos") => {
-                    term.kv("Menu bar", &term.off_badge("disabled (--no-menubar)"));
+                None if cfg!(target_os = "macos") || cfg!(target_os = "linux") => {
+                    term.kv(tray_label, &term.off_badge("disabled (--no-menubar)"));
                 }
                 None => {}
             }
@@ -2089,6 +2102,7 @@ async fn handle_daemon_action(
             }
             Ok(0)
         }
+        DaemonAction::Tray => crate::tray::run_tray().await,
     }
 }
 

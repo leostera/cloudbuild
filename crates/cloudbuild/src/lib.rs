@@ -10,5 +10,6 @@ pub mod relay;
 pub mod rustc_wrapper;
 pub mod server;
 pub mod shim;
+pub mod tray;
 pub mod ui;
 pub mod vfs_cmd;
