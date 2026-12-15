@@ -8,6 +8,7 @@ struct LocalNodesSnapshot: Decodable {
     let containers: [CloudContainerSummary]?
     let direct_peers: [String: DirectPeerProbe]
     let upstream_rtt_ms: UInt64?
+    let self_node_id: String?
 }
 
 struct NodeSummary: Decodable {
@@ -92,6 +93,37 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func localHostShortName() -> String {
+        let raw = ProcessInfo.processInfo.hostName
+        let base = raw.split(separator: ".").first.map(String.init) ?? raw
+        return base.lowercased()
+    }
+
+    private func resolveLocalNode(in snap: LocalNodesSnapshot) -> NodeSummary? {
+        if let selfId = snap.self_node_id, !selfId.isEmpty {
+            if let exact = snap.nodes.first(where: { $0.node_id == selfId }) {
+                return exact
+            }
+        }
+        let host = localHostShortName()
+        return snap.nodes.first(where: { $0.node_id.lowercased() == host })
+    }
+
+    private func localMacLoadAvg1m() -> Double {
+        var avgs = [Double](repeating: 0.0, count: 3)
+        if getloadavg(&avgs, 3) >= 1 {
+            return max(0.0, avgs[0])
+        }
+        return 0.0
+    }
+
+    private func formatCompactLoad(_ value: Double) -> String {
+        if value >= 100.0 {
+            return String(format: "%.0f", value)
+        }
+        return String(format: "%.1f", value)
+    }
+
     private func showContextMenu() {
         let menu = NSMenu()
         let openItem = NSMenuItem(
@@ -104,20 +136,45 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         if let snap = latestSnapshot {
+            let localNode = resolveLocalNode(in: snap)
+            let localId = snap.self_node_id ?? localNode?.node_id ?? localHostShortName()
+            let localLoad = localMacLoadAvg1m()
+            let localCores = Double(max(ProcessInfo.processInfo.processorCount, 1))
+            let localPct = Int((localLoad / localCores * 100.0).rounded())
+
+            let onlineNodes = snap.nodes.filter { $0.online }
+            let clusterLoad = onlineNodes.reduce(0.0) { $0 + Double($1.telemetry?.load_avg_1m ?? 0) }
+            let clusterCores = Double(max(onlineNodes.reduce(UInt32(0)) { $0 + $1.capabilities.cpu_cores }, 1))
+            let clusterPct = Int((clusterLoad / clusterCores * 100.0).rounded())
+
+            let summaryHeader = NSMenuItem(
+                title: String(
+                    format: "Local (%@): %.1f (%d%%)  ·  Cluster: %.1f (%d%%)",
+                    localId, localLoad, localPct, clusterLoad, clusterPct
+                ),
+                action: nil,
+                keyEquivalent: ""
+            )
+            summaryHeader.isEnabled = false
+            menu.addItem(summaryHeader)
+            menu.addItem(.separator())
+
             let sorted = snap.nodes.sorted { lhs, rhs in
                 if lhs.online != rhs.online { return lhs.online && !rhs.online }
                 return lhs.node_id < rhs.node_id
             }
             for node in sorted {
+                let isSelf = node.node_id == localId
                 let dot = node.online ? "●" : "○"
-                let loadStr = node.online
-                    ? String(format: "%.1f", node.telemetry?.load_avg_1m ?? 0)
-                    : "-"
+                let loadVal = isSelf ? localLoad : (node.telemetry?.load_avg_1m ?? 0)
+                let loadStr = node.online ? String(format: "%.1f", loadVal) : "-"
                 let active = node.online ? (node.telemetry?.active_jobs ?? 0) : 0
                 let maxC = max(node.capabilities.max_concurrency, 1)
                 let latStr: String
                 if !node.online {
                     latStr = "offline"
+                } else if isSelf {
+                    latStr = "this Mac"
                 } else if let p = snap.direct_peers[node.node_id], p.direct {
                     latStr = "\(p.latency_ms)ms lan"
                 } else if let hub = snap.upstream_rtt_ms {
@@ -367,13 +424,20 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
         latestSnapshot = snap
 
         let onlineNodes = snap.nodes.filter { $0.online }
+        let localNode = resolveLocalNode(in: snap)
+        let localId = snap.self_node_id ?? localNode?.node_id ?? localHostShortName()
+        let localLoad = localMacLoadAvg1m()
+        let localCores = Double(max(ProcessInfo.processInfo.processorCount, 1))
+        let localPct = Int((localLoad / localCores * 100.0).rounded())
+
         let activeJobs = onlineNodes.reduce(UInt32(0)) { $0 + ($1.telemetry?.active_jobs ?? 0) }
             + (snap.containers ?? []).reduce(UInt32(0)) { $0 + $1.active_sessions }
-        let totalLoad = onlineNodes.reduce(0.0) { $0 + Double($1.telemetry?.load_avg_1m ?? 0) }
-        let peakLoad = onlineNodes.map { Double($0.telemetry?.load_avg_1m ?? 0) }.max() ?? 0.0
+        let clusterLoad = onlineNodes.reduce(0.0) { $0 + Double($1.telemetry?.load_avg_1m ?? 0) }
+        let clusterCores = Double(max(onlineNodes.reduce(UInt32(0)) { $0 + $1.capabilities.cpu_cores }, 1))
+        let clusterPct = Int((clusterLoad / clusterCores * 100.0).rounded())
 
         loadHistory.removeFirst()
-        loadHistory.append(peakLoad)
+        loadHistory.append(localLoad)
 
         btn.image = renderSparkIcon(
             values: loadHistory,
@@ -381,27 +445,45 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
             online: !onlineNodes.isEmpty
         )
 
+        let localStr = formatCompactLoad(localLoad)
+        let clusterStr = formatCompactLoad(clusterLoad)
         if activeJobs > 0 {
-            btn.title = String(format: " %d⚡ %.1f", activeJobs, totalLoad)
+            btn.title = " \(activeJobs)⚡ \(localStr)/\(clusterStr)"
         } else {
-            btn.title = String(format: " %.1f", totalLoad)
+            btn.title = " \(localStr)/\(clusterStr)"
         }
 
-        var tipLines = ["cloudbuild mesh — click for dash · right-click for menu", ""]
+        var tipLines = [
+            "cloudbuild mesh (local / cluster) — click for dash · right-click for menu",
+            String(
+                format: "This Mac (%@): load %.1f (%d%% of %dc)",
+                localId, localLoad, localPct, Int(localCores)
+            ),
+            String(
+                format: "Cluster (%d online): load %.1f (%d%% of %dc) · %d active",
+                onlineNodes.count, clusterLoad, clusterPct, Int(clusterCores), activeJobs
+            ),
+            "",
+        ]
         for node in onlineNodes.sorted(by: { $0.node_id < $1.node_id }) {
-            let load = node.telemetry?.load_avg_1m ?? 0
+            let isSelf = node.node_id == localId
+            let load = isSelf ? localLoad : (node.telemetry?.load_avg_1m ?? 0)
             let jobs = node.telemetry?.active_jobs ?? 0
             let maxC = max(node.capabilities.max_concurrency, 1)
             let freeG = Double(node.telemetry?.free_memory_mb ?? 0) / 1024.0
             let totG = Double(node.capabilities.total_memory_mb) / 1024.0
             let lat: String
-            if let p = snap.direct_peers[node.node_id], p.direct {
+            if isSelf {
+                lat = "this Mac"
+            } else if let p = snap.direct_peers[node.node_id], p.direct {
                 lat = "\(p.latency_ms)ms lan"
+            } else if let hub = snap.upstream_rtt_ms {
+                lat = "\(hub)ms hub"
             } else {
-                lat = "local/hub"
+                lat = "hub"
             }
             tipLines.append(
-                String(format: "● %-11s load %5.1f  %d/%d  %2.0f/%2.0fG  %@",
+                String(format: "● %-15s load %5.1f  %d/%d  %2.0f/%2.0fG  %@",
                        (node.node_id as NSString).utf8String!,
                        load, jobs, maxC, freeG, totG, lat)
             )

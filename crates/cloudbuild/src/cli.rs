@@ -376,6 +376,8 @@ enum Commands {
         no_rbe: bool,
         #[arg(long = "no-agent")]
         no_agent: bool,
+        #[arg(long = "no-menubar")]
+        no_menubar: bool,
         #[arg(long = "configure-bazelrc")]
         configure_bazelrc: bool,
         #[arg(long = "serve-cache")]
@@ -595,6 +597,10 @@ enum DaemonAction {
         #[arg(long = "no-agent")]
         no_agent: bool,
 
+        /// Skip installing the macOS Menu Bar companion app (`~/Applications/CloudBuild.app`).
+        #[arg(long = "no-menubar")]
+        no_menubar: bool,
+
         /// Automatically add `build:cloud --remote_executor=...` to ~/.bazelrc without prompting.
         #[arg(long = "configure-bazelrc")]
         configure_bazelrc: bool,
@@ -778,6 +784,7 @@ async fn run() -> Result<i32> {
             rbe_listen,
             no_rbe,
             no_agent,
+            no_menubar,
             configure_bazelrc,
             serve_cache,
             cache_max_gb,
@@ -798,6 +805,7 @@ async fn run() -> Result<i32> {
                     rbe_listen,
                     no_rbe,
                     no_agent,
+                    no_menubar,
                     configure_bazelrc,
                     serve_cache,
                     cache_max_gb,
@@ -1685,6 +1693,7 @@ async fn handle_daemon_action(
             rbe_listen,
             no_rbe,
             no_agent,
+            no_menubar,
             configure_bazelrc,
             serve_cache,
             cache_max_gb,
@@ -1782,6 +1791,13 @@ async fn handle_daemon_action(
                 max_concurrency: max_concurrency.max(1),
             })?;
 
+            let menubar_result: Option<Result<PathBuf>> = if cfg!(target_os = "macos") && !no_menubar
+            {
+                Some(crate::agent::install_macos_menubar())
+            } else {
+                None
+            };
+
             if json {
                 if !no_rbe
                     && configure_bazelrc
@@ -1794,6 +1810,11 @@ async fn handle_daemon_action(
                 } else {
                     None
                 };
+                let (menubar_path, menubar_error) = match &menubar_result {
+                    Some(Ok(p)) => (Some(p.display().to_string()), None),
+                    Some(Err(e)) => (None, Some(e.to_string())),
+                    None => (None, None),
+                };
                 #[derive(Serialize)]
                 struct InstallJson {
                     ok: bool,
@@ -1804,6 +1825,10 @@ async fn handle_daemon_action(
                     rbe_enabled: bool,
                     rbe_listen: Option<String>,
                     bazelrc: Option<BazelrcStatus>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    menubar_app: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    menubar_error: Option<String>,
                 }
                 print_json(&InstallJson {
                     ok: true,
@@ -1818,6 +1843,8 @@ async fn handle_daemon_action(
                     rbe_enabled: !no_rbe,
                     rbe_listen: (!no_rbe).then(|| format!("grpc://{rbe_listen}")),
                     bazelrc,
+                    menubar_app: menubar_path,
+                    menubar_error,
                 })?;
                 return Ok(0);
             }
@@ -1853,6 +1880,28 @@ async fn handle_daemon_action(
                 maybe_configure_bazelrc(rbe_listen, configure_bazelrc)?;
             } else {
                 term.kv("RBE gateway", &term.off_badge("disabled (--no-rbe)"));
+            }
+            match menubar_result {
+                Some(Ok(app_path)) => {
+                    term.kv(
+                        "Menu bar",
+                        &format!(
+                            "{}  {}",
+                            term.ok_badge("installed"),
+                            term.dim(&app_path.display().to_string())
+                        ),
+                    );
+                }
+                Some(Err(err)) => {
+                    term.kv(
+                        "Menu bar",
+                        &term.dim(&format!("skipped ({err})")),
+                    );
+                }
+                None if cfg!(target_os = "macos") => {
+                    term.kv("Menu bar", &term.off_badge("disabled (--no-menubar)"));
+                }
+                None => {}
             }
             Ok(0)
         }

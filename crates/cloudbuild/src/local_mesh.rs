@@ -163,6 +163,8 @@ pub struct LocalNodesSnapshot {
     pub containers: Vec<CloudContainerSummary>,
     pub direct_peers: BTreeMap<String, DirectPeerProbe>,
     pub upstream_rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_node_id: Option<String>,
     pub updated_at_epoch_ms: u64,
 }
 
@@ -635,6 +637,7 @@ async fn refresh_once(state: &ControlState, include_cache_tiers: bool) {
             containers: resp.containers,
             direct_peers,
             upstream_rtt_ms: Some(upstream_rtt_ms),
+            self_node_id: state.self_node_id.clone(),
             updated_at_epoch_ms: ts,
         });
         if let Some(tiers) = cache_tiers {

@@ -450,6 +450,7 @@ mod imp {
                 containers: vec![],
                 direct_peers: probes,
                 upstream_rtt_ms: Some(40),
+                self_node_id: None,
                 updated_at_epoch_ms: 0,
             };
 

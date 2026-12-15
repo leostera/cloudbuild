@@ -606,8 +606,182 @@ pub struct ServiceStatusInfo {
     pub summary: String,
 }
 
+#[cfg(target_os = "macos")]
+const MENUBAR_SWIFT_SOURCE: &str = include_str!("../../../apps/menubar/CloudBuildMenuBar.swift");
+
+/// Compiles and installs the native macOS Menu Bar companion app
+/// (`~/Applications/CloudBuild.app`) and its `launchd` LaunchAgent
+/// (`dev.cloudbuild.menubar`).
+#[cfg(target_os = "macos")]
+pub fn install_macos_menubar() -> Result<PathBuf> {
+    let home = home_dir()?;
+    let app_dir = home.join("Applications").join("CloudBuild.app");
+    let macos_dir = app_dir.join("Contents").join("MacOS");
+    let bin_path = macos_dir.join("CloudBuildMenuBar");
+    let staging_bin = macos_dir.join(format!("CloudBuildMenuBar.new.{}", std::process::id()));
+    let info_plist_path = app_dir.join("Contents").join("Info.plist");
+    let launch_agents_dir = home.join("Library").join("LaunchAgents");
+    let agent_plist_path = launch_agents_dir.join("dev.cloudbuild.menubar.plist");
+
+    fs::create_dir_all(&macos_dir)
+        .with_context(|| format!("creating {}", macos_dir.display()))?;
+    fs::create_dir_all(&launch_agents_dir)
+        .with_context(|| format!("creating {}", launch_agents_dir.display()))?;
+
+    let src_path = std::env::temp_dir().join(format!(
+        "cloudbuild-menubar-{}.swift",
+        std::process::id()
+    ));
+    fs::write(&src_path, MENUBAR_SWIFT_SOURCE)
+        .with_context(|| format!("writing {}", src_path.display()))?;
+
+    let compile_out = StdCommand::new("swiftc")
+        .args([
+            "-O",
+            "-framework",
+            "AppKit",
+            "-framework",
+            "Foundation",
+        ])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&staging_bin)
+        .output();
+    let _ = fs::remove_file(&src_path);
+
+    let compile_out = compile_out.context("running `swiftc` to compile CloudBuild Menu Bar")?;
+    if !compile_out.status.success() {
+        let _ = fs::remove_file(&staging_bin);
+        let stderr = String::from_utf8_lossy(&compile_out.stderr);
+        bail!("swiftc failed compiling CloudBuild Menu Bar: {}", stderr.trim());
+    }
+
+    let _ = StdCommand::new("codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&staging_bin)
+        .output();
+
+    fs::rename(&staging_bin, &bin_path).with_context(|| {
+        format!(
+            "installing {} -> {}",
+            staging_bin.display(),
+            bin_path.display()
+        )
+    })?;
+
+    let info_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>CloudBuildMenuBar</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.cloudbuild.menubar</string>
+    <key>CFBundleName</key>
+    <string>CloudBuild</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+"#;
+    fs::write(&info_plist_path, info_plist)
+        .with_context(|| format!("writing {}", info_plist_path.display()))?;
+
+    let agent_plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.cloudbuild.menubar</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>
+"#,
+        xml_escape(&bin_path.display().to_string()),
+    );
+    fs::write(&agent_plist_path, agent_plist)
+        .with_context(|| format!("writing {}", agent_plist_path.display()))?;
+
+    if let Ok(uid) = current_uid() {
+        let domain = format!("gui/{uid}");
+        let label = format!("{domain}/dev.cloudbuild.menubar");
+        let loaded = StdCommand::new("launchctl")
+            .args(["print", &label])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !loaded {
+            let _ = StdCommand::new("launchctl")
+                .args(["bootstrap", &domain, &agent_plist_path.display().to_string()])
+                .output();
+        }
+        let _ = StdCommand::new("launchctl")
+            .args(["kickstart", "-k", &label])
+            .output();
+    }
+
+    Ok(app_dir)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_macos_menubar() -> Result<PathBuf> {
+    bail!("CloudBuild Menu Bar is only supported on macOS")
+}
+
+#[cfg(target_os = "macos")]
+pub fn uninstall_macos_menubar() -> Result<bool> {
+    let home = home_dir()?;
+    let agent_plist = home
+        .join("Library")
+        .join("LaunchAgents")
+        .join("dev.cloudbuild.menubar.plist");
+    if let Ok(uid) = current_uid() {
+        let _ = StdCommand::new("launchctl")
+            .args([
+                "bootout",
+                &format!("gui/{uid}"),
+                &agent_plist.display().to_string(),
+            ])
+            .output();
+    }
+    let existed = agent_plist.exists();
+    if existed {
+        let _ = fs::remove_file(&agent_plist);
+    }
+    Ok(existed)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn uninstall_macos_menubar() -> Result<bool> {
+    Ok(false)
+}
+
 pub fn uninstall_agent_service() -> Result<Option<PathBuf>> {
     if cfg!(target_os = "macos") {
+        let _ = uninstall_macos_menubar();
         let plist = launchd_plist_path()?;
         if let Ok(uid) = current_uid() {
             let _ = StdCommand::new("launchctl")
