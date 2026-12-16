@@ -118,10 +118,30 @@ async function publishRoot(
   if (!ledger || !env.ARTIFACTS) {
     return new Response("vfs ledger unavailable", { status: 503 });
   }
-  const stored = await env.ARTIFACTS.put(rootKey(kind, name), body);
+  if (typeof (ledger as unknown as { beginPublishRoot?: unknown }).beginPublishRoot === "function") {
+    const pre = await ledger.beginPublishRoot(kind, name, refs);
+    if (!pre.ok) {
+      return Response.json(
+        {
+          error: "references missing blobs",
+          missing: pre.missing.slice(0, 100),
+          count: pre.missing.length,
+        },
+        { status: 409 },
+      );
+    }
+  }
+  const key = rootKey(kind, name);
+  const stored = await env.ARTIFACTS.put(key, body);
   const result = await ledger.publish(kind, name, body.byteLength, refs, stored?.etag ?? null);
   if (!result.ok) {
-    await env.ARTIFACTS.delete(rootKey(kind, name));
+    // Only clean up the object we wrote if no live root exists and no concurrent writer replaced it.
+    if (!result.rootLive) {
+      const current = await env.ARTIFACTS.head(key);
+      if (current && (!stored?.etag || current.etag === stored.etag)) {
+        await env.ARTIFACTS.delete(key);
+      }
+    }
     return Response.json(
       {
         error: "references missing blobs",
@@ -196,9 +216,12 @@ export async function handleVfsApiRequest(
       if (actual !== hash) {
         return new Response(`hash mismatch: expected ${hash}, got ${actual}`, { status: 400 });
       }
-      await ledger.beginUpload("b", hash);
+      const epoch = await ledger.beginUpload("b", hash);
       await env.ARTIFACTS.put(blobKey({ ns: "b", hash }), body);
-      await ledger.finishUpload("b", hash, body.byteLength);
+      const committed = await ledger.finishUpload("b", hash, body.byteLength, epoch);
+      if (committed === false) {
+        return new Response("blob upload invalidated by concurrent collection", { status: 409 });
+      }
       return new Response("ok", { status: 200 });
     }
     return new Response("method not allowed", { status: 405 });
@@ -236,12 +259,16 @@ export async function handleVfsApiRequest(
         if (object === null) {
           return new Response("upload vanished", { status: 409 });
         }
+        const epoch = await ledger.beginUpload("b", staged.hash);
         const sized = new FixedLengthStream(object.size);
         await Promise.all([
           object.body.pipeTo(sized.writable),
           env.ARTIFACTS.put(blobKey({ ns: "b", hash: staged.hash }), sized.readable),
         ]);
-        await ledger.finishUpload("b", staged.hash, object.size);
+        const committed = await ledger.finishUpload("b", staged.hash, object.size, epoch);
+        if (committed === false) {
+          return new Response("blob upload invalidated by concurrent collection", { status: 409 });
+        }
         return new Response("ok", { status: 200 });
       } finally {
         await env.ARTIFACTS.delete(staged.key);

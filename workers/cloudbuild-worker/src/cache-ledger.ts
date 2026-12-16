@@ -15,7 +15,7 @@ import type { BlobNamespace, CollectionRun, LedgerStats, Policy, RootKind } from
 import { logError, logInfo, logWarn } from "./vfs-log.ts";
 
 export { type BlobRef, blobKey, rootKey, STAGING_PREFIX, stagingKey };
-export type PublishResult = { ok: true } | { ok: false; missing: string[] };
+export type PublishResult = { ok: true } | { ok: false; missing: string[]; rootLive?: boolean };
 
 export interface LedgerEnv {
   ARTIFACTS: R2Bucket;
@@ -112,7 +112,7 @@ CREATE TABLE IF NOT EXISTS refs (
 CREATE INDEX IF NOT EXISTS refs_by_blob ON refs (ns, hash);
 CREATE TABLE IF NOT EXISTS blobs (
   ns TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, state TEXT NOT NULL,
-  created_at INTEGER NOT NULL, seen_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, seen_at INTEGER NOT NULL, upload_epoch INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (ns, hash)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS daily (
@@ -130,6 +130,8 @@ export class CacheLedger extends DurableObject<LedgerEnv> {
   private readonly policy: Policy;
   /** In-flight R2 deletions by blob key; uploads of the same blob wait for these. */
   private readonly deletions = new Map<string, Promise<void>>();
+  /** In-flight R2 deletions by root key; publishes of the same root wait for these. */
+  private readonly rootDeletions = new Map<string, Promise<void>>();
   private collecting: Promise<CollectionRun | null> | null = null;
 
   constructor(ctx: ConstructorParameters<typeof DurableObject<LedgerEnv>>[0], env: LedgerEnv) {
@@ -141,6 +143,10 @@ export class CacheLedger extends DurableObject<LedgerEnv> {
       if (!columns.some((c) => c.name === "etag")) {
         // Ledgers from 0.3 and earlier: their roots stay unbound until republished.
         this.ctx.storage.sql.exec("ALTER TABLE roots ADD COLUMN etag TEXT");
+      }
+      const blobCols = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(blobs)").toArray();
+      if (!blobCols.some((c) => c.name === "upload_epoch")) {
+        this.ctx.storage.sql.exec("ALTER TABLE blobs ADD COLUMN upload_epoch INTEGER NOT NULL DEFAULT 0");
       }
       if (this.meta("created_at") === null) {
         this.setMeta("created_at", String(Date.now()));
@@ -213,57 +219,120 @@ export class CacheLedger extends DurableObject<LedgerEnv> {
     return missing;
   }
 
+  private nextUploadEpoch(): number {
+    const next = Number(this.meta("upload_epoch_seq") ?? "0") + 1;
+    this.setMeta("upload_epoch_seq", String(next));
+    return next;
+  }
+
   /**
-   * Before an upload's R2 put: waits for any in-flight deletion of the blob so the put lands after
-   * it, then marks the blob `uploading` (or refreshes it when already live).
+   * Before an upload's R2 put: waits for any in-flight or leftover deletion of the blob so the put
+   * lands strictly after it, then marks the blob `uploading` (or refreshes it when already live)
+   * and returns the upload epoch that `finishUpload` must present to commit.
    */
-  async beginUpload(ns: BlobNamespace, hash: string): Promise<void> {
+  async beginUpload(ns: BlobNamespace, hash: string): Promise<number> {
     const key = blobKey({ ns, hash });
-    const inFlight = this.deletions.get(key);
-    if (inFlight) await inFlight;
-    if (this.blobRow(ns, hash)?.state === "deleting" && !this.deletions.has(key)) {
-      // A deletion left by a previous incarnation of this object: finish it before the put, and
-      // register it so a concurrent sweep does not issue another delete that could land later.
-      const finishing = this.env.ARTIFACTS.delete(key).then(() => {
-        this.ctx.storage.sql.exec("DELETE FROM blobs WHERE ns = ? AND hash = ? AND state = 'deleting'", ns, hash);
-      });
-      this.deletions.set(key, finishing);
-      try {
-        await finishing;
-      } finally {
-        this.deletions.delete(key);
+    for (;;) {
+      const inFlight = this.deletions.get(key);
+      if (inFlight) {
+        await inFlight;
+        continue;
       }
-    } else if (this.deletions.has(key)) {
-      await this.deletions.get(key);
+      if (this.blobRow(ns, hash)?.state === "deleting") {
+        // A deletion left by a previous incarnation or transient R2 error: finish it before the
+        // put, and register it so a concurrent sweep does not issue another delete that lands later.
+        let finish!: () => void;
+        const done = new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        this.deletions.set(key, done);
+        try {
+          await this.env.ARTIFACTS.delete(key);
+          this.ctx.storage.sql.exec("DELETE FROM blobs WHERE ns = ? AND hash = ? AND state = 'deleting'", ns, hash);
+        } finally {
+          this.deletions.delete(key);
+          finish();
+        }
+        continue;
+      }
+      break;
     }
     const now = this.now();
-    this.ctx.storage.sql.exec(
-      `INSERT INTO blobs (ns, hash, bytes, state, created_at, seen_at) VALUES (?, ?, 0, 'uploading', ?, ?)
-       ON CONFLICT (ns, hash) DO UPDATE SET seen_at = excluded.seen_at`,
-      ns,
-      hash,
-      now,
-      now,
-    );
+    return this.ctx.storage.transactionSync(() => {
+      const existing = this.blobRow(ns, hash);
+      if (existing && (existing.state === "uploading" || existing.state === "live")) {
+        this.ctx.storage.sql.exec("UPDATE blobs SET seen_at = ? WHERE ns = ? AND hash = ?", now, ns, hash);
+        return existing.upload_epoch;
+      }
+      const epoch = this.nextUploadEpoch();
+      this.ctx.storage.sql.exec(
+        "INSERT INTO blobs (ns, hash, bytes, state, created_at, seen_at, upload_epoch) VALUES (?, ?, 0, 'uploading', ?, ?, ?)",
+        ns,
+        hash,
+        now,
+        now,
+        epoch,
+      );
+      return epoch;
+    });
   }
 
-  /** After an upload's R2 put succeeded: the blob is live. */
-  finishUpload(ns: BlobNamespace, hash: string, bytes: number): void {
+  /**
+   * After an upload's R2 put succeeded: marks the blob `live` iff no GC deletion invalidated the
+   * upload epoch issued by `beginUpload`. Returns `false` if the upload was invalidated by GC.
+   */
+  finishUpload(ns: BlobNamespace, hash: string, bytes: number, uploadEpoch?: number): boolean {
+    const key = blobKey({ ns, hash });
+    if (this.deletions.has(key)) {
+      return false;
+    }
     const now = this.now();
-    this.ctx.storage.sql.exec(
-      `INSERT INTO blobs (ns, hash, bytes, state, created_at, seen_at) VALUES (?, ?, ?, 'live', ?, ?)
-       ON CONFLICT (ns, hash) DO UPDATE SET bytes = excluded.bytes, state = 'live', seen_at = excluded.seen_at`,
-      ns,
-      hash,
-      bytes,
-      now,
-      now,
-    );
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.blobRow(ns, hash);
+      if (uploadEpoch !== undefined) {
+        if (!row || (row.state !== "uploading" && row.state !== "live") || row.upload_epoch !== uploadEpoch) {
+          return false;
+        }
+        this.ctx.storage.sql.exec(
+          "UPDATE blobs SET bytes = ?, state = 'live', seen_at = ? WHERE ns = ? AND hash = ? AND state IN ('uploading', 'live') AND upload_epoch = ?",
+          bytes,
+          now,
+          ns,
+          hash,
+          uploadEpoch,
+        );
+        return true;
+      }
+      if (row?.state === "deleting") {
+        return false;
+      }
+      if (row) {
+        this.ctx.storage.sql.exec(
+          "UPDATE blobs SET bytes = ?, state = 'live', seen_at = ? WHERE ns = ? AND hash = ?",
+          bytes,
+          now,
+          ns,
+          hash,
+        );
+        return true;
+      }
+      const epoch = this.nextUploadEpoch();
+      this.ctx.storage.sql.exec(
+        "INSERT INTO blobs (ns, hash, bytes, state, created_at, seen_at, upload_epoch) VALUES (?, ?, ?, 'live', ?, ?, ?)",
+        ns,
+        hash,
+        bytes,
+        now,
+        now,
+        epoch,
+      );
+      return true;
+    });
   }
 
-  private blobRow(ns: BlobNamespace, hash: string): { state: string } | undefined {
+  private blobRow(ns: BlobNamespace, hash: string): { state: string; upload_epoch: number } | undefined {
     return this.ctx.storage.sql
-      .exec<{ state: string }>("SELECT state FROM blobs WHERE ns = ? AND hash = ?", ns, hash)
+      .exec<{ state: string; upload_epoch: number }>("SELECT state, upload_epoch FROM blobs WHERE ns = ? AND hash = ?", ns, hash)
       .toArray()[0];
   }
 
@@ -304,6 +373,40 @@ export class CacheLedger extends DurableObject<LedgerEnv> {
    * R2 may be another client's; lookups serve it only if its etag is this one
    * (specs/root-publish-race.spock). `null` leaves the root unbound (indexing without an etag).
    */
+  /**
+   * Before writing a root object to R2: waits for any in-flight expiry deletion of that root key
+   * so the new R2 put lands strictly after it, and pre-validates that all referenced blobs are
+   * live (refreshing their `seen_at`) so a 409 publish never overwrites an existing live root.
+   */
+  async beginPublishRoot(kind: RootKind, name: string, refs: BlobRef[]): Promise<PublishResult> {
+    const key = rootKey(kind, name);
+    while (this.rootDeletions.has(key)) {
+      await this.rootDeletions.get(key);
+    }
+    if (!this.isComplete()) {
+      const unknownIn = (ns: BlobNamespace) =>
+        refs.filter((r) => r.ns === ns && this.blobRow(ns, r.hash) === undefined).map((r) => r.hash);
+      await Promise.all([this.adoptFromR2("b", unknownIn("b")), this.adoptFromR2("cas", unknownIn("cas"))]);
+    }
+    const now = this.now();
+    return this.ctx.storage.transactionSync((): PublishResult => {
+      const missing = refs.filter((r) => this.blobRow(r.ns, r.hash)?.state !== "live").map((r) => r.hash);
+      if (missing.length > 0) {
+        return { ok: false, missing, rootLive: this.rootExists(kind, name) };
+      }
+      for (const ns of ["b", "cas"] as const) {
+        const hashes = JSON.stringify(refs.filter((r) => r.ns === ns).map((r) => r.hash));
+        this.ctx.storage.sql.exec(
+          "UPDATE blobs SET seen_at = ? WHERE ns = ? AND hash IN (SELECT value FROM json_each(?))",
+          now,
+          ns,
+          hashes,
+        );
+      }
+      return { ok: true };
+    });
+  }
+
   async publish(kind: RootKind, name: string, bytes: number, refs: BlobRef[], etag: string | null): Promise<PublishResult> {
     if (!this.isComplete()) {
       const unknownIn = (ns: BlobNamespace) =>
@@ -313,7 +416,7 @@ export class CacheLedger extends DurableObject<LedgerEnv> {
     const now = this.now();
     return this.ctx.storage.transactionSync((): PublishResult => {
       const missing = refs.filter((r) => this.blobRow(r.ns, r.hash)?.state !== "live").map((r) => r.hash);
-      if (missing.length > 0) return { ok: false, missing };
+      if (missing.length > 0) return { ok: false, missing, rootLive: this.rootExists(kind, name) };
       this.ctx.storage.sql.exec(
         `INSERT INTO roots (kind, name, tool, bytes, created_at, last_used_at, hits, etag) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
          ON CONFLICT (kind, name) DO UPDATE SET bytes = excluded.bytes, last_used_at = excluded.last_used_at, etag = excluded.etag`,
@@ -493,8 +596,22 @@ export class CacheLedger extends DurableObject<LedgerEnv> {
     const startedAt = this.now();
     const expired = this.expireRoots(startedAt);
     // Root objects are deleted after their ledger rows: a lookup in between is already a miss.
+    // Register in-flight root deletions so a concurrent publish of the same name waits for the
+    // delete to land before putting its new root object.
     const expiredKeys = expired.map((r) => rootKey(r.kind, r.name));
-    await mapInBatches(chunks(expiredKeys, R2_DELETE_BATCH), 4, (keys) => this.env.ARTIFACTS.delete(keys));
+    if (expiredKeys.length > 0) {
+      let finishRoots!: () => void;
+      const doneRoots = new Promise<void>((resolve) => {
+        finishRoots = resolve;
+      });
+      for (const key of expiredKeys) this.rootDeletions.set(key, doneRoots);
+      try {
+        await mapInBatches(chunks(expiredKeys, R2_DELETE_BATCH), 4, (keys) => this.env.ARTIFACTS.delete(keys));
+      } finally {
+        for (const key of expiredKeys) this.rootDeletions.delete(key);
+        finishRoots();
+      }
+    }
     const freedByRoots = expired.reduce((sum, r) => sum + r.bytes, 0);
     const swept = await this.sweepBlobs(startedAt);
     await this.sweepStaging(startedAt);
