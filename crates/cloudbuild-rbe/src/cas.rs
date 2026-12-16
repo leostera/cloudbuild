@@ -1376,13 +1376,7 @@ mod tests {
         let tiered = TieredCasStore::new(
             vec![
                 Arc::new(CacheTier::new("l1-disk", l1.clone(), true, true, true)),
-                Arc::new(CacheTier::new(
-                    "l2-linux_01",
-                    l2_offline,
-                    true,
-                    true,
-                    false,
-                )),
+                Arc::new(CacheTier::new("l2-linux_01", l2_offline, true, true, false)),
                 Arc::new(CacheTier::new("l3-r2", l3.clone(), true, true, false)),
             ],
             CacheWritePolicy::All,
@@ -1444,5 +1438,92 @@ mod tests {
         }
         tier.mark_failed(&anyhow!("5th consecutive 502")).await;
         assert!(tier.is_cooling_down().await);
+    }
+
+    #[tokio::test]
+    async fn tiered_cas_offline_l2_does_not_poison_authoritative_l3_miss() {
+        let l1 = Arc::new(MemoryCas::new());
+        let l2_offline = Arc::new(AlwaysFailCas);
+        let l3 = Arc::new(MemoryCas::new());
+
+        let tiered = TieredCasStore::new(
+            vec![
+                Arc::new(CacheTier::new("l1-disk", l1, true, true, true)),
+                Arc::new(CacheTier::new("l2-lan", l2_offline, true, true, false)),
+                Arc::new(CacheTier::new("l3-r2", l3, true, true, false)),
+            ],
+            CacheWritePolicy::PrimaryPlusAsync,
+        );
+
+        let missing = digest_of(b"brand-new-bazel-input-not-in-any-tier");
+        assert!(
+            !tiered
+                .contains_cas(&missing)
+                .await
+                .expect("offline L2 peer must not poison an authoritative L3 miss"),
+        );
+        assert!(
+            tiered
+                .get_cas(&missing)
+                .await
+                .expect("offline L2 peer must not poison an authoritative L3 get_cas miss")
+                .is_none(),
+        );
+    }
+
+    #[tokio::test]
+    async fn tiered_cas_write_policy_all_and_cooldown_never_silently_drop_writes() {
+        let l1 = Arc::new(MemoryCas::new());
+        let l2_offline = Arc::new(AlwaysFailCas);
+        let l3 = Arc::new(MemoryCas::new());
+
+        // 1. CacheWritePolicy::All must fail if any writable tier fails (strict CI durability).
+        let strict = TieredCasStore::new(
+            vec![
+                Arc::new(CacheTier::new("l1-disk", l1.clone(), true, true, true)),
+                Arc::new(CacheTier::new(
+                    "l2-lan",
+                    l2_offline.clone(),
+                    true,
+                    true,
+                    false,
+                )),
+                Arc::new(CacheTier::new("l3-r2", l3.clone(), true, true, false)),
+            ],
+            CacheWritePolicy::All,
+        );
+        let payload = Bytes::from_static(b"ci-durable-artifact");
+        let digest = digest_of(&payload);
+        assert!(
+            strict.put_cas(&digest, payload.clone()).await.is_err(),
+            "CacheWritePolicy::All must return Err when a writable tier fails"
+        );
+        assert!(
+            strict
+                .put_ac(&digest.hash, Bytes::from_static(b"ac-entry"))
+                .await
+                .is_err(),
+            "CacheWritePolicy::All put_ac must return Err when a writable tier fails"
+        );
+
+        // 2. When all writable tiers enter cooldown, put_cas & put_ac must still return Err
+        //    rather than silently returning Ok(()) without storing the blob anywhere.
+        let remote_tier = Arc::new(CacheTier::new("l2-only", l2_offline, true, true, false));
+        let remote_only =
+            TieredCasStore::new(vec![remote_tier], CacheWritePolicy::PrimaryPlusAsync);
+        for _ in 0..TIER_FAILURE_THRESHOLD {
+            let _ = remote_only.put_cas(&digest, payload.clone()).await;
+        }
+        assert!(
+            remote_only.put_cas(&digest, payload.clone()).await.is_err(),
+            "put_cas must fail when all writable tiers are in cooldown"
+        );
+        assert!(
+            remote_only
+                .put_ac(&digest.hash, Bytes::from_static(b"ac-entry"))
+                .await
+                .is_err(),
+            "put_ac must fail when all writable tiers are in cooldown"
+        );
     }
 }
