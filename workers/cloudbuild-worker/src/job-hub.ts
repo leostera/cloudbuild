@@ -71,6 +71,7 @@ interface ActiveRun {
   ws: WebSocket;
   buildId: string | null;
   cancelled: boolean;
+  timedOut: boolean;
 }
 
 function guessMimeType(name: string): string {
@@ -143,6 +144,8 @@ function shellEscapePosix(s: string): string {
 export class JobHub extends DurableObject<WorkerEnv> {
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly completionWaiters = new Map<string, Array<(job: JobRecord) => void>>();
+  private readonly inFlightUploads = new Set<string>();
+  private readonly cancelledJobs = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -409,69 +412,88 @@ export class JobHub extends DurableObject<WorkerEnv> {
     if (!upload) {
       return new Response("unknown upload id", { status: 404 });
     }
-    if (upload.confirmed || upload.consumed || upload.cleaned) {
+    if (
+      upload.confirmed ||
+      upload.consumed ||
+      upload.cleaned ||
+      this.inFlightUploads.has(upload.upload_id)
+    ) {
       // Single-write enforcement (SEP-3635 Staging requirement).
       return new Response("upload target already written", { status: 409 });
     }
 
-    const contentLengthHeader = request.headers.get("Content-Length");
-    if (contentLengthHeader) {
-      const cl = Number(contentLengthHeader);
-      if (Number.isFinite(cl)) {
-        if (cl > MAX_UPLOAD_BYTES) {
-          return new Response("upload exceeds max size", { status: 413 });
-        }
-        if (upload.expected_size !== null && cl !== upload.expected_size) {
-          return new Response(
-            `content-length mismatch: expected ${upload.expected_size}, got ${cl}`,
-            { status: 400 },
-          );
+    this.inFlightUploads.add(upload.upload_id);
+    try {
+      const contentLengthHeader = request.headers.get("Content-Length");
+      if (contentLengthHeader) {
+        const cl = Number(contentLengthHeader);
+        if (Number.isFinite(cl)) {
+          if (cl > MAX_UPLOAD_BYTES) {
+            return new Response("upload exceeds max size", { status: 413 });
+          }
+          if (upload.expected_size !== null && cl !== upload.expected_size) {
+            return new Response(
+              `content-length mismatch: expected ${upload.expected_size}, got ${cl}`,
+              { status: 400 },
+            );
+          }
         }
       }
-    }
 
-    const bytes = new Uint8Array(await request.arrayBuffer());
-    if (bytes.byteLength > MAX_UPLOAD_BYTES) {
-      return new Response("upload exceeds max size", { status: 413 });
-    }
-    if (upload.expected_size !== null && bytes.byteLength !== upload.expected_size) {
-      return new Response(
-        `size mismatch: expected ${upload.expected_size}, got ${bytes.byteLength}`,
-        { status: 400 },
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      if (bytes.byteLength > MAX_UPLOAD_BYTES) {
+        return new Response("upload exceeds max size", { status: 413 });
+      }
+      if (upload.expected_size !== null && bytes.byteLength !== upload.expected_size) {
+        return new Response(
+          `size mismatch: expected ${upload.expected_size}, got ${bytes.byteLength}`,
+          { status: 400 },
+        );
+      }
+
+      const digestHex = await sha256Hex(bytes);
+      const digestB64u = await sha256Base64Url(bytes);
+
+      // Re-check persisted state before mutating R2 in case the upload was consumed or cleaned.
+      const latest = this.getUploadRecord(upload.upload_id);
+      if (!latest || latest.confirmed || latest.consumed || latest.cleaned) {
+        return new Response("upload target already written", { status: 409 });
+      }
+
+      await this.env.ARTIFACTS.put(upload.r2_key, bytes, {
+        httpMetadata: { contentType: upload.mime_type },
+        customMetadata: {
+          upload_id: upload.upload_id,
+          filename: upload.filename,
+          sha256: digestHex,
+        },
+      });
+
+      const updateRes = this.ctx.storage.sql.exec(
+        `UPDATE uploads
+         SET actual_size = ?, sha256_hex = ?, sha256_b64url = ?, confirmed = 1
+         WHERE upload_id = ? AND confirmed = 0 AND consumed = 0 AND cleaned = 0`,
+        bytes.byteLength,
+        digestHex,
+        digestB64u,
+        upload.upload_id,
       );
+      if (updateRes.rowsWritten !== 1) {
+        return new Response("upload target already written", { status: 409 });
+      }
+
+      return Response.json(
+        {
+          artifact_id: upload.upload_id,
+          size: bytes.byteLength,
+          sha256: digestHex,
+          digest: { algorithm: "sha-256", value: digestB64u },
+        },
+        { status: 201 },
+      );
+    } finally {
+      this.inFlightUploads.delete(upload.upload_id);
     }
-
-    const digestHex = await sha256Hex(bytes);
-    const digestB64u = await sha256Base64Url(bytes);
-
-    await this.env.ARTIFACTS.put(upload.r2_key, bytes, {
-      httpMetadata: { contentType: upload.mime_type },
-      customMetadata: {
-        upload_id: upload.upload_id,
-        filename: upload.filename,
-        sha256: digestHex,
-      },
-    });
-
-    this.ctx.storage.sql.exec(
-      `UPDATE uploads
-       SET actual_size = ?, sha256_hex = ?, sha256_b64url = ?, confirmed = 1
-       WHERE upload_id = ? AND confirmed = 0`,
-      bytes.byteLength,
-      digestHex,
-      digestB64u,
-      upload.upload_id,
-    );
-
-    return Response.json(
-      {
-        artifact_id: upload.upload_id,
-        size: bytes.byteLength,
-        sha256: digestHex,
-        digest: { algorithm: "sha-256", value: digestB64u },
-      },
-      { status: 201 },
-    );
   }
 
   private async storeInlineUpload(body: {
@@ -649,6 +671,9 @@ export class JobHub extends DurableObject<WorkerEnv> {
     // Step 3: Confirm every bound file arrived in R2 and check exact size + optional sha-256.
     const verifiedUploads: Array<{ fileId: string; upload: UploadRecord; bytes: Uint8Array; sha256Hex: string; sha256B64u: string }> = [];
     for (const [fileId, uploadId] of Object.entries(fileMap)) {
+      if (this.inFlightUploads.has(uploadId)) {
+        return { ok: false, kind: "unconfirmed", message: `upload ${fileId} is still in flight` };
+      }
       const upload = this.getUploadRecord(uploadId);
       if (!upload || upload.cleaned) {
         return { ok: false, kind: "unconfirmed", message: `upload ${fileId} not found or expired` };
@@ -682,16 +707,12 @@ export class JobHub extends DurableObject<WorkerEnv> {
       verifiedUploads.push({ fileId, upload, bytes, sha256Hex: digestHex, sha256B64u: digestB64u });
     }
 
-    // Step 4: Atomically consume requestState in DO SQLite (prevents double dispatch).
-    const res = this.ctx.storage.sql.exec(
-      "UPDATE request_states SET consumed = 1 WHERE state_id = ? AND consumed = 0",
-      payload.state_id,
-    );
-    if (res.rowsWritten !== 1) {
-      return { ok: false, kind: "invalid_params", message: "requestState was already consumed" };
-    }
-
-    // Step 5: Finalize each staged object out of `staging/` into immutable `ephemeral/` or `cas/`.
+    // Step 4: Write all finalized objects to immutable `ephemeral/` or `cas/` keys BEFORE consuming
+    // requestState so a transient R2 failure never burns the single-use token or tears staging/.
+    const finalized: Array<{
+      item: (typeof verifiedUploads)[number];
+      finalKey: string;
+    }> = [];
     for (const item of verifiedUploads) {
       const finalKey = item.upload.ephemeral
         ? `ephemeral/${item.upload.upload_id}`
@@ -704,7 +725,20 @@ export class JobHub extends DurableObject<WorkerEnv> {
           sha256: item.sha256Hex,
         },
       });
-      await this.env.ARTIFACTS.delete(item.upload.r2_key);
+      finalized.push({ item, finalKey });
+    }
+
+    // Step 5: Atomically consume requestState in DO SQLite (prevents double dispatch) and update
+    // upload pointers before deleting `staging/` keys.
+    const res = this.ctx.storage.sql.exec(
+      "UPDATE request_states SET consumed = 1 WHERE state_id = ? AND consumed = 0",
+      payload.state_id,
+    );
+    if (res.rowsWritten !== 1) {
+      return { ok: false, kind: "invalid_params", message: "requestState was already consumed" };
+    }
+
+    for (const { item, finalKey } of finalized) {
       this.ctx.storage.sql.exec(
         `UPDATE uploads
          SET r2_key = ?, actual_size = ?, sha256_hex = ?, sha256_b64url = ?, confirmed = 1, consumed = 1
@@ -715,6 +749,9 @@ export class JobHub extends DurableObject<WorkerEnv> {
         item.sha256B64u,
         item.upload.upload_id,
       );
+      if (item.upload.r2_key !== finalKey) {
+        await this.env.ARTIFACTS.delete(item.upload.r2_key).catch(() => {});
+      }
     }
 
     return { ok: true, file_uploads: fileMap };
@@ -817,15 +854,32 @@ export class JobHub extends DurableObject<WorkerEnv> {
     this.ctx.waitUntil(runPromise);
 
     const waitMs = Math.max(0, Math.min(input.wait_ms ?? 0, 25_000));
-    if (waitMs > 0) {
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          const list = this.completionWaiters.get(jobId) ?? [];
-          list.push(() => resolve());
-          this.completionWaiters.set(jobId, list);
-        }),
-        new Promise<void>((resolve) => setTimeout(resolve, waitMs)),
-      ]);
+    if (waitMs > 0 && this.getJobRecord(jobId)?.status === "working") {
+      let waiterFn: ((job: JobRecord) => void) | null = null;
+      let waitTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            waiterFn = () => resolve();
+            const list = this.completionWaiters.get(jobId) ?? [];
+            list.push(waiterFn);
+            this.completionWaiters.set(jobId, list);
+          }),
+          new Promise<void>((resolve) => {
+            waitTimer = setTimeout(resolve, waitMs);
+          }),
+        ]);
+      } finally {
+        if (waitTimer) clearTimeout(waitTimer);
+        if (waiterFn) {
+          const list = this.completionWaiters.get(jobId);
+          if (list) {
+            const idx = list.indexOf(waiterFn);
+            if (idx >= 0) list.splice(idx, 1);
+            if (list.length === 0) this.completionWaiters.delete(jobId);
+          }
+        }
+      }
     }
 
     return this.getJobRecord(jobId)!;
@@ -840,10 +894,16 @@ export class JobHub extends DurableObject<WorkerEnv> {
   ): Promise<void> {
     let ws: WebSocket | null = null;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let maxJobTimeoutSecs = DEFAULT_CLUSTER_CONFIG.maxJobTimeoutSecs;
+    let timedOut = false;
+    const isCancelled = () =>
+      this.cancelledJobs.has(jobId) || this.getJobRecord(jobId)?.status !== "working";
     try {
       const clusterConfig = await getClusterConfig(this.env.KEYSTONE).catch(
         () => DEFAULT_CLUSTER_CONFIG,
       );
+      maxJobTimeoutSecs = clusterConfig.maxJobTimeoutSecs;
+      if (isCancelled()) return;
       const headers = new Headers();
       headers.set("Upgrade", "websocket");
       headers.set("X-Cloudbuild-Workspace", workspaceId);
@@ -892,7 +952,10 @@ export class JobHub extends DurableObject<WorkerEnv> {
       ws = targetResp.webSocket;
       ws.accept();
 
-      const activeRun: ActiveRun = { ws, buildId: null, cancelled: false };
+      // If cancelJob arrived while awaiting routing, close the socket immediately without running.
+      if (isCancelled()) return;
+
+      const activeRun: ActiveRun = { ws, buildId: null, cancelled: false, timedOut: false };
       this.activeRuns.set(jobId, activeRun);
       this.updateJobStatus(jobId, "working", `Connected to ${routedTo}; preparing workspace...`, routedTo);
 
@@ -1028,9 +1091,9 @@ export class JobHub extends DurableObject<WorkerEnv> {
 
       // Enforce live ClusterConfig maxJobTimeoutSecs watchdog.
       const timeoutMs = Math.max(30, clusterConfig.maxJobTimeoutSecs) * 1000;
-      let timedOut = false;
       timeoutHandle = setTimeout(() => {
         timedOut = true;
+        activeRun.timedOut = true;
         activeRun.cancelled = true;
         if (activeRun.buildId) {
           rpc.call("exec.cancel", { build_id: activeRun.buildId }).catch(() => {});
@@ -1147,7 +1210,18 @@ export class JobHub extends DurableObject<WorkerEnv> {
     } catch (err) {
       const activeRun = this.activeRuns.get(jobId);
       const msg = err instanceof Error ? err.message : String(err);
-      if (activeRun?.cancelled) {
+      if (timedOut || activeRun?.timedOut) {
+        const timeoutMsg = `Job exceeded maxJobTimeoutSecs (${maxJobTimeoutSecs}s)`;
+        await this.finishJob(jobId, {
+          status: "failed",
+          statusMessage: timeoutMsg,
+          error: { code: -32008, message: timeoutMsg },
+          inputUpload,
+          deleteAfterJob,
+          callbackUrl: input.callback_url,
+          callbackHeaders: input.callback_headers,
+        });
+      } else if (activeRun?.cancelled || this.cancelledJobs.has(jobId)) {
         await this.finishJob(jobId, {
           status: "cancelled",
           statusMessage: "Cancelled by client",
@@ -1173,6 +1247,7 @@ export class JobHub extends DurableObject<WorkerEnv> {
         timeoutHandle = null;
       }
       this.activeRuns.delete(jobId);
+      this.cancelledJobs.delete(jobId);
       if (ws) {
         try {
           ws.close(1000, "job finished");
@@ -1312,6 +1387,27 @@ export class JobHub extends DurableObject<WorkerEnv> {
       callbackHeaders?: Record<string, string> | undefined;
     },
   ): Promise<void> {
+    const nowIso = new Date().toISOString();
+    // Terminal-state immutability: atomically claim the single transition out of `working`
+    // BEFORE persisting logs or firing webhooks so concurrent finish/cancel never fires twice.
+    const claim = this.ctx.storage.sql.exec(
+      `UPDATE jobs
+       SET status = ?, status_message = ?, exit_code = ?, duration_ms = ?,
+           error_json = ?, artifacts_json = ?, updated_at = ?
+       WHERE job_id = ? AND status = 'working'`,
+      opts.status,
+      opts.statusMessage,
+      opts.exitCode ?? null,
+      opts.durationMs ?? null,
+      opts.error ? JSON.stringify(opts.error) : null,
+      JSON.stringify(opts.artifacts ?? []),
+      nowIso,
+      jobId,
+    );
+    if (claim.rowsWritten !== 1) {
+      return;
+    }
+
     // Persist full log to R2 (`logs/{job_id}.log`) if bucket is bound.
     let logR2Key: string | null = null;
     if (this.env.ARTIFACTS) {
@@ -1329,6 +1425,13 @@ export class JobHub extends DurableObject<WorkerEnv> {
         }).catch(() => {
           logR2Key = null;
         });
+        if (logR2Key) {
+          this.ctx.storage.sql.exec(
+            "UPDATE jobs SET log_r2_key = ? WHERE job_id = ?",
+            logR2Key,
+            jobId,
+          );
+        }
       }
 
       // Ephemeral input cleanup invariant (`ephemeral_cleaned_after_terminal` in Spock!).
@@ -1340,24 +1443,6 @@ export class JobHub extends DurableObject<WorkerEnv> {
         );
       }
     }
-
-    const nowIso = new Date().toISOString();
-    // Terminal-state immutability: only transition out of `working`.
-    this.ctx.storage.sql.exec(
-      `UPDATE jobs
-       SET status = ?, status_message = ?, exit_code = ?, duration_ms = ?,
-           error_json = ?, artifacts_json = ?, log_r2_key = ?, updated_at = ?
-       WHERE job_id = ? AND status = 'working'`,
-      opts.status,
-      opts.statusMessage,
-      opts.exitCode ?? null,
-      opts.durationMs ?? null,
-      opts.error ? JSON.stringify(opts.error) : null,
-      JSON.stringify(opts.artifacts ?? []),
-      logR2Key,
-      nowIso,
-      jobId,
-    );
 
     const finalJob = this.getJobRecord(jobId);
     const waiters = this.completionWaiters.get(jobId);
@@ -1382,6 +1467,7 @@ export class JobHub extends DurableObject<WorkerEnv> {
     if (!job) return false;
     if (job.status !== "working") return true;
 
+    this.cancelledJobs.add(jobId);
     const run = this.activeRuns.get(jobId);
     if (run) {
       run.cancelled = true;
