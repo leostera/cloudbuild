@@ -32,7 +32,7 @@ use crate::proto::build::bazel::remote::execution::v2::{
     Command, Digest, ExecuteOperationMetadata, ExecuteRequest, ExecuteResponse,
     ExecutedActionMetadata, ExecutionCapabilities, FindMissingBlobsRequest,
     FindMissingBlobsResponse, GetActionResultRequest, GetCapabilitiesRequest, GetTreeRequest,
-    GetTreeResponse, OutputFile, ServerCapabilities, UpdateActionResultRequest,
+    GetTreeResponse, OutputFile, ServerCapabilities, Tree, UpdateActionResultRequest,
     WaitExecutionRequest,
     action_cache_server::{ActionCache, ActionCacheServer},
     batch_read_blobs_response, batch_update_blobs_response,
@@ -703,6 +703,76 @@ impl ByteStream for RbeService {
     }
 }
 
+/// Verify that every CAS blob referenced by a cached [`ActionResult`] still exists:
+/// direct `output_files`, `output_directories` (`tree_digest`, `root_directory_digest`, and every
+/// file/directory blob referenced inside the `Tree`), and non-inlined `stdout`/`stderr` blobs.
+async fn action_result_outputs_complete(cas: &dyn CasStore, result: &ActionResult) -> Result<bool> {
+    let mut needed: Vec<Digest> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
+    let mut push_needed = |d: &Digest| {
+        if d.size_bytes == 0 && d.hash.eq_ignore_ascii_case(EMPTY_SHA256) {
+            return;
+        }
+        let key = (d.hash.to_ascii_lowercase(), d.size_bytes);
+        if seen.insert(key) {
+            needed.push(d.clone());
+        }
+    };
+
+    for f in &result.output_files {
+        if let Some(d) = &f.digest {
+            push_needed(d);
+        }
+    }
+
+    for dir in &result.output_directories {
+        if let Some(rd) = &dir.root_directory_digest {
+            push_needed(rd);
+        }
+        if let Some(td) = &dir.tree_digest {
+            let Some(tree_bytes) = cas.get_cas(td).await? else {
+                return Ok(false);
+            };
+            let Ok(tree) = Tree::decode(tree_bytes.as_ref()) else {
+                return Ok(false);
+            };
+            for d in tree.root.iter().chain(tree.children.iter()) {
+                for f in &d.files {
+                    if let Some(fd) = &f.digest {
+                        push_needed(fd);
+                    }
+                }
+                if dir.root_directory_digest.is_some() {
+                    for sub in &d.directories {
+                        if let Some(sd) = &sub.digest {
+                            push_needed(sd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if result.stdout_raw.is_empty()
+        && let Some(sd) = &result.stdout_digest
+        && sd.size_bytes > 0
+    {
+        push_needed(sd);
+    }
+    if result.stderr_raw.is_empty()
+        && let Some(sd) = &result.stderr_digest
+        && sd.size_bytes > 0
+    {
+        push_needed(sd);
+    }
+
+    if needed.is_empty() {
+        return Ok(true);
+    }
+    let missing = cas.find_missing(needed).await?;
+    Ok(missing.is_empty())
+}
+
 // =========================================================================
 // 4. ActionCache
 // =========================================================================
@@ -730,32 +800,17 @@ impl ActionCache for RbeService {
         let mut result = ActionResult::decode(raw.as_ref())
             .map_err(|e| Status::internal(format!("corrupt ActionResult in AC: {e}")))?;
 
-        // Verify all declared output files still exist in CAS (Spock `cache_hit_outputs_exist`).
-        let mut needed: Vec<Digest> = result
-            .output_files
-            .iter()
-            .filter_map(|f| f.digest.clone())
-            .collect();
-        for dir in &result.output_directories {
-            if let Some(td) = &dir.tree_digest {
-                needed.push(td.clone());
-            }
-        }
-        if !needed.is_empty() {
-            let missing = self
-                .0
-                .cas
-                .find_missing(needed)
-                .await
-                .map_err(|e| Status::unavailable(e.to_string()))?;
-            if !missing.is_empty() {
-                warn!(
-                    action = %digest.hash,
-                    missing = missing.len(),
-                    "evicting stale ActionCache hit with missing CAS blobs"
-                );
-                return Err(Status::not_found("cached action outputs missing from CAS"));
-            }
+        // Verify all declared output files, OutputDirectory tree blobs, and non-inlined stdio
+        // blobs still exist in CAS (Spock `cache_hit_outputs_exist`).
+        let complete = action_result_outputs_complete(self.0.cas.as_ref(), &result)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        if !complete {
+            warn!(
+                action = %digest.hash,
+                "rejecting stale ActionCache hit with missing CAS blobs"
+            );
+            return Err(Status::not_found("cached action outputs missing from CAS"));
         }
 
         if req.inline_stdout
@@ -910,25 +965,9 @@ async fn run_execute_pipeline(
         if let Ok(Some(ac_bytes)) = gw.cas.get_ac(&action_digest.hash).await
             && let Ok(cached_result) = ActionResult::decode(ac_bytes.as_ref())
         {
-            let mut needed: Vec<Digest> = cached_result
-                .output_files
-                .iter()
-                .filter_map(|f| f.digest.clone())
-                .collect();
-            for d in &cached_result.output_directories {
-                if let Some(td) = &d.tree_digest {
-                    needed.push(td.clone());
-                }
-            }
-            let outputs_ok = if needed.is_empty() {
-                true
-            } else {
-                gw.cas
-                    .find_missing(needed)
-                    .await
-                    .map(|m| m.is_empty())
-                    .unwrap_or(false)
-            };
+            let outputs_ok = action_result_outputs_complete(gw.cas.as_ref(), &cached_result)
+                .await
+                .unwrap_or(false);
             if outputs_ok {
                 info!(action = %action_digest.hash, "RBE ActionCache HIT");
                 let done = make_done_operation(
