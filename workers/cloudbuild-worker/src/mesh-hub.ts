@@ -45,6 +45,7 @@ interface CachedProbeEntry {
 
 interface PendingProbe {
   nodeId: string;
+  agentWs: WebSocket;
   resolve: (results: ProbeOutcome[]) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -66,6 +67,7 @@ interface ConnectedAgent {
 interface PendingSession {
   sessionId: string;
   nodeId: string;
+  agentWs: WebSocket;
   workspaceId: string;
   clientWs: WebSocket;
   earlyFrames: Array<string | ArrayBuffer>;
@@ -146,6 +148,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
   private readonly agents = new Map<string, ConnectedAgent>();
   private readonly pendingSessions = new Map<string, PendingSession>();
   private readonly pendingProbes = new Map<string, PendingProbe>();
+  private readonly nodeInFlight = new Map<string, number>();
   private readonly containers = new Map<string, TrackedContainer>();
   private historicalNodes: NodeSummaryJson[] | null = null;
   private historicalFetchedAtMs = 0;
@@ -253,7 +256,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       const online = nowMs - agent.lastHeartbeatMs <= HEARTBEAT_STALE_MS;
       // Use max(heartbeat active_jobs, hub inFlightSessions) — proved by spec/mesh_router.spock
       // to prevent oversubscribing a node between 5s heartbeats.
-      const effectiveActiveJobs = Math.max(agent.telemetry.active_jobs, agent.inFlightSessions);
+      const effectiveActiveJobs = Math.max(agent.telemetry.active_jobs, this.getNodeInFlight(agent.nodeId));
       out.push({
         node_id: agent.nodeId,
         online,
@@ -337,7 +340,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
         capabilities: this.effectiveCapabilities(agent, nowMs),
         telemetry: {
           ...agent.telemetry,
-          active_jobs: Math.max(agent.telemetry.active_jobs, agent.inFlightSessions),
+          active_jobs: Math.max(agent.telemetry.active_jobs, this.getNodeInFlight(agent.nodeId)),
         },
         connected_at: online ? agent.connectedAt : null,
         last_seen_at: agent.lastSeenAt,
@@ -349,6 +352,48 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       if (a.online !== b.online) return a.online ? -1 : 1;
       return a.node_id.localeCompare(b.node_id);
     });
+  }
+
+  private getNodeInFlight(nodeId: string): number {
+    return this.nodeInFlight.get(nodeId) ?? 0;
+  }
+
+  private incNodeInFlight(nodeId: string): void {
+    const next = this.getNodeInFlight(nodeId) + 1;
+    this.nodeInFlight.set(nodeId, next);
+    const agent = this.agents.get(nodeId);
+    if (agent) agent.inFlightSessions = next;
+  }
+
+  private decNodeInFlight(nodeId: string): void {
+    const next = Math.max(0, this.getNodeInFlight(nodeId) - 1);
+    if (next === 0) {
+      this.nodeInFlight.delete(nodeId);
+    } else {
+      this.nodeInFlight.set(nodeId, next);
+    }
+    const agent = this.agents.get(nodeId);
+    if (agent) agent.inFlightSessions = next;
+  }
+
+  /** Cancel pending probes and unattached handshake sessions bound to a specific control socket. */
+  private cancelSocketPendingWork(nodeId: string, ws: WebSocket, reason: string): void {
+    for (const [pid, pending] of this.pendingProbes.entries()) {
+      if (pending.nodeId === nodeId && pending.agentWs === ws) {
+        clearTimeout(pending.timer);
+        this.pendingProbes.delete(pid);
+        pending.resolve([]);
+      }
+    }
+    for (const [sid, pending] of this.pendingSessions.entries()) {
+      if (pending.nodeId === nodeId && pending.agentWs === ws) {
+        clearTimeout(pending.timer);
+        this.pendingSessions.delete(sid);
+        pending.closed = true;
+        pending.releaseSlot();
+        safeClose(pending.clientWs, 1011, reason);
+      }
+    }
   }
 
   private handleAgentConnect(request: Request): Response {
@@ -387,10 +432,29 @@ export class MeshHub extends DurableObject<WorkerEnv> {
           return;
         }
 
+        if (registeredNodeId && registeredNodeId !== cap.node_id) {
+          serverSide.send(
+            JSON.stringify({
+              type: "error",
+              message: `cannot re-register connection from ${registeredNodeId} to ${cap.node_id}`,
+            }),
+          );
+          safeClose(serverSide, 1008, "node_id immutable per connection");
+          return;
+        }
+
         const nowMs = Date.now();
         const nowIso = new Date(nowMs).toISOString();
         const prev = this.agents.get(cap.node_id);
         if (prev && prev.ws !== serverSide) {
+          // Immediately cancel pending probes & handshake sessions bound to the replaced control
+          // socket so they never wait until timeout (no_orphan_session), while preserving counts
+          // for already-attached active data tunnels.
+          this.cancelSocketPendingWork(
+            cap.node_id,
+            prev.ws,
+            `mesh node ${cap.node_id} control channel replaced`,
+          );
           safeClose(prev.ws, 1012, "replaced by newer connection");
         }
 
@@ -406,7 +470,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
           lastSeenAt: nowIso,
           lastHeartbeatMs: nowMs,
           lastKeystoneSyncMs: nowMs,
-          inFlightSessions: isSameConn && prev ? prev.inFlightSessions : 0,
+          inFlightSessions: this.getNodeInFlight(cap.node_id),
           totalJobs: prev?.totalJobs ?? 0,
         };
         this.agents.set(cap.node_id, entry);
@@ -441,7 +505,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
 
       if (msg.type === "probe_result" && registeredNodeId) {
         const pending = this.pendingProbes.get(msg.probe_id);
-        if (!pending || pending.nodeId !== registeredNodeId) return;
+        if (!pending || pending.nodeId !== registeredNodeId || pending.agentWs !== serverSide) return;
         clearTimeout(pending.timer);
         this.pendingProbes.delete(msg.probe_id);
         pending.resolve(Array.isArray(msg.results) ? msg.results : []);
@@ -475,27 +539,16 @@ export class MeshHub extends DurableObject<WorkerEnv> {
 
     const handleDisconnect = () => {
       if (!registeredNodeId) return;
+      // Always clean up any probes/pending handshakes bound to this closing socket, even if
+      // another connection has already replaced it in `this.agents`.
+      this.cancelSocketPendingWork(
+        registeredNodeId,
+        serverSide,
+        `mesh node ${registeredNodeId} disconnected`,
+      );
       const agent = this.agents.get(registeredNodeId);
       if (!agent || agent.ws !== serverSide) return;
       this.agents.delete(registeredNodeId);
-      // Resolve any pending capability probes waiting on this disconnected agent.
-      for (const [pid, pending] of this.pendingProbes.entries()) {
-        if (pending.nodeId === registeredNodeId) {
-          clearTimeout(pending.timer);
-          this.pendingProbes.delete(pid);
-          pending.resolve([]);
-        }
-      }
-      // Cancel any pending tunnels waiting for this offline agent (no_orphan_session invariant).
-      for (const [sid, pending] of this.pendingSessions.entries()) {
-        if (pending.nodeId === registeredNodeId) {
-          clearTimeout(pending.timer);
-          this.pendingSessions.delete(sid);
-          pending.closed = true;
-          pending.releaseSlot();
-          safeClose(pending.clientWs, 1011, `mesh node ${registeredNodeId} disconnected`);
-        }
-      }
       const nowIso = new Date().toISOString();
       this.ctx.waitUntil(
         recordMeshNode(this.env.KEYSTONE, {
@@ -573,13 +626,16 @@ export class MeshHub extends DurableObject<WorkerEnv> {
       return new Response(msg, { status: 503, headers: { "X-Cloudbuild-Error": msg } });
     }
 
-    // Reserve a hub-side concurrency slot immediately (released idempotently on timeout/close).
-    agent.inFlightSessions += 1;
+    // Reserve a hub-side concurrency slot by nodeId (released idempotently on timeout/close,
+    // even if the agent's control WebSocket reconnected while the data tunnel stayed alive).
+    const nodeId = agent.nodeId;
+    const controlWs = agent.ws;
+    this.incNodeInFlight(nodeId);
     let slotReleased = false;
     const releaseSlot = () => {
       if (slotReleased) return;
       slotReleased = true;
-      agent.inFlightSessions = Math.max(0, agent.inFlightSessions - 1);
+      this.decNodeInFlight(nodeId);
     };
 
     const sessionId = crypto.randomUUID();
@@ -590,7 +646,8 @@ export class MeshHub extends DurableObject<WorkerEnv> {
 
     const pending: PendingSession = {
       sessionId,
-      nodeId: agent.nodeId,
+      nodeId,
+      agentWs: controlWs,
       workspaceId,
       clientWs: hubClientWs,
       earlyFrames: [],
@@ -968,6 +1025,7 @@ export class MeshHub extends DurableObject<WorkerEnv> {
 
           this.pendingProbes.set(probeId, {
             nodeId: agent.nodeId,
+            agentWs: agent.ws,
             timer,
             resolve: (received) => finalize(received, false),
           });
