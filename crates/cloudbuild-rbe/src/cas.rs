@@ -1025,6 +1025,11 @@ impl CasStore for TieredCasStore {
                 }
                 Ok(false) => {
                     tier.mark_ok().await;
+                    if !tier.is_local {
+                        // A later authoritative remote tier answered cleanly, superseding any
+                        // earlier optional peer outage/cooldown.
+                        last_remote_err = None;
+                    }
                 }
                 Err(err) => {
                     tier.mark_failed(&err).await;
@@ -1128,6 +1133,11 @@ impl CasStore for TieredCasStore {
                 }
                 Ok(None) => {
                     tier.mark_ok().await;
+                    if !tier.is_local {
+                        // A later authoritative remote tier answered cleanly, superseding any
+                        // earlier optional peer outage/cooldown.
+                        last_remote_err = None;
+                    }
                 }
                 Err(err) => {
                     tier.mark_failed(&err).await;
@@ -1154,9 +1164,11 @@ impl CasStore for TieredCasStore {
         }
         let mut any_ok = false;
         let mut last_err: Option<anyhow::Error> = None;
+        let mut cooldown_err: Option<anyhow::Error> = None;
 
         for (i, tier) in targets.into_iter().enumerate() {
             if tier.is_cooling_down().await {
+                cooldown_err = Some(anyhow!("tier {} in cooldown", tier.name));
                 continue;
             }
             let should_async =
@@ -1189,12 +1201,19 @@ impl CasStore for TieredCasStore {
             }
         }
 
+        if self.write_policy == CacheWritePolicy::All {
+            if let Some(err) = last_err.or(cooldown_err) {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
         if any_ok {
             Ok(())
-        } else if let Some(err) = last_err {
+        } else if let Some(err) = last_err.or(cooldown_err) {
             Err(err)
         } else {
-            Ok(())
+            bail!("no writable cache tier accepted put_cas")
         }
     }
 
@@ -1248,9 +1267,11 @@ impl CasStore for TieredCasStore {
         }
         let mut any_ok = false;
         let mut last_err: Option<anyhow::Error> = None;
+        let mut cooldown_err: Option<anyhow::Error> = None;
 
         for (i, tier) in targets.into_iter().enumerate() {
             if tier.is_cooling_down().await {
+                cooldown_err = Some(anyhow!("tier {} in cooldown", tier.name));
                 continue;
             }
             let should_async =
@@ -1283,12 +1304,19 @@ impl CasStore for TieredCasStore {
             }
         }
 
+        if self.write_policy == CacheWritePolicy::All {
+            if let Some(err) = last_err.or(cooldown_err) {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
         if any_ok {
             Ok(())
-        } else if let Some(err) = last_err {
+        } else if let Some(err) = last_err.or(cooldown_err) {
             Err(err)
         } else {
-            Ok(())
+            bail!("no writable cache tier accepted put_ac")
         }
     }
 }
