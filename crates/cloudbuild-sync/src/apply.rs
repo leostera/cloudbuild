@@ -32,7 +32,40 @@ pub fn apply_manifest(
 
     let mut desired = BTreeMap::new();
     for entry in &manifest.entries {
-        desired.insert(entry.path.clone(), &entry.kind);
+        if desired.insert(entry.path.clone(), &entry.kind).is_some() {
+            bail!("duplicate manifest path {}", entry.path);
+        }
+    }
+
+    // 0. Pre-validate the entire manifest BEFORE deleting or mutating any files on disk:
+    //    - reject entries targeting built-in or caller-supplied preserved directories
+    //    - reject path prefix conflicts (e.g. `a` and `a/b` in the same manifest, which would
+    //      allow symlink write-through into preserved directories or corrupt file/dir transitions)
+    //    - validate every symlink target and verify every referenced CAS blob exists upfront
+    let mut prev_path: Option<&str> = None;
+    for (rel, kind) in &desired {
+        let rel_str = rel.as_str();
+        if is_protected_manifest_path(rel_str, preserve_dirs) {
+            bail!("manifest path {rel_str:?} targets a preserved directory");
+        }
+        if let Some(prev) = prev_path
+            && rel_str.starts_with(prev)
+            && rel_str.as_bytes().get(prev.len()) == Some(&b'/')
+        {
+            bail!("manifest path conflict between {prev:?} and {rel_str:?}");
+        }
+        prev_path = Some(rel_str);
+
+        match kind {
+            ManifestEntryKind::File { hash, .. } => {
+                if !cas.contains(*hash) {
+                    return Err(crate::cas::CasError::MissingBlob(*hash).into());
+                }
+            }
+            ManifestEntryKind::Symlink { target } => {
+                validate_symlink_target(rel, target)?;
+            }
+        }
     }
 
     // 1. Delete files present on disk that are not in the desired manifest.
@@ -212,6 +245,17 @@ fn is_preserved(rel_str: &str, preserve_dirs: &[RelPath]) -> bool {
         let prefix = p.as_str();
         rel_str == prefix || rel_str.starts_with(&format!("{prefix}/"))
     })
+}
+
+fn is_protected_manifest_path(rel_str: &str, preserve_dirs: &[RelPath]) -> bool {
+    if is_preserved(rel_str, preserve_dirs) {
+        return true;
+    }
+    let mut segs = rel_str.split('/');
+    if matches!(segs.next(), Some("target" | ".git" | "node_modules")) {
+        return true;
+    }
+    rel_str.split('/').any(|s| s == "node_modules")
 }
 
 fn collect_rec(
