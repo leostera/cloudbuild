@@ -435,3 +435,109 @@ pub fn read_file_range(path: &Path, offset: u64, count: u32) -> Result<Vec<u8>> 
     file.read_exact_at(&mut buf, offset)?;
     Ok(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_store_bytes_same_hash_never_fails_or_corrupts() {
+        let dir = tempfile::Builder::new()
+            .prefix("cloudbuild-blobstore-race-")
+            .tempdir()
+            .unwrap();
+        let store = Arc::new(
+            BlobStore::new(
+                dir.path().join("blobs"),
+                32 * 1024 * 1024,
+                None,
+                &HttpAuth::default(),
+            )
+            .unwrap(),
+        );
+
+        for round in 0..20u8 {
+            let payload = vec![round.wrapping_add(1); 64 * 1024];
+            let expected_hash = BlobHash(*blake3::hash(&payload).as_bytes());
+            let mut tasks = Vec::new();
+            for _ in 0..16 {
+                let s = store.clone();
+                let data = payload.clone();
+                tasks.push(tokio::spawn(async move { s.store_bytes(data).await }));
+            }
+            for t in tasks {
+                let got_hash = t
+                    .await
+                    .unwrap()
+                    .expect("concurrent store_bytes for identical hash must succeed");
+                assert_eq!(got_hash, expected_hash);
+            }
+            let got = store
+                .read_slice(
+                    FileInBlob {
+                        blob: expected_hash,
+                        encoding: BlobEncoding::Raw,
+                        blob_offset: 0,
+                        size: payload.len() as u64,
+                    },
+                    0,
+                    payload.len() as u32,
+                )
+                .await
+                .expect("stored blob must be readable");
+            assert_eq!(
+                got, payload,
+                "round {round}: stored blob must not be truncated"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_eviction_and_restore_never_unlinks_live_blob() {
+        let dir = tempfile::Builder::new()
+            .prefix("cloudbuild-blobstore-evict-")
+            .tempdir()
+            .unwrap();
+        let store = Arc::new(
+            BlobStore::new(
+                dir.path().join("blobs"),
+                96 * 1024,
+                None,
+                &HttpAuth::default(),
+            )
+            .unwrap(),
+        );
+
+        let payload_a = vec![b'A'; 64 * 1024];
+        let payload_b = vec![b'B'; 64 * 1024];
+        let hash_a = store.store_bytes(payload_a.clone()).await.unwrap();
+
+        for round in 0..32 {
+            let s1 = store.clone();
+            let s2 = store.clone();
+            let b = payload_b.clone();
+            let a = payload_a.clone();
+            let h1 = tokio::spawn(async move { s1.store_bytes(b).await });
+            let h2 = tokio::spawn(async move { s2.store_bytes(a).await });
+            h1.await.unwrap().expect("store B must succeed");
+            h2.await.unwrap().expect("store A must succeed");
+
+            // Ensure A is present in LRU; if B happened to finish after A, re-store A.
+            store.store_bytes(payload_a.clone()).await.unwrap();
+            let got = store
+                .read_slice(
+                    FileInBlob {
+                        blob: hash_a,
+                        encoding: BlobEncoding::Raw,
+                        blob_offset: 0,
+                        size: payload_a.len() as u64,
+                    },
+                    0,
+                    payload_a.len() as u32,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: live blob A failed read_slice: {e}"));
+            assert_eq!(got, payload_a);
+        }
+    }
+}
