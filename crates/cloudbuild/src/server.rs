@@ -778,6 +778,35 @@ async fn handle_request(ctx: &mut ConnectionContext, req: JsonRpcRequest) {
                 active_builds.lock().await.remove(&build_id);
             });
         }
+        methods::EXEC_CANCEL => {
+            let params: ExecCancelParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_err(
+                        &ctx.out_tx,
+                        req.id,
+                        error_codes::INVALID_PARAMS,
+                        e.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let cancelled = {
+                let guard = ctx.active_builds.lock().await;
+                if let Some(tx) = guard.get(&params.build_id) {
+                    let _ = tx.send(true);
+                    true
+                } else {
+                    false
+                }
+            };
+            if let Ok(resp) =
+                JsonRpcResponse::ok(req.id, serde_json::json!({ "cancelled": cancelled }))
+            {
+                send_json(&ctx.out_tx, &resp).await;
+            }
+        }
         methods::ARTIFACT_GET => {
             let params: ArtifactGetParams = match serde_json::from_value(req.params) {
                 Ok(p) => p,
@@ -879,6 +908,34 @@ async fn send_phase(tx: &mpsc::Sender<Message>, build_id: &str, phase: ExecPhase
     }
 }
 
+async fn send_cancelled_exec_result(
+    state: &ServerState,
+    src_dir: &Path,
+    out_tx: &mpsc::Sender<Message>,
+    req_id: RequestId,
+    build_id: String,
+    started: Instant,
+) {
+    send_phase(out_tx, &build_id, ExecPhase::Done).await;
+    let workspace_root = if state.docker_image.is_some() {
+        "/workspace/src".to_owned()
+    } else {
+        src_dir.to_string_lossy().into_owned()
+    };
+    if let Ok(resp) = JsonRpcResponse::ok(
+        req_id,
+        ExecRunResult {
+            build_id,
+            exit_code: 130,
+            duration_ms: started.elapsed().as_millis() as u64,
+            workspace_root,
+            artifacts: Vec::new(),
+        },
+    ) {
+        send_json(out_tx, &resp).await;
+    }
+}
+
 async fn run_exec(
     state: Arc<ServerState>,
     out_tx: mpsc::Sender<Message>,
@@ -887,13 +944,27 @@ async fn run_exec(
     params: ExecRunParams,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
+    let started = Instant::now();
+    let src_dir = state.workspace_src_dir(&params.workspace_id);
+    let target_dir = state.workspace_target_dir(&params.workspace_id);
+
     send_phase(&out_tx, &build_id, ExecPhase::Queued).await;
 
     let lock = state.workspace_lock(&params.workspace_id).await;
-    let _ws_guard = lock.lock().await;
+    let _ws_guard = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            send_cancelled_exec_result(&state, &src_dir, &out_tx, req_id, build_id, started).await;
+            return;
+        }
+        guard = lock.lock() => guard,
+    };
 
-    let src_dir = state.workspace_src_dir(&params.workspace_id);
-    let target_dir = state.workspace_target_dir(&params.workspace_id);
+    if *cancel_rx.borrow() {
+        send_cancelled_exec_result(&state, &src_dir, &out_tx, req_id, build_id, started).await;
+        return;
+    }
+
     if let Err(e) = fs::create_dir_all(&src_dir).and_then(|()| fs::create_dir_all(&target_dir)) {
         send_err(&out_tx, req_id, error_codes::INTERNAL_ERROR, e.to_string()).await;
         return;
@@ -905,7 +976,6 @@ async fn run_exec(
     };
 
     let build_started_wall = SystemTime::now();
-    let started = Instant::now();
     send_phase(&out_tx, &build_id, ExecPhase::Running).await;
 
     // For JS/TS builds (bun, vite, pnpm, npm), automatically ensure Linux/host node_modules
@@ -928,6 +998,11 @@ async fn run_exec(
             format!("failed to install JS dependencies: {e}"),
         )
         .await;
+        return;
+    }
+
+    if *cancel_rx.borrow() {
+        send_cancelled_exec_result(&state, &src_dir, &out_tx, req_id, build_id, started).await;
         return;
     }
 
