@@ -72,6 +72,7 @@ pub struct BlobStore {
     http: reqwest::Client,
     lru: Mutex<LruState>,
     inflight: Singleflight<BlobHash>,
+    tmp_seq: AtomicU64,
     pub stats: CacheStats,
 }
 
@@ -116,6 +117,7 @@ impl BlobStore {
             http,
             lru: Mutex::new(lru),
             inflight: Singleflight::new(),
+            tmp_seq: AtomicU64::new(1),
             stats: CacheStats::default(),
         })
     }
@@ -253,6 +255,7 @@ impl BlobStore {
             lru.insert(hash, local_size, Durability::InR2);
             lru.evict_over(self.max_bytes, Some(hash), self.eviction_policy())
         };
+        drop(_guard);
         self.remove_evicted(to_remove).await;
 
         Ok(local_path)
@@ -317,15 +320,19 @@ impl BlobStore {
         let hash = BlobHash(*blake3::hash(&bytes).as_bytes());
         let size = bytes.len() as u64;
         let local_path = self.path_for(&hash);
-        if !local_path.exists() {
-            self.write_local_blob(&local_path, &bytes).await?;
-        }
-        // Until it is uploaded, a blob written here exists only here (when there is a remote).
-        let durability = match self.eviction_policy() {
-            EvictionPolicy::DurableOnly => Durability::LocalOnly,
-            EvictionPolicy::Any => Durability::InR2,
-        };
         let to_remove = {
+            let _guard = self.inflight.lock(hash).await;
+            let already_valid = fs::metadata(&local_path)
+                .map(|m| m.is_file() && m.len() == size)
+                .unwrap_or(false);
+            if !already_valid {
+                self.write_local_blob(&local_path, &bytes).await?;
+            }
+            // Until it is uploaded, a blob written here exists only here (when there is a remote).
+            let durability = match self.eviction_policy() {
+                EvictionPolicy::DurableOnly => Durability::LocalOnly,
+                EvictionPolicy::Any => Durability::InR2,
+            };
             let mut lru = self.lru.lock();
             lru.insert(hash, size, durability);
             lru.evict_over(self.max_bytes, Some(hash), self.eviction_policy())
@@ -355,6 +362,12 @@ impl BlobStore {
 
     async fn remove_evicted(&self, evicted: Vec<Evicted>) {
         for ev in evicted {
+            let _guard = self.inflight.lock(ev.hash).await;
+            // If another task re-inserted this blob into the LRU after eviction released the lock,
+            // leave its file intact so live/pinned or LocalOnly blobs are never unlinked.
+            if self.lru.lock().contains(&ev.hash) {
+                continue;
+            }
             let p = self.path_for(&ev.hash);
             let _ = tokio::fs::remove_file(&p).await;
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
@@ -368,9 +381,16 @@ impl BlobStore {
         if let Some(p) = path.parent() {
             tokio::fs::create_dir_all(p).await?;
         }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        tokio::fs::write(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, path).await?;
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        if let Err(err) = tokio::fs::write(&tmp, bytes).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
+        if let Err(err) = tokio::fs::rename(&tmp, path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
         Ok(())
     }
 }
