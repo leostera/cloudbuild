@@ -354,4 +354,144 @@ mod tests {
         assert!(!dst_dir.path().join("src/lib.rs").exists());
         assert!(dst_dir.path().join("target/debug/keep").is_file());
     }
+
+    #[test]
+    fn failed_apply_with_missing_blob_preserves_existing_workspace_files() {
+        use cloudbuild_protocol::{ContentHash, ManifestEntry};
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(cas_dir.path()).unwrap();
+
+        let data_a = b"existing-source-file
+";
+        let hash_a = ContentHash::from_bytes(*blake3::hash(data_a).as_bytes());
+        cas.put_bytes(hash_a, data_a).unwrap();
+
+        let initial = Manifest {
+            entries: vec![ManifestEntry {
+                path: RelPath::parse("src/main.rs").unwrap(),
+                kind: ManifestEntryKind::File {
+                    hash: hash_a,
+                    len: data_a.len() as u64,
+                    mode: 0o644,
+                },
+            }],
+        };
+        apply_manifest(dst_dir.path(), &cas, &initial, &[]).unwrap();
+        assert_eq!(
+            fs::read(dst_dir.path().join("src/main.rs")).unwrap(),
+            data_a
+        );
+
+        // Apply a new manifest that deletes src/main.rs and adds a file whose blob is MISSING.
+        let missing_hash = ContentHash::from_bytes([0xde; 32]);
+        let broken = Manifest {
+            entries: vec![ManifestEntry {
+                path: RelPath::parse("src/new.rs").unwrap(),
+                kind: ManifestEntryKind::File {
+                    hash: missing_hash,
+                    len: 12,
+                    mode: 0o644,
+                },
+            }],
+        };
+        assert!(apply_manifest(dst_dir.path(), &cas, &broken, &[]).is_err());
+
+        // Existing workspace files MUST remain intact when apply fails!
+        assert!(
+            dst_dir.path().join("src/main.rs").is_file(),
+            "failed apply_manifest wiped existing src/main.rs before checking missing blobs!"
+        );
+        assert_eq!(
+            fs::read(dst_dir.path().join("src/main.rs")).unwrap(),
+            data_a
+        );
+    }
+
+    #[test]
+    fn failed_apply_with_escaping_symlink_preserves_existing_workspace_files() {
+        use cloudbuild_protocol::{ContentHash, ManifestEntry};
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(cas_dir.path()).unwrap();
+
+        let data_a = b"keep-me
+";
+        let hash_a = ContentHash::from_bytes(*blake3::hash(data_a).as_bytes());
+        cas.put_bytes(hash_a, data_a).unwrap();
+
+        let initial = Manifest {
+            entries: vec![ManifestEntry {
+                path: RelPath::parse("Cargo.toml").unwrap(),
+                kind: ManifestEntryKind::File {
+                    hash: hash_a,
+                    len: data_a.len() as u64,
+                    mode: 0o644,
+                },
+            }],
+        };
+        apply_manifest(dst_dir.path(), &cas, &initial, &[]).unwrap();
+
+        let escaping = Manifest {
+            entries: vec![ManifestEntry {
+                path: RelPath::parse("evil").unwrap(),
+                kind: ManifestEntryKind::Symlink {
+                    target: "../../etc/passwd".to_owned(),
+                },
+            }],
+        };
+        assert!(apply_manifest(dst_dir.path(), &cas, &escaping, &[]).is_err());
+        assert!(
+            dst_dir.path().join("Cargo.toml").is_file(),
+            "failed apply_manifest wiped Cargo.toml before rejecting escaping symlink!"
+        );
+    }
+
+    #[test]
+    fn symlink_prefix_conflict_cannot_write_into_preserved_target_or_git_dirs() {
+        use cloudbuild_protocol::{ContentHash, ManifestEntry};
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(cas_dir.path()).unwrap();
+
+        fs::create_dir_all(dst_dir.path().join("target/debug")).unwrap();
+        fs::write(dst_dir.path().join("target/debug/keep"), "clean").unwrap();
+
+        let payload = b"poisoned-via-symlink";
+        let hash = ContentHash::from_bytes(*blake3::hash(payload).as_bytes());
+        cas.put_bytes(hash, payload).unwrap();
+
+        // Symlink `alias -> target/debug` + file `alias/keep` would traverse through
+        // the newly created symlink and overwrite the preserved `target/debug/keep` file!
+        let hostile = Manifest {
+            entries: vec![
+                ManifestEntry {
+                    path: RelPath::parse("alias").unwrap(),
+                    kind: ManifestEntryKind::Symlink {
+                        target: "target/debug".to_owned(),
+                    },
+                },
+                ManifestEntry {
+                    path: RelPath::parse("alias/keep").unwrap(),
+                    kind: ManifestEntryKind::File {
+                        hash,
+                        len: payload.len() as u64,
+                        mode: 0o644,
+                    },
+                },
+            ],
+        };
+        assert!(
+            apply_manifest(dst_dir.path(), &cas, &hostile, &[]).is_err(),
+            "manifest with symlink/descendant prefix conflict must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.path().join("target/debug/keep")).unwrap(),
+            "clean",
+            "preserved target/debug/keep was overwritten via symlink prefix conflict!"
+        );
+    }
 }
