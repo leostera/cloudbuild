@@ -457,4 +457,192 @@ mod tests {
             .unwrap_err();
         assert_eq!(ac_err.code(), tonic::Code::NotFound);
     }
+
+    #[tokio::test]
+    async fn action_cache_rejects_stale_hit_when_output_tree_or_stdout_blob_evicted() {
+        use crate::cas::DiskCasStore;
+
+        struct LargeOutputExecutor {
+            runs: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ActionExecutor for LargeOutputExecutor {
+            async fn execute(&self, _req: ActionExecRequest) -> Result<ActionExecResult> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                let now = SystemTime::now();
+                Ok(ActionExecResult {
+                    exit_code: 0,
+                    stdout: Bytes::from(vec![b'L'; 70 * 1024]),
+                    stderr: Bytes::new(),
+                    output_files: vec![CollectedOutputFile {
+                        path: "out.txt".to_owned(),
+                        bytes: Bytes::from_static(b"direct-file"),
+                        executable: false,
+                    }],
+                    output_directories: vec![CollectedOutputDir {
+                        path: "dist".to_owned(),
+                        files: vec![CollectedOutputFile {
+                            path: "dist/nested/bundle.js".to_owned(),
+                            bytes: Bytes::from_static(b"nested-tree-artifact"),
+                            executable: false,
+                        }],
+                        symlinks: Vec::new(),
+                    }],
+                    worker_id: "node:test".to_owned(),
+                    input_fetch_start: now,
+                    input_fetch_completed: now,
+                    exec_start: now,
+                    exec_completed: now,
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "cloudbuild-rbe-stale-ac-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cas = Arc::new(DiskCasStore::open(&dir, 64 * 1024 * 1024).unwrap());
+        let exec = Arc::new(LargeOutputExecutor {
+            runs: AtomicUsize::new(0),
+        });
+        let gw = Arc::new(RbeGateway::new(
+            cas.clone(),
+            exec.clone(),
+            RouteConstraints::default(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = gw.router().serve_with_incoming(incoming).await;
+        });
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+
+        let cmd = Command {
+            arguments: vec!["build".to_owned()],
+            output_files: vec!["out.txt".to_owned()],
+            output_directories: vec!["dist".to_owned()],
+            ..Default::default()
+        };
+        let cmd_bytes = Bytes::from(cmd.encode_to_vec());
+        let cmd_digest = digest_of(&cmd_bytes);
+        cas.put_cas(&cmd_digest, cmd_bytes).await.unwrap();
+
+        let action = Action {
+            command_digest: Some(cmd_digest),
+            ..Default::default()
+        };
+        let action_bytes = Bytes::from(action.encode_to_vec());
+        let action_digest = digest_of(&action_bytes);
+        cas.put_cas(&action_digest, action_bytes).await.unwrap();
+
+        let mut exec_cli = ExecutionClient::new(channel.clone());
+        let mut ac_cli = ActionCacheClient::new(channel.clone());
+
+        async fn run_once(
+            exec_cli: &mut ExecutionClient<tonic::transport::Channel>,
+            ad: &crate::proto::build::bazel::remote::execution::v2::Digest,
+        ) -> ExecuteResponse {
+            let mut s = exec_cli
+                .execute(ExecuteRequest {
+                    action_digest: Some(ad.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let mut last = None;
+            while let Some(op) = s.message().await.unwrap() {
+                last = Some(op);
+            }
+            let op = last.unwrap();
+            let Some(operation::Result::Response(any)) = op.result else {
+                panic!("expected execute response");
+            };
+            ExecuteResponse::decode(any.value.as_slice()).unwrap()
+        }
+
+        // 1. Initial execution populates CAS + ActionCache.
+        let r1 = run_once(&mut exec_cli, &action_digest).await;
+        assert!(!r1.cached_result);
+        assert_eq!(exec.runs.load(Ordering::SeqCst), 1);
+        let ar1 = r1.result.unwrap();
+
+        let evict_hash = |hash: &str| {
+            let p = dir.join("cas").join(&hash[..2]).join(hash);
+            assert!(p.is_file(), "expected CAS blob at {}", p.display());
+            std::fs::remove_file(&p).unwrap();
+        };
+
+        // 2. Evict nested file blob inside OutputDirectory Tree (while Tree metadata stays!).
+        let nested_digest = digest_of(b"nested-tree-artifact");
+        evict_hash(&nested_digest.hash);
+
+        let ac_err = ac_cli
+            .get_action_result(GetActionResultRequest {
+                action_digest: Some(action_digest.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("GetActionResult must NOT return stale hit when OutputDirectory file blob is evicted");
+        assert_eq!(ac_err.code(), tonic::Code::NotFound);
+
+        let r2 = run_once(&mut exec_cli, &action_digest).await;
+        assert!(
+            !r2.cached_result,
+            "Execute must re-run when OutputDirectory file blob is evicted"
+        );
+        assert_eq!(exec.runs.load(Ordering::SeqCst), 2);
+        assert!(cas.contains_cas(&nested_digest).await.unwrap());
+
+        // 3. Evict root_directory_digest of OutputDirectory.
+        let root_dir_digest = ar1.output_directories[0]
+            .root_directory_digest
+            .as_ref()
+            .unwrap()
+            .clone();
+        evict_hash(&root_dir_digest.hash);
+
+        let ac_err = ac_cli
+            .get_action_result(GetActionResultRequest {
+                action_digest: Some(action_digest.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect_err(
+                "GetActionResult must NOT return stale hit when root_directory_digest is evicted",
+            );
+        assert_eq!(ac_err.code(), tonic::Code::NotFound);
+
+        let r3 = run_once(&mut exec_cli, &action_digest).await;
+        assert!(!r3.cached_result);
+        assert_eq!(exec.runs.load(Ordering::SeqCst), 3);
+
+        // 4. Evict large non-inlined stdout_digest (>64 KiB).
+        let stdout_digest = ar1.stdout_digest.as_ref().unwrap().clone();
+        assert!(ar1.stdout_raw.is_empty());
+        evict_hash(&stdout_digest.hash);
+
+        let ac_err = ac_cli
+            .get_action_result(GetActionResultRequest {
+                action_digest: Some(action_digest.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("GetActionResult must NOT return stale hit when non-inlined stdout_digest is evicted");
+        assert_eq!(ac_err.code(), tonic::Code::NotFound);
+
+        let r4 = run_once(&mut exec_cli, &action_digest).await;
+        assert!(!r4.cached_result);
+        assert_eq!(exec.runs.load(Ordering::SeqCst), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
