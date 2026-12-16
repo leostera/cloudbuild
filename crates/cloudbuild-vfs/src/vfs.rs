@@ -912,3 +912,183 @@ fn current_owner() -> Owner {
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     Owner { uid, gid }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob_store::HttpAuth;
+
+    fn test_fs(label: &str) -> (tempfile::TempDir, CloudCacheFs) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("cloudbuild-vfs-{label}-"))
+            .tempdir()
+            .unwrap();
+        let blobs = Arc::new(
+            BlobStore::new(
+                dir.path().join("blobs"),
+                32 * 1024 * 1024,
+                None,
+                &HttpAuth::default(),
+            )
+            .unwrap(),
+        );
+        let manifest = Manifest {
+            entries: vec![ManifestEntry {
+                id: 1,
+                parent_id: 1,
+                name: Vec::new(),
+                mode: 0o755,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+                kind: EntryKind::Dir,
+            }],
+        };
+        let fs = CloudCacheFs::from_manifest(manifest, blobs, dir.path().join("dirty")).unwrap();
+        (dir, fs)
+    }
+
+    fn fname(s: &str) -> filename3 {
+        s.as_bytes().into()
+    }
+
+    #[tokio::test]
+    async fn rename_error_preserves_source_and_directory_invariants() {
+        let (_dir, fs) = test_fs("rename");
+        let (a_id, _) = fs.create(1, &fname("a"), sattr3::default()).await.unwrap();
+        fs.write(a_id, 0, b"keep-me").await.unwrap();
+        let (sub_id, _) = fs.mkdir(1, &fname("sub")).await.unwrap();
+        let (child_id, _) = fs
+            .create(sub_id, &fname("child"), sattr3::default())
+            .await
+            .unwrap();
+        fs.write(child_id, 0, b"child-data").await.unwrap();
+
+        // 1. Renaming into a non-existent destination directory must fail WITHOUT losing `a`.
+        assert!(matches!(
+            fs.rename(1, &fname("a"), 999_999, &fname("x")).await,
+            Err(nfsstat3::NFS3ERR_NOENT)
+        ));
+        assert_eq!(fs.lookup(1, &fname("a")).await.ok(), Some(a_id));
+
+        // 2. Renaming into a non-directory destination must fail WITHOUT losing `a`.
+        assert!(matches!(
+            fs.rename(1, &fname("a"), a_id, &fname("x")).await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        ));
+        assert_eq!(fs.lookup(1, &fname("a")).await.ok(), Some(a_id));
+
+        // 3. Renaming a directory into itself must fail WITHOUT detaching `sub`.
+        assert!(matches!(
+            fs.rename(1, &fname("sub"), sub_id, &fname("loop")).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert_eq!(fs.lookup(1, &fname("sub")).await.ok(), Some(sub_id));
+
+        // 4. Renaming a file over an existing directory must fail WITHOUT clobbering `sub`.
+        assert!(matches!(
+            fs.rename(1, &fname("a"), 1, &fname("sub")).await,
+            Err(nfsstat3::NFS3ERR_ISDIR)
+        ));
+        assert_eq!(fs.lookup(1, &fname("a")).await.ok(), Some(a_id));
+        assert_eq!(fs.lookup(1, &fname("sub")).await.ok(), Some(sub_id));
+        assert_eq!(
+            fs.lookup(sub_id, &fname("child")).await.ok(),
+            Some(child_id)
+        );
+
+        // 5. Renaming a directory over a non-empty directory must fail with NFS3ERR_NOTEMPTY.
+        let (empty_dir, _) = fs.mkdir(1, &fname("empty")).await.unwrap();
+        assert!(matches!(
+            fs.rename(1, &fname("empty"), 1, &fname("sub")).await,
+            Err(nfsstat3::NFS3ERR_NOTEMPTY)
+        ));
+        assert_eq!(fs.lookup(1, &fname("empty")).await.ok(), Some(empty_dir));
+        assert_eq!(
+            fs.lookup(sub_id, &fname("child")).await.ok(),
+            Some(child_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn create_never_clobbers_directory_and_exclusive_create_is_atomic() {
+        let (_dir, fs) = test_fs("create");
+        let (sub_id, _) = fs.mkdir(1, &fname("sub")).await.unwrap();
+        let (child_id, _) = fs
+            .create(sub_id, &fname("child"), sattr3::default())
+            .await
+            .unwrap();
+
+        // Calling `create` on an existing directory must fail with ISDIR and preserve children.
+        assert!(matches!(
+            fs.create(1, &fname("sub"), sattr3::default()).await,
+            Err(nfsstat3::NFS3ERR_ISDIR)
+        ));
+        let attr = fs.getattr(sub_id).await.unwrap();
+        assert!(matches!(attr.ftype, ftype3::NF3DIR));
+        assert_eq!(
+            fs.lookup(sub_id, &fname("child")).await.ok(),
+            Some(child_id)
+        );
+
+        // Concurrent `create_exclusive` calls on the same name must admit exactly one winner.
+        for round in 0..32 {
+            let name = format!("lock-{round}");
+            let mut tasks = Vec::new();
+            for _ in 0..8 {
+                let fs_c = fs.clone();
+                let n = name.clone();
+                tasks.push(tokio::spawn(async move {
+                    fs_c.create_exclusive(1, &fname(&n)).await
+                }));
+            }
+            let mut winners = 0usize;
+            for t in tasks {
+                if t.await.unwrap().is_ok() {
+                    winners += 1;
+                }
+            }
+            assert_eq!(
+                winners, 1,
+                "round {round}: O_EXCL must allow exactly 1 winner"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_to_manifest_handles_concurrent_creates_without_panicking() {
+        let (_dir, fs) = test_fs("commit");
+        for i in 0..16 {
+            let (id, _) = fs
+                .create(1, &fname(&format!("seed-{i}")), sattr3::default())
+                .await
+                .unwrap();
+            fs.write(id, 0, &vec![b'A' + (i as u8); 4096])
+                .await
+                .unwrap();
+        }
+
+        let fs_writer = fs.clone();
+        let writer = tokio::spawn(async move {
+            for i in 0..40 {
+                let name = format!("race-{i}");
+                let (id, _) = fs_writer
+                    .create(1, &fname(&name), sattr3::default())
+                    .await
+                    .unwrap();
+                fs_writer.write(id, 0, b"concurrent-write").await.unwrap();
+                if i % 3 == 0 {
+                    let _ = fs_writer.remove(1, &fname(&name)).await;
+                }
+            }
+        });
+
+        for _ in 0..10 {
+            let manifest = fs
+                .commit_to_manifest()
+                .await
+                .expect("commit_to_manifest must succeed under concurrent writes");
+            assert!(!manifest.entries.is_empty());
+        }
+        writer.await.unwrap();
+    }
+}
